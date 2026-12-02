@@ -376,7 +376,9 @@ export function SessionHarnessPicker({
   const cycleModel = staged?.model ? staged.model.id : pickerSelectedModel;
   const cycleRoutingOn = routingOn && staged?.model === undefined;
   const cycleEffortLevels =
-    modelPickerKind === "codex" || modelPickerKind === "devin"
+    modelPickerKind === "codex" ||
+    modelPickerKind === "devin" ||
+    modelPickerKind === "antigravity"
       ? codexEffortLevelsForModel(codexModelOptions, cycleModel)
       : availableEfforts;
   const stageModel = (
@@ -385,7 +387,9 @@ export function SessionHarnessPicker({
   ) => {
     const previous = cycleDraftRef.current;
     const levels =
-      modelPickerKind === "codex" || modelPickerKind === "devin"
+      modelPickerKind === "codex" ||
+      modelPickerKind === "devin" ||
+      modelPickerKind === "antigravity"
         ? codexEffortLevelsForModel(codexModelOptions, id)
         : availableEfforts;
     const effort = previous?.sessionId === conversationId ? previous.effort : undefined;
@@ -424,7 +428,10 @@ export function SessionHarnessPicker({
           onChange: (modelUid) => stageModel(composerFusionOption!.id, modelUid),
           disabled: busy || pendingModelChange !== null,
         })[1]
-      : (showEffort || modelPickerKind === "codex" || modelPickerKind === "devin") &&
+      : (showEffort ||
+            modelPickerKind === "codex" ||
+            modelPickerKind === "devin" ||
+            modelPickerKind === "antigravity") &&
           cycleEffortLevels.length > 0
         ? buildEffortSection(
             cycleEffortLevels,
@@ -715,6 +722,7 @@ function useResolvedComposerModel(
     modelPickerKind === "pi" ||
     modelPickerKind === "opencode" ||
     modelPickerKind === "devin" ||
+    modelPickerKind === "antigravity" ||
     modelPickerKind === "acp" ||
     modelPickerKind === "configured";
   const modelOptions: readonly {
@@ -744,7 +752,10 @@ function useResolvedComposerModel(
     : nativeVendorOwnsModel
       ? modelPickerKind === "cursor" || modelPickerKind === "kiro"
         ? sessionModelOverride
-        : modelPickerKind === "opencode" || modelPickerKind === "pi" || modelPickerKind === "devin"
+        : modelPickerKind === "opencode" ||
+            modelPickerKind === "pi" ||
+            modelPickerKind === "devin" ||
+            modelPickerKind === "antigravity"
           ? (sessionModelOverride ?? llmModel)
           : null
       : isReportedModelPicker

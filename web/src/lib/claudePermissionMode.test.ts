@@ -109,5 +109,22 @@ describe("claudePermissionMode", () => {
         claudePermissionModeFromSession({ terminalLaunchArgs: ["--permission-mode"] }),
       ).toBeNull();
     });
+
+    it("reads antigravity-native --mode, bypass, and default modes", () => {
+      const labels = { "omnigent.wrapper": "antigravity-native-ui" };
+      expect(
+        claudePermissionModeFromSession({ labels, terminalLaunchArgs: ["--mode", "accept-edits"] }),
+      ).toBe("accept-edits");
+      expect(
+        claudePermissionModeFromSession({ labels, terminalLaunchArgs: ["--mode=plan"] }),
+      ).toBe("plan");
+      expect(
+        claudePermissionModeFromSession({
+          labels,
+          terminalLaunchArgs: ["--dangerously-skip-permissions"],
+        }),
+      ).toBe("skip");
+      expect(claudePermissionModeFromSession({ labels, terminalLaunchArgs: [] })).toBe("default");
+    });
   });
 });

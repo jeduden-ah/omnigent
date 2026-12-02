@@ -413,3 +413,145 @@ class TestShouldSkipPermissions:
     def test_none_mode_headless_true(self) -> None:
         """``None`` mode + headless skips (headless wins regardless of mode)."""
         assert should_skip_permissions(permission_mode=None, headless=True) is True
+
+    def test_skip_mode_true(self) -> None:
+        """``skip`` (agy's native bypass name) always appends the skip flag."""
+        assert should_skip_permissions(permission_mode="skip", headless=False) is True
+
+
+class TestAgyModesEffortAndModelCatalog:
+    """Tests for agy --mode, --effort, model catalog parsing, and TUI mode helpers."""
+
+    @pytest.mark.parametrize(
+        ("mode", "expected_flag"),
+        [
+            ("accept-edits", ["--mode", "accept-edits"]),
+            ("acceptEdits", ["--mode", "accept-edits"]),
+            ("auto", ["--mode", "auto"]),
+            ("plan", ["--mode", "plan"]),
+        ],
+    )
+    def test_build_agy_launch_maps_execution_modes(
+        self, fake_agy: str, mode: str, expected_flag: list[str]
+    ) -> None:
+        argv, _ = build_agy_launch(
+            conversation_id=None,
+            model=None,
+            resume=False,
+            permission_mode=mode,
+            headless=False,
+        )
+        assert expected_flag[0] in argv
+        idx = argv.index(expected_flag[0])
+        assert argv[idx : idx + 2] == expected_flag
+        assert _SKIP_FLAG not in argv
+
+    def test_build_agy_launch_passes_effort_and_strips_conflicting_model_suffix(
+        self, fake_agy: str
+    ) -> None:
+        argv, _ = build_agy_launch(
+            conversation_id=None,
+            model="gemini-4-neon-high",
+            effort="low",
+            resume=False,
+        )
+        assert argv[argv.index("--model") + 1] == "gemini-4-neon"
+        assert argv[argv.index("--effort") + 1] == "low"
+
+    def test_build_agy_launch_drops_effort_for_orchestrator_models(self, fake_agy: str) -> None:
+        argv, _ = build_agy_launch(
+            conversation_id=None,
+            model="gemini-pro-orchestrator-neon",
+            effort="high",
+            resume=False,
+        )
+        assert argv[argv.index("--model") + 1] == "gemini-pro-orchestrator-neon"
+        assert "--effort" not in argv
+
+    def test_build_agy_launch_deduplicates_extra_args_mode_and_effort(
+        self, fake_agy: str
+    ) -> None:
+        argv, _ = build_agy_launch(
+            conversation_id=None,
+            model="gemini-4-neon",
+            effort="high",
+            permission_mode="plan",
+            resume=False,
+            extra_args=("--mode", "auto", "--effort", "xhigh"),
+        )
+        assert argv.count("--mode") == 1
+        assert argv.count("--effort") == 1
+
+    def test_parse_agy_cli_model_options_groups_efforts_and_preserves_standalone(self) -> None:
+        from omnigent.harnesses.antigravity_native.main import parse_agy_cli_model_options
+
+        sample = (
+            "\r⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\n"
+            "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n"
+            "gemini-4-neon-medium           Gemini 4 Neon (Medium)\n"
+            "gemini-4-neon-low              Gemini 4 Neon (Low)\n"
+            "gemini-pro-orchestrator-neon   Orchestrator (Neon)\n"
+            "claude-opus-5-5-low            Claude Opus 5.5 (Low)\n"
+            "claude-opus-5-5-medium         Claude Opus 5.5 (Medium)\n"
+            "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
+        )
+        options = parse_agy_cli_model_options(sample)
+        assert [o["id"] for o in options] == [
+            "gemini-4-neon",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5",
+        ]
+        assert options[0]["displayName"] == "Gemini 4 Neon"
+        assert options[0]["isDefault"] is True
+        assert options[0]["efforts"] == ["low", "medium", "high", "xhigh"]
+        assert options[0]["supportedReasoningEfforts"] == [
+            {"reasoningEffort": "low"},
+            {"reasoningEffort": "medium"},
+            {"reasoningEffort": "high"},
+            {"reasoningEffort": "xhigh"},
+        ]
+        assert options[1]["displayName"] == "Orchestrator (Neon)"
+        assert "supportedReasoningEfforts" not in options[1]
+        assert options[2]["displayName"] == "Claude Opus 5.5"
+        assert options[2]["efforts"] == ["low", "medium", "high"]
+
+    def test_agy_launch_and_pane_permission_helpers(self) -> None:
+        from omnigent.harnesses.antigravity_native.bridge import (
+            agy_launch_permission_mode,
+            agy_permission_mode_from_pane,
+            strip_agy_permission_launch_args,
+        )
+
+        assert agy_launch_permission_mode(["--mode", "accept-edits"]) == "accept-edits"
+        assert agy_launch_permission_mode(["--mode=plan"]) == "plan"
+        assert agy_launch_permission_mode(["--dangerously-skip-permissions"]) == "skip"
+        assert agy_launch_permission_mode(["--model", "gemini-4-neon"]) is None
+
+        assert strip_agy_permission_launch_args(
+            ["--model", "gemini-4-neon", "--mode", "plan", "--dangerously-skip-permissions"]
+        ) == ["--model", "gemini-4-neon"]
+
+        assert (
+            agy_permission_mode_from_pane(
+                "? for shortcuts                         accept-edits · Gemini 4 Neon · high"
+            )
+            == "accept-edits"
+        )
+        assert (
+            agy_permission_mode_from_pane(
+                "? for shortcuts                                 auto · Gemini 4 Neon · high"
+            )
+            == "auto"
+        )
+        assert (
+            agy_permission_mode_from_pane(
+                "? for shortcuts                                 plan · Gemini 4 Neon · high"
+            )
+            == "plan"
+        )
+        assert (
+            agy_permission_mode_from_pane(
+                "? for shortcuts                                        Gemini 4 Neon · high"
+            )
+            == "default"
+        )

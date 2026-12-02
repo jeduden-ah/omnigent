@@ -151,6 +151,9 @@ describe("shouldShowModelPicker", () => {
     // devin mirrors its live model into model_override (the executor types
     // /model when a routed model changes), like opencode/pi.
     expect(shouldShowModelPicker({ labels: { "omnigent.wrapper": "devin-native-ui" } })).toBe(true);
+    expect(
+      shouldShowModelPicker({ labels: { "omnigent.wrapper": "antigravity-native-ui" } }),
+    ).toBe(true);
   });
 
   it("shows the picker for generic ACP sessions with a curated catalog", () => {
@@ -203,6 +206,12 @@ describe("shouldShowEffortPicker", () => {
     expect(shouldShowEffortPicker({ labels: { "omnigent.wrapper": "devin-native-ui" } })).toBe(
       true,
     );
+  });
+
+  it("shows effort controls for antigravity-native", () => {
+    expect(
+      shouldShowEffortPicker({ labels: { "omnigent.wrapper": "antigravity-native-ui" } }),
+    ).toBe(true);
   });
 
   it("hides effort controls for other wrappers and missing labels", () => {

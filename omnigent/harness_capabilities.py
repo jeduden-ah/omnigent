@@ -61,6 +61,8 @@ class EffortFamily(str, Enum):
     # The real codex process is the per-model authority on reasoning levels
     # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
     CODEX_NATIVE = "codex-native"
+    # Native ``agy`` CLI accepts ``low|medium|high|xhigh|max`` via ``--effort`` / ``/effort``.
+    ANTIGRAVITY_NATIVE = "antigravity-native"
 
 
 class ModelFamily(str, Enum):

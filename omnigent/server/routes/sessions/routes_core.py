@@ -146,6 +146,7 @@ from omnigent.server.routes._errors import session_not_found as _session_not_fou
 from omnigent.server.routes._host_launch import _deployment_is_sharded
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.common import (
+    _ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
@@ -192,6 +193,7 @@ from omnigent.server.routes._sessions.helpers import (
     _owns_host_runner,
     _parse_session_create_metadata,
     _permission_level_from_grants,
+    _pin_antigravity_permission_launch_args,
     _pin_claude_permission_launch_args,
     _presentation_labels_for_agent,
     _prune_session_read_state,
@@ -3844,10 +3846,16 @@ def register_core_routes(
                 from omnigent.harnesses.devin_native.bridge import DEVIN_PERMISSION_MODES
 
                 allowed_permission_modes = DEVIN_PERMISSION_MODES
+            elif wrapper_for_permission_mode == _ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE:
+                from omnigent.harnesses.antigravity_native.bridge import (
+                    AGY_SWITCHABLE_PERMISSION_MODES,
+                )
+
+                allowed_permission_modes = AGY_SWITCHABLE_PERMISSION_MODES
             else:
                 raise OmnigentError(
-                    "permission_mode is only supported for claude-native and "
-                    "devin-native sessions",
+                    "permission_mode is only supported for claude-native, "
+                    "devin-native, and antigravity-native sessions",
                     code=ErrorCode.INVALID_INPUT,
                 )
             if body.permission_mode not in allowed_permission_modes:
@@ -4710,10 +4718,19 @@ def register_core_routes(
             # against ``updated`` (the post-write row), not the pre-update
             # snapshot, so a combined PATCH that also set terminal_launch_args
             # keeps those.
-            _merged_permission_args = _pin_claude_permission_launch_args(
-                updated.terminal_launch_args,
-                _confirmed_permission_mode,
-            )
+            if (
+                updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+                == _ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE
+            ):
+                _merged_permission_args = _pin_antigravity_permission_launch_args(
+                    updated.terminal_launch_args,
+                    _confirmed_permission_mode,
+                )
+            else:
+                _merged_permission_args = _pin_claude_permission_launch_args(
+                    updated.terminal_launch_args,
+                    _confirmed_permission_mode,
+                )
             if updated.terminal_launch_args != _merged_permission_args:
                 await asyncio.to_thread(
                     conversation_store.update_conversation,

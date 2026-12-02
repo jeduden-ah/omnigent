@@ -8710,7 +8710,7 @@ def create_runner_app(
                 _session_reasoning_effort[conversation_id] = effort
             else:
                 _session_reasoning_effort.pop(conversation_id, None)
-            if harness in ("claude-native", "pi-native", "devin-native"):
+            if harness in ("claude-native", "pi-native", "devin-native", "antigravity-native"):
                 if harness == "pi-native":
                     return await _handle_pi_native_effort_change(
                         conversation_id,
@@ -8718,6 +8718,11 @@ def create_runner_app(
                     )
                 if harness == "devin-native":
                     return await _handle_devin_native_effort_change(
+                        conversation_id,
+                        effort,
+                    )
+                if harness == "antigravity-native":
+                    return await _handle_antigravity_native_effort_change(
                         conversation_id,
                         effort,
                     )
@@ -8737,6 +8742,7 @@ def create_runner_app(
                 "kiro-native",
                 "devin-native",
                 "pi-native",
+                "antigravity-native",
             ):
                 model = body.get("model") if isinstance(body, dict) else None
                 if model is not None and not isinstance(model, str):
@@ -8790,6 +8796,11 @@ def create_runner_app(
                         conversation_id,
                         model,
                     )
+                if harness == "antigravity-native":
+                    return await _handle_antigravity_native_model_change(
+                        conversation_id,
+                        model,
+                    )
                 return await _handle_claude_native_model_change(
                     conversation_id,
                     model,
@@ -8816,7 +8827,7 @@ def create_runner_app(
 
         if body_type == "permission_mode_change":
             harness = _session_harness_name(conversation_id)
-            if harness in ("claude-native", "devin-native"):
+            if harness in ("claude-native", "devin-native", "antigravity-native"):
                 mode = body.get("permission_mode") if isinstance(body, dict) else None
                 if mode is not None and not isinstance(mode, str):
                     return JSONResponse(
@@ -8828,6 +8839,11 @@ def create_runner_app(
                     )
                 if harness == "devin-native":
                     return await _handle_devin_native_permission_mode_change(
+                        conversation_id,
+                        mode,
+                    )
+                if harness == "antigravity-native":
+                    return await _handle_antigravity_native_permission_mode_change(
                         conversation_id,
                         mode,
                     )
@@ -9261,6 +9277,15 @@ def create_runner_app(
         server_client=server_client,
     )
     _codex_native_model_options = _native_controls.codex_native_model_options
+    _handle_antigravity_native_effort_change = (
+        _native_controls.handle_antigravity_native_effort_change
+    )
+    _handle_antigravity_native_model_change = (
+        _native_controls.handle_antigravity_native_model_change
+    )
+    _handle_antigravity_native_permission_mode_change = (
+        _native_controls.handle_antigravity_native_permission_mode_change
+    )
     _handle_claude_native_btw_dismiss = _native_controls.handle_claude_native_btw_dismiss
     _handle_claude_native_clear = _native_controls.handle_claude_native_clear
     _handle_claude_native_compact = _native_controls.handle_claude_native_compact

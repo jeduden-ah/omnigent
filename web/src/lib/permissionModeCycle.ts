@@ -12,7 +12,11 @@ import {
 import { isCodexNativeSession } from "@/lib/codexPlanMode";
 import { modelPickerKindForConv } from "@/lib/composerCapabilities";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { DEVIN_NATIVE_PERMISSION_MODES } from "@/lib/nativeHarnessModes";
+import {
+  AGY_NATIVE_SKIP_MODES,
+  AGY_NATIVE_SWITCHABLE_PERMISSION_MODES,
+  DEVIN_NATIVE_PERMISSION_MODES,
+} from "@/lib/nativeHarnessModes";
 
 /** The key fields the cycle check reads from a React keyboard event. */
 export interface PermissionModeCycleKeyEvent {
@@ -80,16 +84,18 @@ export function nextPermissionModePress(
 }
 
 /** Which vocabulary a session's permission chip uses. */
-export type PermissionChipKind = "claude" | "devin" | "codex";
+export type PermissionChipKind = "claude" | "devin" | "codex" | "antigravity";
 
 /**
  * The vocabulary of a session's permission chip, or null when its harness has
- * none. Same precedence as the main composer: Devin, then Claude, then Codex.
+ * none. Same precedence as the main composer: Devin, Antigravity, then Claude, then Codex.
  */
 export function permissionChipKind(
   session: Parameters<typeof modelPickerKindForConv>[0],
 ): PermissionChipKind | null {
-  if (modelPickerKindForConv(session) === "devin") return "devin";
+  const pickerKind = modelPickerKindForConv(session);
+  if (pickerKind === "devin") return "devin";
+  if (pickerKind === "antigravity") return "antigravity";
   if (isClaudeNativeSession(session)) return "claude";
   if (isCodexNativeSession(session)) return "codex";
   return null;
@@ -113,6 +119,14 @@ export function permissionChip(
       value: claudePermissionMode,
       label:
         DEVIN_NATIVE_PERMISSION_MODES.find((mode) => mode.value === claudePermissionMode)?.label ??
+        claudePermissionMode,
+    };
+  if (kind === "antigravity")
+    return {
+      options: AGY_NATIVE_SWITCHABLE_PERMISSION_MODES,
+      value: claudePermissionMode,
+      label:
+        AGY_NATIVE_SKIP_MODES.find((mode) => mode.value === claudePermissionMode)?.label ??
         claudePermissionMode,
     };
   return {

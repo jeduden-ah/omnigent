@@ -63,11 +63,13 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
+import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -162,6 +164,103 @@ _SESSION_LABELS = {
     _UI_MODE_LABEL_KEY: _UI_MODE_TERMINAL_VALUE,
     _WRAPPER_LABEL_KEY: _WRAPPER_LABEL_VALUE,
 }
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_AGY_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+_AGY_EFFORT_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_AGY_EFFORT_DISPLAY_RE = re.compile(r"^(?P<base>.+?)\s*\((?P<effort>Low|Medium|High|XHigh|Max)\)$")
+_AGY_MODEL_LIST_TIMEOUT_S = 25.0
+
+
+def parse_agy_cli_model_options(stdout: str) -> list[dict[str, object]]:
+    """Parse ``agy models`` output into picker-ready model family options.
+
+    ``agy models`` lists each effort variant on its own row, e.g.
+    ``gemini-4-neon-high  Gemini 4 Neon (High)``. Variants sharing a base family
+    are grouped into one picker row with ``supportedReasoningEfforts`` so the
+    UI's Model + Effort pickers stay aligned with ``agy --model <family> --effort <rung>``.
+    Standalone models without an effort suffix stay single rows with no effort list.
+    """
+    cleaned = _ANSI_ESCAPE_RE.sub("", stdout)
+    order: list[str] = []
+    entries: dict[str, dict[str, object]] = {}
+    family_efforts: dict[str, set[str]] = {}
+    family_default_effort: dict[str, str] = {}
+
+    for raw_line in cleaned.splitlines():
+        # Strip spinner overwrites separated by carriage return.
+        line = raw_line.rsplit("\r", 1)[-1].strip()
+        if not line:
+            continue
+        parts = re.split(r"\s{2,}", line, maxsplit=1)
+        if len(parts) < 2:
+            parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        model_id = parts[0].strip()
+        display_name = parts[1].strip()
+        if not model_id or not display_name or not _AGY_MODEL_ID_RE.fullmatch(model_id):
+            continue
+
+        effort_match = _AGY_EFFORT_DISPLAY_RE.fullmatch(display_name)
+        matched_effort: str | None = None
+        base_id = model_id
+        base_display = display_name
+        if effort_match is not None:
+            candidate_effort = effort_match.group("effort").lower()
+            suffix = f"-{candidate_effort}"
+            if model_id.lower().endswith(suffix) and len(model_id) > len(suffix):
+                matched_effort = candidate_effort
+                base_id = model_id[: -len(suffix)]
+                base_display = effort_match.group("base").strip()
+
+        if base_id not in entries:
+            order.append(base_id)
+            entries[base_id] = {
+                "id": base_id,
+                "displayName": base_display,
+                "isDefault": len(order) == 1,
+            }
+        if matched_effort is not None:
+            family_efforts.setdefault(base_id, set()).add(matched_effort)
+            family_default_effort.setdefault(base_id, matched_effort)
+
+    options: list[dict[str, object]] = []
+    for base_id in order:
+        option = dict(entries[base_id])
+        efforts_set = family_efforts.get(base_id)
+        if efforts_set:
+            ordered_efforts = [e for e in _AGY_EFFORT_ORDER if e in efforts_set]
+            option["efforts"] = ordered_efforts
+            option["supportedReasoningEfforts"] = [
+                {"reasoningEffort": effort} for effort in ordered_efforts
+            ]
+            default_effort = family_default_effort.get(base_id)
+            if default_effort is not None:
+                option["defaultReasoningEffort"] = default_effort
+        options.append(option)
+    return options
+
+
+def list_agy_cli_model_options(
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = _AGY_MODEL_LIST_TIMEOUT_S,
+) -> list[dict[str, object]]:
+    """Discover Antigravity picker options from the installed ``agy`` CLI."""
+    try:
+        executable = agy_binary_path()
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    completed = subprocess.run(
+        [executable, "models"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        env=dict(env) if env is not None else None,
+    )
+    return parse_agy_cli_model_options(completed.stdout)
 
 
 @dataclass(frozen=True)

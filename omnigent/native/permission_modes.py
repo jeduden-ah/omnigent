@@ -40,7 +40,13 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
         "ask": ["--mode", "ask"],
         "yolo": ["--yolo"],
     },
-    "antigravity-native": {"default": [], "skip": ["--dangerously-skip-permissions"]},
+    "antigravity-native": {
+        "default": [],
+        "accept-edits": ["--mode", "accept-edits"],
+        "auto": ["--mode", "auto"],
+        "plan": ["--mode", "plan"],
+        "skip": ["--dangerously-skip-permissions"],
+    },
     "devin-native": {
         "normal": [],
         "accept-edits": ["--permission-mode", "accept-edits"],
@@ -122,7 +128,13 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "ask": "read-only",
         "yolo": "full-access",
     },
-    "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "antigravity-native": {
+        "default": "manual",
+        "accept-edits": "edit-automatic",
+        "auto": "automatic",
+        "plan": "read-only",
+        "skip": "full-access",
+    },
 }
 
 # A child spawned to do work inherits these. A planning or read-only parent's

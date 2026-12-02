@@ -526,9 +526,11 @@ export function nativeAgentHasCapability(
 export function nativeAgentHasModelSettings(
   agent: Pick<AvailableAgent, "name" | "harness"> | null | undefined,
 ): boolean {
+  const harness = nativeCodingAgentForAvailableAgent(agent)?.harness;
   return (
     nativeAgentHasCapability(agent, "modelPicker") ||
     nativeAgentHasCapability(agent, "devinMode") ||
-    nativeCodingAgentForAvailableAgent(agent)?.harness === "codex-native"
+    harness === "codex-native" ||
+    harness === "antigravity-native"
   );
 }

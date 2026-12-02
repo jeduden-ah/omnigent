@@ -6,6 +6,7 @@ import { nativeCodingAgentForHarness, WRAPPER_LABEL_KEY } from "@/lib/nativeCodi
 
 const CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.permission_mode";
 const CLAUDE_NATIVE_WRAPPER = nativeCodingAgentForHarness("claude-native")?.wrapperLabel;
+const ANTIGRAVITY_NATIVE_WRAPPER = nativeCodingAgentForHarness("antigravity-native")?.wrapperLabel;
 
 /** Whether a session runs the claude-native wrapper. Fails closed. */
 export function isClaudeNativeSession(
@@ -101,5 +102,16 @@ export function claudePermissionModeFromSession(
   const args = session?.terminalLaunchArgs ?? [];
   const flagIndex = args.indexOf("--permission-mode");
   if (flagIndex >= 0 && flagIndex + 1 < args.length) return args[flagIndex + 1];
+  if (session?.labels?.[WRAPPER_LABEL_KEY] === ANTIGRAVITY_NATIVE_WRAPPER) {
+    if (args.includes("--dangerously-skip-permissions")) return "skip";
+    const modeIndex = args.indexOf("--mode");
+    if (modeIndex >= 0 && modeIndex + 1 < args.length) return args[modeIndex + 1];
+    const eqMode = args.find((arg) => arg.startsWith("--mode="));
+    if (eqMode) {
+      const value = eqMode.slice("--mode=".length);
+      if (value) return value;
+    }
+    return "default";
+  }
   return null;
 }

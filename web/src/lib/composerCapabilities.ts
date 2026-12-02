@@ -21,7 +21,16 @@ const PI_NATIVE_EFFORT_LEVELS = [
 ] as const;
 
 export type NativeModelPickerKind =
-  "claude" | "codex" | "cursor" | "kiro" | "opencode" | "pi" | "devin" | "acp" | "configured";
+  | "claude"
+  | "codex"
+  | "cursor"
+  | "kiro"
+  | "opencode"
+  | "pi"
+  | "devin"
+  | "antigravity"
+  | "acp"
+  | "configured";
 
 /** Preserve inherited effort; clear an explicit choice that the new model cannot use. */
 export function effortAfterModelChange(
@@ -88,7 +97,8 @@ export function effortLevelsForConv(
       return CLAUDE_NATIVE_EFFORT_LEVELS;
     case "devin-native-ui":
     case "codex-native-ui":
-      // Both catalogs declare effort per model; Devin encodes it as a model variant.
+    case "antigravity-native-ui":
+      // These catalogs declare effort per model.
       return codexEffortLevelsForModel(codexModelOptions, currentModel);
     case "pi-native-ui":
       return PI_NATIVE_EFFORT_LEVELS;
@@ -142,6 +152,9 @@ export function modelPickerKindForConv(
     case "pi-native-ui":
       // Pi applies switches through setModel and mirrors /model picks to model_override.
       return "pi";
+    case "antigravity-native-ui":
+      // Antigravity applies /model switches in the live TUI and mirrors model changes.
+      return "antigravity";
     default:
       if (conv?.inferenceConfigured) return "configured";
       // Generic ACP sessions carry no wrapper label; the server canonicalizes

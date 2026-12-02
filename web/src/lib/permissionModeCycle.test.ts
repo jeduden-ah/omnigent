@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import { CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES } from "./claudePermissionMode";
 import { CODEX_NATIVE_RUNTIME_APPROVAL_PRESETS } from "./codexApprovalMode";
-import { DEVIN_NATIVE_PERMISSION_MODES } from "./nativeHarnessModes";
+import {
+  AGY_NATIVE_SWITCHABLE_PERMISSION_MODES,
+  DEVIN_NATIVE_PERMISSION_MODES,
+} from "./nativeHarnessModes";
 import {
   isPermissionModeCycleKey,
   nextCycledPermissionMode,
@@ -130,6 +133,7 @@ describe("permissionChipKind", () => {
   it.each([
     ["claude-code-native-ui", "claude"],
     ["devin-native-ui", "devin"],
+    ["antigravity-native-ui", "antigravity"],
     ["codex-native-ui", "codex"],
     ["cursor-native-ui", null],
   ])("maps the %s wrapper to %s", (wrapper, kind) => {
@@ -156,6 +160,16 @@ describe("permissionChip", () => {
     expect(permissionChip("devin", "smart", "")).toMatchObject({
       options: DEVIN_NATIVE_PERMISSION_MODES,
       value: "smart",
+    });
+    expect(permissionChip("antigravity", "accept-edits", "")).toEqual({
+      options: AGY_NATIVE_SWITCHABLE_PERMISSION_MODES,
+      value: "accept-edits",
+      label: "Accept edits",
+    });
+    expect(permissionChip("antigravity", "skip", "")).toEqual({
+      options: AGY_NATIVE_SWITCHABLE_PERMISSION_MODES,
+      value: "skip",
+      label: "Skip permissions",
     });
   });
 

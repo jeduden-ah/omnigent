@@ -7183,6 +7183,10 @@ async def _auto_create_antigravity_terminal(
     # agy model label from the session's model_override (None lets agy default).
     _model_override = snapshot.get("model_override")
     model = _model_override if isinstance(_model_override, str) and _model_override else None
+    _reasoning_effort = snapshot.get("reasoning_effort")
+    reasoning_effort = (
+        _reasoning_effort if isinstance(_reasoning_effort, str) and _reasoning_effort else None
+    )
 
     # Bridge id mirrors the CLI/harness derivation: the session's bridge-id
     # label when present (so the spawn env built by
@@ -7214,11 +7218,10 @@ async def _auto_create_antigravity_terminal(
         build_agy_launch,
         conversation_id=external_session_id if resume else None,
         model=model,
+        effort=reasoning_effort,
         resume=resume,
         # Web-attended: a web client drives agy's request-review prompt over the
-        # tunnel, so this is NOT headless. Bypass comes only via the pass-through
-        # args below (see docstring). permission_mode is left unset for the same
-        # reason — the runner has no separate per-tool mode to map here.
+        # tunnel, so this is NOT headless. Mode/bypass flags ride terminal_launch_args.
         permission_mode=None,
         headless=False,
         extra_args=terminal_launch_args,

@@ -21,7 +21,7 @@ describe("nativePermissionOptions", () => {
       "default",
     ],
     ["cursor-native", ["default", "auto-review", "plan", "ask", "yolo"], "default"],
-    ["antigravity-native", ["default", "skip"], "default"],
+    ["antigravity-native", ["default", "accept-edits", "auto", "plan", "skip"], "default"],
     ["devin-native", ["normal", "accept-edits", "smart", "dangerous"], "normal"],
     ["unknown-harness", [], null],
     [null, [], null],

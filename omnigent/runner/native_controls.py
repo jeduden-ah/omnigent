@@ -303,6 +303,15 @@ class NativeControls:
     """Native-harness control handlers the runner app's event dispatch calls."""
 
     codex_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
+    handle_antigravity_native_effort_change: Callable[
+        [str, str | None], Coroutine[Any, Any, Response]
+    ]
+    handle_antigravity_native_model_change: Callable[
+        [str, str | None], Coroutine[Any, Any, Response]
+    ]
+    handle_antigravity_native_permission_mode_change: Callable[
+        [str, str | None], Coroutine[Any, Any, Response]
+    ]
     handle_claude_native_btw_dismiss: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
@@ -1782,6 +1791,113 @@ def build_native_controls(
             )
         return Response(status_code=204)
 
+    async def _antigravity_native_bridge_dir(conv_id: str) -> Path:
+        from omnigent.harnesses.antigravity_native.bridge import (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            bridge_dir_for_bridge_id,
+        )
+
+        bridge_id = conv_id
+        try:
+            resp = await server_client.get(
+                f"/v1/sessions/{urllib.parse.quote(conv_id, safe='')}",
+                params=_SESSION_METADATA_PARAMS,
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                labels = payload.get("labels") if isinstance(payload, dict) else None
+                if isinstance(labels, dict):
+                    raw_bid = labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY)
+                    if isinstance(raw_bid, str) and raw_bid:
+                        bridge_id = raw_bid
+        except Exception:  # fall back to session id
+            _logger.debug("antigravity-native bridge_id lookup failed for %s", conv_id)
+        return bridge_dir_for_bridge_id(bridge_id)
+
+    async def _handle_antigravity_native_model_change(
+        conv_id: str,
+        model: str | None,
+    ) -> Response:
+        from omnigent.harnesses.antigravity_native.bridge import inject_model_command
+
+        if model is None or not model.strip():
+            return Response(status_code=204)
+        bridge_dir = await _antigravity_native_bridge_dir(conv_id)
+        try:
+            await asyncio.to_thread(
+                inject_model_command,
+                bridge_dir,
+                model=model.strip(),
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_model_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="antigravity-native model change"
+                    ),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_antigravity_native_effort_change(
+        conv_id: str,
+        effort: str | None,
+    ) -> Response:
+        from omnigent.harnesses.antigravity_native.bridge import inject_effort_command
+
+        if effort is None or not effort.strip():
+            return Response(status_code=204)
+        bridge_dir = await _antigravity_native_bridge_dir(conv_id)
+        try:
+            await asyncio.to_thread(
+                inject_effort_command,
+                bridge_dir,
+                effort=effort.strip(),
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_effort_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="antigravity-native effort change"
+                    ),
+                },
+            )
+        return Response(status_code=204)
+
+    async def _handle_antigravity_native_permission_mode_change(
+        conv_id: str,
+        mode: str | None,
+    ) -> Response:
+        from omnigent.harnesses.antigravity_native.bridge import inject_permission_mode
+
+        if mode is None or not mode.strip():
+            return Response(status_code=204)
+        bridge_dir = await _antigravity_native_bridge_dir(conv_id)
+        try:
+            settled = await asyncio.to_thread(
+                inject_permission_mode,
+                bridge_dir,
+                mode=mode.strip(),
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "antigravity_native_permission_mode_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="antigravity-native permission mode change"
+                    ),
+                },
+            )
+        return JSONResponse(status_code=200, content={"permission_mode": settled})
+
     async def _handle_devin_native_model_change(
         conv_id: str,
         model: str | None,
@@ -2641,6 +2757,11 @@ def build_native_controls(
 
     return NativeControls(
         codex_native_model_options=_codex_native_model_options,
+        handle_antigravity_native_effort_change=_handle_antigravity_native_effort_change,
+        handle_antigravity_native_model_change=_handle_antigravity_native_model_change,
+        handle_antigravity_native_permission_mode_change=(
+            _handle_antigravity_native_permission_mode_change
+        ),
         handle_claude_native_btw_dismiss=_handle_claude_native_btw_dismiss,
         handle_claude_native_clear=_handle_claude_native_clear,
         handle_claude_native_compact=_handle_claude_native_compact,

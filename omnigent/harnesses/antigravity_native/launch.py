@@ -55,8 +55,17 @@ _logger = logging.getLogger(__name__)
 # so there is no per-tool / web-routed gate. Omnigent therefore maps its
 # ``permission_mode`` onto this single flag.
 _SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
-# Omnigent permission mode that maps to agy's all-or-nothing bypass.
-_BYPASS_PERMISSION_MODE = "bypassPermissions"
+# Omnigent permission modes that map to agy's all-or-nothing bypass.
+_BYPASS_PERMISSION_MODES = frozenset({"bypassPermissions", "skip"})
+# Execution modes supported by `agy --mode <mode>` (accept-edits, auto, plan).
+_AGY_MODE_MAP: dict[str, str] = {
+    "accept-edits": "accept-edits",
+    "acceptEdits": "accept-edits",
+    "auto": "auto",
+    "plan": "plan",
+}
+_AGY_EFFORT_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_AGY_EFFORT_SET: frozenset[str] = frozenset(_AGY_EFFORT_ORDER)
 # Fallback binary path when ``agy`` is not on PATH.
 _AGY_FALLBACK_PATH = Path.home() / ".local" / "bin" / "agy"
 # Install instructions surfaced in the RuntimeError when agy is missing.
@@ -187,9 +196,37 @@ def should_skip_permissions(
         autonomous / server-spawned / detached launch).
     :returns: ``True`` when the bypass flag should be appended to the agy argv.
     """
-    if permission_mode == _BYPASS_PERMISSION_MODE:
+    if permission_mode in _BYPASS_PERMISSION_MODES:
         return True
     return headless
+
+
+def resolve_agy_launch_model_and_effort(
+    model: str | None,
+    effort: str | None,
+) -> tuple[str | None, str | None]:
+    """Reconcile ``--model`` and ``--effort`` so ``agy`` never rejects the pair.
+
+    ``agy`` errors when a model id already carries an effort suffix that
+    conflicts with ``--effort`` (e.g. ``--model gemini-4-neon-high --effort low``),
+    and when ``--effort`` is passed with a model that has no effort variants
+    (e.g. ``gemini-pro-orchestrator-*``). Stripping a trailing effort suffix when
+    ``effort`` is set lets ``agy`` resolve the requested ``(family, effort)`` pair.
+    """
+    clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+    clean_effort = effort.strip().lower() if isinstance(effort, str) and effort.strip() else None
+    if clean_effort is not None and clean_effort not in _AGY_EFFORT_SET:
+        clean_effort = None
+    if clean_model is not None and clean_effort is not None:
+        lower = clean_model.lower()
+        if "orchestrator" in lower:
+            return clean_model, None
+        for suffix in _AGY_EFFORT_ORDER:
+            token = f"-{suffix}"
+            if lower.endswith(token) and len(clean_model) > len(token):
+                clean_model = clean_model[: -len(token)]
+                break
+    return clean_model, clean_effort
 
 
 def build_agy_launch(
@@ -198,6 +235,7 @@ def build_agy_launch(
     model: str | None,
     resume: bool,
     permission_mode: str | None = None,
+    effort: str | None = None,
     headless: bool = False,
     extra_args: tuple[str, ...] = (),
     log_dir: Path | None = None,
@@ -222,14 +260,11 @@ def build_agy_launch(
 
     **Permission mode → agy flag.** ``--dangerously-skip-permissions`` is
     appended when :func:`should_skip_permissions` says so — i.e. when
-    ``permission_mode == "bypassPermissions"`` OR the launch is *headless*
-    (no interactive client will attach to answer agy's ``request-review``
-    prompt, which would otherwise hang an unattended turn). Otherwise it is
-    omitted so agy's default ``request-review`` prompts the attached user. This
-    is the *only* pre-emptive control agy honors; it is all-or-nothing and
-    cannot be routed to the web UI or made per-tool (the genuine Omnigent policy
-    gate for this harness is post-hoc/audit-only). The flag is not duplicated
-    when *extra_args* already carries it.
+    ``permission_mode`` is ``"bypassPermissions"`` / ``"skip"`` OR the launch is
+    *headless*. Otherwise ``accept-edits``, ``auto``, and ``plan`` map to
+    ``--mode <mode>``, and ``default`` / ``None`` omits mode flags so agy uses
+    its own default. Flags are not duplicated when *extra_args* already carries
+    them.
 
     Both launch paths resolve setup credentials here and pass the resulting
     environment to the child. The terminal spec supplies the workspace cwd.
@@ -237,13 +272,15 @@ def build_agy_launch(
     :param conversation_id: agy's real conversation id to resume, e.g.
         ``"68caaeac-..."``. Required (non-``None``) when ``resume=True``;
         ignored when ``resume=False``.
-    :param model: Optional model label, e.g. ``"gemini-2.5-pro"``.
+    :param model: Optional model label, e.g. ``"gemini-4-neon"``.
         ``None`` omits ``--model`` so agy uses its default.
     :param resume: ``True`` to resume an existing conversation; ``False``
         to start a fresh one.
     :param permission_mode: The session's effective Omnigent permission mode,
-        e.g. ``"bypassPermissions"``. ``None`` (the default) is a non-bypass
-        mode. See :func:`should_skip_permissions`.
+        e.g. ``"bypassPermissions"``, ``"skip"``, ``"accept-edits"``,
+        ``"auto"``, ``"plan"``, or ``"default"``.
+    :param effort: Optional reasoning effort passed via ``--effort``
+        (``low|medium|high|xhigh|max``).
     :param headless: ``True`` when no interactive client will attach to the agy
         TUI (sandbox / autonomous / server-spawned / detached). Forces the
         bypass flag so agy does not hang waiting for a ``request-review``
@@ -261,7 +298,11 @@ def build_agy_launch(
     :raises RuntimeError: When the agy executable cannot be found.
     """
     launch = resolve_native_antigravity_launch(model=model)
-    model = launch.model
+    has_extra_effort = any(arg == "--effort" or arg.startswith("--effort=") for arg in extra_args)
+    resolved_model, resolved_effort = resolve_agy_launch_model_and_effort(
+        launch.model,
+        None if has_extra_effort else effort,
+    )
     argv: list[str] = [agy_binary_path()]
     if not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args):
         argv.append(f"--csrf_token={secrets.token_urlsafe(32)}")
@@ -271,15 +312,19 @@ def build_agy_launch(
         if not conversation_id:
             raise ValueError("Resuming an agy conversation requires a conversation id.")
         argv.extend(["--conversation", conversation_id])
-    if model is not None:
-        argv.extend(["--model", model])
-    # Append the coarse bypass flag iff permission mode / headless calls for it,
-    # and only when the caller's pass-through args have not already added it
-    # (a user can pass it explicitly; avoid a confusing duplicate).
-    if should_skip_permissions(permission_mode=permission_mode, headless=headless) and (
-        _SKIP_PERMISSIONS_FLAG not in extra_args
+    if resolved_model is not None and not any(
+        arg == "--model" or arg.startswith("--model=") for arg in extra_args
     ):
-        argv.append(_SKIP_PERMISSIONS_FLAG)
+        argv.extend(["--model", resolved_model])
+    if resolved_effort is not None:
+        argv.extend(["--effort", resolved_effort])
+    if should_skip_permissions(permission_mode=permission_mode, headless=headless):
+        if _SKIP_PERMISSIONS_FLAG not in extra_args:
+            argv.append(_SKIP_PERMISSIONS_FLAG)
+    elif permission_mode in _AGY_MODE_MAP and not any(
+        arg == "--mode" or arg.startswith("--mode=") for arg in extra_args
+    ):
+        argv.extend(["--mode", _AGY_MODE_MAP[permission_mode]])
     argv.extend(extra_args)
 
     return argv, launch.extra_env

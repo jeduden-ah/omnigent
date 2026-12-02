@@ -332,7 +332,7 @@ export function ForkRunConfig({
   // Codex resolves its own catalog, so it gets a model row even though it lacks
   // the modelPicker capability (mirrors the new-session dialog).
   const isCodex = targetHarness === "codex-native";
-  const showModel = hasModelPicker || isCodex;
+  const showModel = hasModelPicker || isCodex || targetHarness === "antigravity-native";
 
   // Live model catalog for the target harness on the picked host. Only the
   // native harnesses that expose a picker resolve a catalog; others pass a

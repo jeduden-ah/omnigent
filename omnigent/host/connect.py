@@ -4460,6 +4460,34 @@ class HostProcess:
                 models=with_source(devin_models),
             )
 
+        if harness == "antigravity-native":
+            # agy authenticates through its own login or Gemini key; shell
+            # ``agy models`` to preview the grouped model family + effort catalog.
+            try:
+                from omnigent.harnesses.antigravity_native.main import (
+                    list_agy_cli_model_options,
+                )
+
+                agy_models = await asyncio.to_thread(list_agy_cli_model_options)
+            except click.ClickException as exc:
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error=str(exc),
+                )
+            except Exception:  # no catalog, never a crash
+                _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="failed to resolve Antigravity model options",
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=with_source(agy_models),
+            )
+
         if is_claude_sdk_harness_name(harness):
             # SDK-mode Claude is a pass-through client with no model catalog
             # of its own, so the endpoint listing IS the harness truth — the

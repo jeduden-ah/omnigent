@@ -3403,6 +3403,18 @@ def _pin_claude_permission_launch_args(
     return [*stripped, "--permission-mode", mode]
 
 
+def _pin_antigravity_permission_launch_args(
+    existing_args: list[str] | None,
+    mode: str,
+) -> list[str]:
+    """Pin an agy permission mode in ``terminal_launch_args`` using ``--mode`` / skip flags."""
+    from omnigent.harnesses.antigravity_native.bridge import strip_agy_permission_launch_args
+
+    stripped = strip_agy_permission_launch_args(existing_args)
+    mode_args = PERMISSION_LAUNCH_ARGS["antigravity-native"].get(mode, [])
+    return [*stripped, *mode_args]
+
+
 async def _handle_external_session_todos(
     session_id: str,
     body: SessionEventInput,
@@ -11459,22 +11471,25 @@ def _derive_terminal_launch_args_from_spec(
             )
         return None
     if harness == _ANTIGRAVITY_NATIVE_HARNESS:
-        # Opt-IN, matched exactly like the runner's should_skip_permissions;
-        # other modes have no agy analogue and leave args unset.
         mode = spec.executor.config.get("permission_mode")
         if isinstance(mode, str):
+            agy_modes = PERMISSION_LAUNCH_ARGS[_ANTIGRAVITY_NATIVE_HARNESS]
             if mode == "bypassPermissions":
                 return _validate_terminal_launch_args(["--dangerously-skip-permissions"])
+            if mode == "acceptEdits":
+                return _validate_terminal_launch_args(["--mode", "accept-edits"])
+            if mode in agy_modes:
+                return _validate_terminal_launch_args(list(agy_modes[mode]) or None)
             if mode:
                 _logger.debug(
                     "antigravity-native sub-spec permission_mode=%r has no agy analogue; "
-                    "launching without --dangerously-skip-permissions.",
+                    "launching without mode flags.",
                     mode,
                 )
         elif mode is not None:
             _logger.debug(
                 "antigravity-native sub-spec has unrecognized permission_mode=%r; "
-                "launching without --dangerously-skip-permissions.",
+                "launching without mode flags.",
                 mode,
             )
         return None
@@ -13452,6 +13467,7 @@ __all__ = [
     "_persist_policy_deny_sentinel",
     "_persist_session_status_error_labels",
     "_persist_stored_session_bundle",
+    "_pin_antigravity_permission_launch_args",
     "_pin_claude_permission_launch_args",
     "_policy_notice_from_ensure_response",
     "_poll_request_disconnect",

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -1999,3 +2000,168 @@ def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
     del session_id
     pane = instance.last_pane_text() or ""
     return _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane
+
+
+#: Default agy execution mode when no ``--mode`` or bypass flag is passed.
+AGY_DEFAULT_PERMISSION_MODE = "default"
+#: All create-time permission modes agy supports.
+AGY_PERMISSION_MODES: tuple[str, ...] = ("default", "accept-edits", "auto", "plan", "skip")
+#: Modes reachable via agy's in-session ``Shift+Tab`` cycle.
+AGY_SWITCHABLE_PERMISSION_MODES: tuple[str, ...] = ("default", "accept-edits", "auto", "plan")
+
+_AGY_PERMISSION_FOOTER_MARKERS: tuple[tuple[str, str], ...] = (
+    ("accept-edits ·", "accept-edits"),
+    ("auto ·", "auto"),
+    ("plan ·", "plan"),
+)
+_AGY_PERMISSION_CYCLE_MAX_PRESSES = 6
+_AGY_PERMISSION_SETTLE_S = 0.25
+
+
+def agy_launch_permission_mode(args: Sequence[str] | None) -> str | None:
+    """Extract the permission mode encoded in agy's ``terminal_launch_args``."""
+    if not args:
+        return None
+    mode: str | None = None
+    index = 0
+    arg_list = list(args)
+    while index < len(arg_list):
+        token = arg_list[index]
+        if token == "--dangerously-skip-permissions":
+            mode = "skip"
+            index += 1
+        elif token == "--mode" and index + 1 < len(arg_list):
+            candidate = arg_list[index + 1].strip()
+            if candidate:
+                mode = candidate
+            index += 2
+        elif token.startswith("--mode="):
+            candidate = token.split("=", 1)[1].strip()
+            if candidate:
+                mode = candidate
+            index += 1
+        else:
+            index += 1
+    return mode
+
+
+def strip_agy_permission_launch_args(args: Sequence[str] | None) -> list[str]:
+    """Remove agy permission flags (``--mode`` / ``--dangerously-skip-permissions``)."""
+    if not args:
+        return []
+    kept: list[str] = []
+    index = 0
+    arg_list = list(args)
+    while index < len(arg_list):
+        token = arg_list[index]
+        if token == "--dangerously-skip-permissions":
+            index += 1
+        elif token == "--mode":
+            index += 2 if index + 1 < len(arg_list) else 1
+        elif token.startswith("--mode="):
+            index += 1
+        else:
+            kept.append(token)
+            index += 1
+    return kept
+
+
+def agy_permission_mode_from_pane(pane: str) -> str:
+    """Read agy's active execution mode from its bottom status footer."""
+    footer_lines = [
+        line.strip().lower()
+        for line in pane.splitlines()
+        if _AGY_IDLE_MARKER in line or _AGY_ACTIVE_MARKER in line
+    ]
+    if not footer_lines:
+        non_empty = [line.strip().lower() for line in pane.splitlines() if line.strip()]
+        footer_lines = non_empty[-3:]
+    for line in reversed(footer_lines):
+        for marker, mode in _AGY_PERMISSION_FOOTER_MARKERS:
+            if marker in line:
+                return mode
+    return AGY_DEFAULT_PERMISSION_MODE
+
+
+def inject_slash_command(
+    bridge_dir: Path,
+    *,
+    command: str,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """Send a single-line agy slash command (e.g. ``/model ...`` or ``/effort ...``)."""
+    if not command.startswith("/"):
+        raise RuntimeError(f"antigravity-native slash command must start with '/': {command!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in command):
+        raise RuntimeError(
+            f"antigravity-native slash command must not carry control bytes: {command!r}"
+        )
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        raise RuntimeError(
+            "the agy terminal is no longer running (the TUI exited); restart the session"
+        )
+    _wait_for_agy_prompt_ready(socket_path, tmux_target, timeout_s=timeout_s)
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
+    _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, command)
+    time.sleep(_TMUX_TYPE_SETTLE_S)
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+
+
+def inject_model_command(
+    bridge_dir: Path,
+    *,
+    model: str,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """Switch the live agy session onto *model* via ``/model <name>``."""
+    inject_slash_command(bridge_dir, command=f"/model {model}", timeout_s=timeout_s)
+
+
+def inject_effort_command(
+    bridge_dir: Path,
+    *,
+    effort: str,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """Switch the live agy session's reasoning effort via ``/effort <level>``."""
+    inject_slash_command(bridge_dir, command=f"/effort {effort}", timeout_s=timeout_s)
+
+
+def inject_permission_mode(
+    bridge_dir: Path,
+    *,
+    mode: str,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> str:
+    """Switch the live agy session onto *mode* by cycling ``Shift+Tab``.
+
+    Verifies the footer marker after each ``BTab`` press so a mode unavailable
+    on the user's account (e.g. ``auto`` on enterprise accounts) fails clearly
+    rather than leaving the session on an unexpected mode.
+    """
+    target = mode.strip()
+    if target not in AGY_SWITCHABLE_PERMISSION_MODES:
+        raise RuntimeError(f"antigravity-native does not expose switchable mode {mode!r}")
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        raise RuntimeError(
+            "the agy terminal is no longer running (the TUI exited); restart the session"
+        )
+    _wait_for_agy_prompt_ready(socket_path, tmux_target, timeout_s=timeout_s)
+    for _press in range(_AGY_PERMISSION_CYCLE_MAX_PRESSES):
+        if agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target)) == target:
+            return target
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
+        time.sleep(_AGY_PERMISSION_SETTLE_S)
+    settled = agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target))
+    if settled == target:
+        return target
+    raise RuntimeError(
+        f"antigravity-native could not reach permission mode {target!r}; the pane is on {settled!r}"
+    )

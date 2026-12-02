@@ -177,6 +177,10 @@ class TestModelFamilyMismatch:
             ("agy", "gemini-3.5-flash"),
             ("google-antigravity", "gemini-2.5-flash"),
             ("antigravity", "gemini-2.5-pro"),
+            # antigravity-native (agy CLI) serves both Gemini and Claude models.
+            ("antigravity-native", "gemini-4-neon"),
+            ("antigravity-native", "claude-opus-5-5"),
+            ("antigravity-native", "claude-sonnet-5-5"),
             ("kiro-native", "claude-sonnet-4.5"),
             ("native-kiro", "gpt-5.4-mini"),
         ],

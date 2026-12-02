@@ -2744,7 +2744,14 @@ function ComposerImpl(
   // Devin shares this control but not Claude's vocabulary: its rungs are
   // normal / accept-edits / smart / dangerous, cycled in the TUI.
   let permissionKind: PermissionChipKind = "codex";
-  if (showClaudePermissionMode) permissionKind = modelPickerKind === "devin" ? "devin" : "claude";
+  if (showClaudePermissionMode) {
+    permissionKind =
+      modelPickerKind === "devin"
+        ? "devin"
+        : modelPickerKind === "antigravity"
+          ? "antigravity"
+          : "claude";
+  }
   const {
     options: permissionOptions,
     label: permissionLabel,
@@ -5289,9 +5296,10 @@ export function shouldShowCodexPlanModeControl(
 export function shouldShowPermissionModeControl(
   conv: { labels?: Record<string, string | null> | null } | null | undefined,
 ): boolean {
-  // Devin cycles its own rungs with Shift+Tab, which the runner drives, so it
-  // gets the same control — with its own vocabulary (see `permissionOptions`).
-  return isClaudeNativeSession(conv) || modelPickerKindForConv(conv) === "devin";
+  // Devin and Antigravity cycle their own modes with Shift+Tab, which the runner
+  // drives, so they share the same control with their own vocabularies.
+  const pickerKind = modelPickerKindForConv(conv);
+  return isClaudeNativeSession(conv) || pickerKind === "devin" || pickerKind === "antigravity";
 }
 
 /**

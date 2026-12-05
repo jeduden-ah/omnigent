@@ -122,7 +122,7 @@ WORKDIR /build
 
 # Manifests + SDK path-deps first so the install layer caches across
 # pure source edits.
-COPY pyproject.toml setup.py ./
+COPY pyproject.toml setup.py uv.lock ./
 # License + third-party attribution travel into the published images (the host
 # and runtime targets COPY /build below), since the image redistributes the
 # dependency bytes baked in by the install step.
@@ -147,7 +147,15 @@ ENV VIRTUAL_ENV=/opt/venv \
 # pyproject.toml declares the sibling SDKs as editable path deps via
 # [tool.uv.sources]. The runtime stages preserve /build/ so the venv's
 # .pth references stay valid.
-RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -e .
+#
+# `uv pip install` resolves against the pyproject ranges and ignores uv.lock,
+# so every install below is constrained to the versions uv.lock pins. Without
+# this, a build picks up whatever the ranges allow on the day it runs (a fresh
+# fastapi against a lagging opentelemetry broke every request). The cockroachdb
+# extra is exported so the psycopg install in server-builder is pinned too.
+RUN uv export --frozen --quiet --no-hashes --no-dev --no-emit-project --no-emit-local \
+        --extra cockroachdb -o /build/uv-constraints.txt
+RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -c /build/uv-constraints.txt -e .
 
 # ── Server builder ──────────────────────────────────────
 # Server-only additions on top of the shared builder: the SPA bundle
@@ -165,7 +173,8 @@ RUN test -f ./omnigent/server/static/web-ui/index.html \
 
 # psycopg[binary] is not a baseline dep — pulled in by the
 # [databricks] extra in pyproject — so add it explicitly here.
-RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} 'psycopg[binary]>=3.1,<4'
+RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -c /build/uv-constraints.txt \
+        'psycopg[binary]>=3.1,<4'
 
 # Optional managed-sandbox provider extras for the SERVER (the launcher imports
 # the provider SDK — e.g. the kubernetes client for `sandbox.provider:
@@ -173,8 +182,17 @@ RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} 'psycopg[binary]
 # with `--build-arg OMNIGENT_EXTRAS=kubernetes` (comma-separate for several).
 ARG OMNIGENT_EXTRAS=
 RUN if [ -n "${OMNIGENT_EXTRAS}" ]; then \
-        uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -e ".[${OMNIGENT_EXTRAS}]"; \
+        uv export --frozen --quiet --no-hashes --no-dev --no-emit-project --no-emit-local \
+            $(printf ' --extra %s' $(echo "${OMNIGENT_EXTRAS}" | tr ',' ' ')) \
+            -o /tmp/uv-extras-constraints.txt \
+     && uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -c /tmp/uv-extras-constraints.txt \
+            -e ".[${OMNIGENT_EXTRAS}]" \
+     && rm /tmp/uv-extras-constraints.txt; \
     fi
+
+# Fail the build if any installed package drifted from uv.lock.
+COPY deploy/docker/check_lock_pins.py /tmp/check_lock_pins.py
+RUN python /tmp/check_lock_pins.py /build/uv.lock && rm /tmp/check_lock_pins.py
 
 # ── Node alias stage ─────────────────────────────────────
 # Pure alias so the host stage can COPY node out of a version-pinned
@@ -396,8 +414,10 @@ RUN set -eu; \
 # site-packages and imports no longer require /build at runtime.
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /build /build
-RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \
+RUN pip install --no-cache-dir -c /build/uv-constraints.txt /build /build/sdks/python-client /build/sdks/ui \
  && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages
+COPY deploy/docker/check_lock_pins.py /tmp/check_lock_pins.py
+RUN python /tmp/check_lock_pins.py /build/uv.lock && rm /tmp/check_lock_pins.py
 
 # Sandbox launchers exec commands through `bash -lc`, and Debian's
 # /etc/profile unconditionally resets PATH for login shells — the ENV

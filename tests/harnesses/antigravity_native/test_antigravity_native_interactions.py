@@ -476,15 +476,18 @@ async def test_permission_reject_delivers_allow_false_and_types_no() -> None:
     )
 
     assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
-    # #1200: Reject drives agy's TUI prompt to option 4 ("No") + Enter.
+    # #1200: Reject drives agy's TUI prompt to its plain "No" row, found by label.
     assert inject_tui.calls == [["agy-permission:reject"]]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persist,digit", [("session", "2"), ("always", "3")])
+@pytest.mark.parametrize(
+    "persist,choice",
+    [("session", "agy-permission:session"), ("always", "agy-permission:persist")],
+)
 @pytest.mark.parametrize("tui_fails", [False, True])
 async def test_persist_accept_uses_only_the_native_menu(
-    persist: str, digit: str, tui_fails: bool, caplog: pytest.LogCaptureFixture
+    persist: str, choice: str, tui_fails: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """RPC must not close the menu before saving, even as a delivery fallback."""
     pending = _pending_permission(step_index=2, persist_pattern="ls")
@@ -509,7 +512,7 @@ async def test_persist_accept_uses_only_the_native_menu(
     )
 
     assert deliver.calls == []
-    assert inject_tui.calls == [[digit, "Enter"]]
+    assert inject_tui.calls == [[choice]]
     if tui_fails:
         assert "not falling back to RPC" in caplog.text
 

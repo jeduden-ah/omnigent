@@ -700,3 +700,141 @@ def test_a_running_turn_at_the_deadline_is_reported_as_running(
     monkeypatch.setattr(_mod.time, "monotonic", lambda: next(ticks, 0.3))
     with pytest.raises(RuntimeError, match="agy is running a turn"):
         _mod._require_agy_prompt_for_keys("/tmp/tmux.sock", "main", timeout_s=0.2)
+
+
+# --- the slash-command picker is not an approval -------------------------------
+
+# agy 1.5.25's slash-command autocomplete, captured verbatim while
+# "/model gemini-4-neon" sat typed in the composer (183x57 pane, blank rows
+# included). Its footer also starts with "↑/↓ Navigate", but it asks for nothing:
+# Enter submits the TYPED command (checked in tmux: with the highlight moved to
+# Low, "/model gemini-4-neon" still set Medium), and C-a C-k closes it.
+_PICKER_FILE = (
+    Path(__file__).parents[2] / "fixtures" / "antigravity" / "model_picker_1.5.25_183x57.txt"
+)
+_PICKER_PANE = _PICKER_FILE.read_text(encoding="utf-8")
+# An unknown "↑/↓ Navigate" footer over numbered Yes/No rows: still an approval.
+_UNKNOWN_FOOTER_APPROVAL_PANE = (
+    "Run this command?\n"
+    "> 1. Yes, run command\n"
+    "  2. No, cancel\n"
+    "\n"
+    "  ↑/↓ Navigate · space Toggle\n" + _APPROVAL_STATUS
+)
+# The picker's own footer over Yes/No rows: the rows win, it is an approval.
+_PICKER_FOOTER_OVER_YES_NO_PANE = _UNKNOWN_FOOTER_APPROVAL_PANE.replace(
+    "↑/↓ Navigate · space Toggle", "↑/↓ Navigate · enter Select · tab Complete"
+)
+
+
+def test_a_slash_command_is_submitted_while_its_picker_is_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """Typing "/model …" opens agy's autocomplete: that is no approval, Enter goes out."""
+    calls = _fake_tmux(monkeypatch, _IDLE_PANE, then=_PICKER_PANE, switch_when=lambda c: "-l" in c)
+    _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.5)
+    assert _sent_keys(calls) == ["C-a", "C-k", "/model gemini-4-neon", "Enter"]
+
+
+def test_a_leftover_picker_is_cleared_before_a_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """A draft "/model …" left with its picker open: clear it (C-a C-k), never Escape
+    (it would cancel a running turn), then switch."""
+    calls = _fake_tmux(
+        monkeypatch, _PICKER_PANE, then=_IDLE_PANE, switch_when=lambda c: c[-1] == "C-k"
+    )
+    _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon-high", timeout_s=0.5)
+    sent = _sent_keys(calls)
+    assert "Escape" not in sent
+    assert sent[-4:] == ["C-a", "C-k", "/model gemini-4-neon-high", "Enter"]
+
+
+def test_a_leftover_picker_does_not_wedge_message_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """Delivery clears the picker's draft and pastes; it is not an approval refusal."""
+    monkeypatch.setattr(_mod, "_PASTE_SETTLE_S", 0.0)
+    monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(_mod, "_VERIFY_PROBE_TIMEOUT_S", 0.05)
+    content = "Reply with exactly WORKING"
+    state = {"pane": _PICKER_PANE}
+    calls: list[list[str]] = []
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        calls.append(list(cmd))
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+        if cmd[-1] == "C-k":
+            state["pane"] = _IDLE_PANE
+        if "paste-buffer" in cmd:
+            state["pane"] = f"> {content}\n? for shortcuts"
+        if cmd[-1] == "Enter":
+            state["pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _run)
+    _mod.inject_user_message_via_tui(_bridge(tmp_path), content=content, timeout_s=0.5)
+    assert any("paste-buffer" in c for c in calls), "the message was not pasted"
+    assert "Escape" not in _sent_keys(calls)
+
+
+def test_the_picker_is_no_approval_menu_for_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """No approval row is pressed in the picker, and a reject sends nothing."""
+    calls = _fake_tmux(monkeypatch, _PICKER_PANE)
+    with pytest.raises(RuntimeError, match="no approval menu"):
+        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
+    assert [c for c in calls if "send-keys" in c] == []
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        _UNKNOWN_FOOTER_APPROVAL_PANE,
+        _PICKER_FOOTER_OVER_YES_NO_PANE,
+        _APPROVAL_PANE,
+        _BORDERED_MENU_PANE,
+    ],
+    ids=["unknown-footer-yes-no", "picker-footer-yes-no", "approval", "trust"],
+)
+def test_approval_detection_stays_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, pane: str
+) -> None:
+    """Yes/No rows, "tab Amend" and "enter Confirm" are approvals whatever else shows."""
+    calls = _fake_tmux(monkeypatch, pane)
+    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval"):
+        _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.5)
+    assert _sent_keys(calls) == []
+
+
+def test_the_auto_mode_notice_shows_its_text_without_expanding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The web UI's notice pill shows ``title`` collapsed and hides ``message``
+    behind an expand: the notice must carry a title."""
+    from omnigent.runner.native import orchestration
+
+    log_file = tmp_path / "agy-0123abcd.log"
+    log_file.write_text(_AGY_LOG_AUTO_REFUSED, encoding="utf-8")
+    _fake_tmux(monkeypatch, _IDLE_PANE)
+    server = _RecordingServer()
+    asyncio.run(
+        orchestration._notice_if_agy_auto_mode_unavailable(
+            session_id="sess-1",
+            server_client=server,  # type: ignore[arg-type]
+            terminal_launch_args=("--mode", "auto"),
+            tmux_socket="/tmp/tmux.sock",
+            tmux_target="main",
+            log_file=log_file,
+            timeout_s=0.2,
+        )
+    )
+    (item,) = [b["data"]["item_data"] for _, b in server.posts]  # type: ignore[index]
+    assert item["level"] == "info"
+    assert item["title"] == "agy auto mode is unavailable for this account"
+    assert "running in default mode, so tools ask for approval" in item["message"]

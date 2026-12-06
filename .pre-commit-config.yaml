@@ -224,7 +224,7 @@ repos:
         # icon.json without a trailing newline — don't "fix" it. Protobuf
         # bindings must stay byte-identical to the generator's output. Terminal
         # pane captures keep their trailing blank rows: tests read them verbatim.
-        exclude: (\.(md|svg)$|/AppIcon\.icon/|^web/src/gen/|^tests/fixtures/antigravity/approval_menu_.*\.txt$)
+        exclude: (\.(md|svg)$|/AppIcon\.icon/|^web/src/gen/|^tests/fixtures/antigravity/(approval_menu|model_picker)_.*\.txt$)
       - id: check-yaml
         name: check yaml syntax
         args: ['--allow-multiple-documents']

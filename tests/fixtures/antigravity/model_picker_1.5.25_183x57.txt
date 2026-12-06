@@ -1,0 +1,57 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.25
+     ▀▀▀▀▀▀       Gemini API key
+    ▀▀▀▀▀▀▀▀      Gemini 3.1 Pro (Low)
+   ▄▀▀    ▀▀▄     ~
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> jo
+
+  Hello! How can I help you today?
+
+────────────────────────────────────────────────────────────
+> !uname -a
+
+○ Thought for 3.4s (Interpreting the Command)
+● Ran (uname -a) (ctrl+o to expand)
+
+
+    Linux production-node-runner 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64 GNU/Linux
+
+────────────────────────────────────────────────────────────
+> !uname -a
+
+● Ran (uname -a) (ctrl+o to expand)
+
+
+    Linux production-node-runner 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64 GNU/Linux
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /model gemini-4-neon
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Gemini 4 Neon (High)        gemini-4-neon-high
+  Gemini 4 Neon (XHigh)       gemini-4-neon-xhigh
+> Gemini 4 Neon (Medium)      gemini-4-neon-medium
+  Gemini 4 Neon (Low)         gemini-4-neon-low
+
+  ↑/↓ Navigate · enter Select · tab Complete
+                                                                                                                                                                   Gemini 3.1 Pro · low
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -2049,9 +2049,10 @@ _AGY_MENU_ROW_RE = re.compile(r"^(?:>\s*)?(\d+)\.\s+(\S.*)$")
 def _agy_menu_options(pane: str) -> list[tuple[str, str]] | None:
     """The open menu's numbered rows as ``(digit, label)``, top to bottom.
 
-    Walks up from the footer row through the menu block: numbered rows, with any
-    indented unnumbered line joined onto the row above it (a label wrapped by a
-    narrow pane). Stops at ``Run this command?``, a blank row, or any other line,
+    Walks up from the footer row through the menu block, past the blank row(s)
+    agy draws above the footer: numbered rows, with any indented unnumbered line
+    joined onto the row above it (a label wrapped by a narrow pane). Stops at
+    ``Run this command?``, a blank row after a numbered row, or any other line,
     so numbered text in the transcript above the menu is never read as a row.
 
     :param pane: The captured pane.
@@ -2065,7 +2066,13 @@ def _agy_menu_options(pane: str) -> list[tuple[str, str]] | None:
     wrapped: list[str] = []
     for line in reversed(lines[:footer]):
         text = _agy_unbordered(line)
-        if not text or text == _AGY_MENU_PROMPT:
+        if not text:
+            # agy leaves a blank row between the last option and the footer; a
+            # blank only ends the block once a row has been read.
+            if options:
+                break
+            continue
+        if text == _AGY_MENU_PROMPT:
             break
         match = _AGY_MENU_ROW_RE.match(text)
         if match:
@@ -2258,11 +2265,30 @@ def _agy_menu_open(pane: str) -> bool:
 
 
 def _agy_footer_mode(pane: str) -> str | None:
-    """The permission mode agy's footer shows, or ``None`` when no footer is visible."""
+    """The permission mode agy's footer POSITIVELY shows (``"auto ·"`` and the like).
+
+    agy draws no segment for its default mode: a footer row without one is not a
+    read of anything (it may also be a narrow pane cutting the segment off), so it
+    yields ``None``, as does a pane with no footer at all.
+    """
+    footer_rows = [
+        row
+        for row in _agy_bottom_rows(pane).splitlines()
+        if _AGY_IDLE_MARKER in row or _AGY_ACTIVE_MARKER in row
+    ]
+    for row in reversed(footer_rows):
+        for marker, mode in _AGY_PERMISSION_FOOTER_MARKERS:
+            if marker in row.lower():
+                return mode
+    return None
+
+
+def _agy_shows_default_mode(pane: str) -> bool:
+    """Whether agy is idle in its default mode: a bare idle footer, no menu open."""
     bottom = _agy_bottom_rows(pane)
-    if _AGY_IDLE_MARKER not in bottom and _AGY_ACTIVE_MARKER not in bottom:
-        return None
-    return agy_permission_mode_from_pane(bottom)
+    return (
+        _AGY_IDLE_MARKER in bottom and _agy_footer_mode(pane) is None and not _agy_menu_open(pane)
+    )
 
 
 class AgyPermissionModeRefused(RuntimeError):
@@ -2309,13 +2335,16 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
         running = _AGY_ACTIVE_MARKER in bottom
         if not running and _AGY_IDLE_MARKER in bottom:
             return
-        if time.monotonic() >= deadline and running:
+        # One clock read per pass: two could straddle the deadline and report a
+        # running turn as "not ready".
+        expired = time.monotonic() >= deadline
+        if expired and running:
             raise RuntimeError(
                 f"{AGY_TURN_RUNNING}: tool approvals can open at any moment of a turn, so "
                 f"controls wait for it to end; it was still running after {timeout_s:.1f}s. "
                 "Retry when it finishes"
             )
-        if time.monotonic() >= deadline:
+        if expired:
             raise RuntimeError(
                 f"{AGY_INPUT_NOT_READY}: no idle prompt within {timeout_s:.1f}s, "
                 "so no keys were sent"
@@ -2467,16 +2496,18 @@ def inject_permission_mode(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
-    # The mode the footer last showed during this cycle. A refusal reports it, so
-    # a menu that hides the footer still yields the last mode actually read, never
-    # a guess; None when no footer was ever read.
+    # The mode the footer last POSITIVELY showed during this cycle. A refusal
+    # reports it (the server pins it), so a menu hiding the footer, or a bare row
+    # (agy draws nothing for default), never turns into a guess; None if none read.
     last_read: str | None = None
     for _press in range(_AGY_PERMISSION_CYCLE_MAX_PRESSES):
         pane = _capture_pane(socket_path, tmux_target)
         shown = _agy_footer_mode(pane)
         if shown is not None:
             last_read = shown
-        if shown == target:
+        if shown == target or (
+            target == AGY_DEFAULT_PERMISSION_MODE and _agy_shows_default_mode(pane)
+        ):
             return target
         if _agy_menu_open(pane):
             raise AgyPermissionModeRefused(
@@ -2486,10 +2517,13 @@ def inject_permission_mode(
             )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         time.sleep(_AGY_PERMISSION_SETTLE_S)
-    shown = _agy_footer_mode(_capture_pane(socket_path, tmux_target))
+    pane = _capture_pane(socket_path, tmux_target)
+    shown = _agy_footer_mode(pane)
     if shown is not None:
         last_read = shown
-    if shown == target:
+    if shown == target or (
+        target == AGY_DEFAULT_PERMISSION_MODE and _agy_shows_default_mode(pane)
+    ):
         return target
     raise AgyPermissionModeRefused(
         f"antigravity-native could not reach permission mode {target!r}; "

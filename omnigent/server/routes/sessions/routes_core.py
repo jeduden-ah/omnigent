@@ -4619,13 +4619,14 @@ def register_core_routes(
             and _runner_reply_field(effort_forward_result.body, "rollback_on_refusal") is True
         ):
             # agy refused the switch (an approval menu, a running turn): it kept its
-            # effort, so the stored value goes back too.
+            # effort, so the stored value goes back too - and a model stored by the
+            # same PATCH, whose forward this raise skips.
             await _restore_refused_settings(
                 conversation_store,
                 session_id,
                 previous=conv,
                 attempted=updated,
-                restore_model=False,
+                restore_model=live_model_change,
                 live_change=live_change,
                 began=began,
                 saved=saved,
@@ -4759,6 +4760,17 @@ def register_core_routes(
                     {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: _settled_on_refusal},
                 )
                 _publish_permission_mode(session_id, _settled_on_refusal)
+                if antigravity_native:
+                    # As on a confirmed switch: a relaunch must reopen in this mode.
+                    _settled_launch_args = _pin_antigravity_permission_launch_args(
+                        updated.terminal_launch_args, _settled_on_refusal
+                    )
+                    if updated.terminal_launch_args != _settled_launch_args:
+                        await asyncio.to_thread(
+                            conversation_store.update_conversation,
+                            session_id,
+                            terminal_launch_args=_settled_launch_args,
+                        )
             # Raises unless the runner confirms the switch, so the label can
             # never claim a mode Claude isn't in. Stores the mode it reached.
             _confirmed_permission_mode = _require_permission_mode_forward(

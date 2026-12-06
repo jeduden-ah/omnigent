@@ -2014,8 +2014,12 @@ def send_interaction_keys_via_tui(
         raise RuntimeError("antigravity-native TUI selection requires at least one key")
     from omnigent.server.routes._antigravity_elicitation import AGY_PERMISSION_CHOICE_PREFIX
 
-    choices = [k.removeprefix(AGY_PERMISSION_CHOICE_PREFIX) for k in keys]
-    permission_choice = choices[0] if keys[0].startswith(AGY_PERMISSION_CHOICE_PREFIX) else None
+    first_key = keys[0]
+    permission_choice = (
+        first_key.removeprefix(AGY_PERMISSION_CHOICE_PREFIX)
+        if first_key.startswith(AGY_PERMISSION_CHOICE_PREFIX)
+        else None
+    )
     info = read_tmux_info(bridge_dir)
     if info is None:
         raise RuntimeError(
@@ -2031,6 +2035,8 @@ def send_interaction_keys_via_tui(
         keys = tuple(
             _agy_permission_menu_keys(_capture_pane(socket_path, tmux_target), permission_choice)
         )
+    if not keys:
+        return  # nothing safe to send (a reject with no menu on screen)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
 
 
@@ -2051,8 +2057,8 @@ def _agy_permission_menu_keys(pane: str, choice: str) -> list[str]:
 
     :param pane: The captured pane with agy's menu on screen.
     :param choice: ``"approve"``, ``"session"``, ``"persist"`` or ``"reject"``.
-    :returns: ``[<row digit>, "Enter"]``; ``["Escape"]`` for a reject when no
-        plain "No" row is readable (Escape cancels the prompt).
+    :returns: ``[<row digit>, "Enter"]``; for a reject with no plain "No" row,
+        ``["Escape"]`` while a menu is open, else ``[]`` (nothing to dismiss).
     :raises RuntimeError: When no row matches an approving choice: never guess a grant.
     """
     rows = [
@@ -2080,7 +2086,8 @@ def _agy_permission_menu_keys(pane: str, choice: str) -> list[str]:
         if wanted(label):
             return [digit, "Enter"]
     if choice == "reject":
-        return ["Escape"]
+        # Escape cancels the prompt, but with no menu up it cancels the running turn.
+        return ["Escape"] if _agy_menu_open(pane) else []
     raise RuntimeError(
         f"could not find the {choice!r} row in agy's approval menu; no keys were sent"
     )
@@ -2408,23 +2415,32 @@ def inject_permission_mode(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+    # The mode the footer last showed during this cycle. A refusal reports it, so
+    # a menu that hides the footer still yields the last mode actually read, never
+    # a guess; None when no footer was ever read.
+    last_read: str | None = None
     for _press in range(_AGY_PERMISSION_CYCLE_MAX_PRESSES):
-        if agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target)) == target:
-            return target
         pane = _capture_pane(socket_path, tmux_target)
+        shown = _agy_footer_mode(pane)
+        if shown is not None:
+            last_read = shown
+        if shown == target:
+            return target
         if _agy_menu_open(pane):
             raise AgyPermissionModeRefused(
                 f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal after {_press} "
                 "Shift+Tab press(es); no further keys were sent. Answer it, then retry",
-                settled_mode=_agy_footer_mode(pane),
+                settled_mode=last_read,
             )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         time.sleep(_AGY_PERMISSION_SETTLE_S)
-    settled = agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target))
-    if settled == target:
+    shown = _agy_footer_mode(_capture_pane(socket_path, tmux_target))
+    if shown is not None:
+        last_read = shown
+    if shown == target:
         return target
     raise AgyPermissionModeRefused(
         f"antigravity-native could not reach permission mode {target!r}; "
-        f"the pane is on {settled!r}",
-        settled_mode=settled,
+        f"the footer last showed {last_read!r}",
+        settled_mode=last_read,
     )

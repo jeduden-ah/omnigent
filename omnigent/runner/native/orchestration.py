@@ -285,6 +285,7 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
     :returns: None.
     """
+    _cancel_agy_auto_mode_task(session_id)
     task = _AUTO_FORWARDER_TASKS.pop(session_id, None)
     if task is None or task.done():
         return
@@ -7463,24 +7464,54 @@ async def _auto_create_antigravity_terminal(
         session_id,
     )
     # Off the launch path: reading agy's mode waits for its TUI, and the notice is
-    # informational. Strongly referenced until done (a bare task can be collected).
-    _auto_mode_task = asyncio.create_task(
-        _notice_if_agy_auto_mode_unavailable(
-            session_id=session_id,
-            server_client=server_client,
-            terminal_launch_args=terminal_launch_args,
-            tmux_socket=tmux_socket,
-            tmux_target=tmux_target,
+    # informational. Tied to this terminal: a recreate or reader cancel stops it.
+    _track_agy_auto_mode_task(
+        session_id,
+        asyncio.create_task(
+            _notice_if_agy_auto_mode_unavailable(
+                session_id=session_id,
+                server_client=server_client,
+                terminal_launch_args=terminal_launch_args,
+                tmux_socket=tmux_socket,
+                tmux_target=tmux_target,
+                log_dir=bridge_dir,
+            ),
+            name=f"antigravity-auto-mode-{session_id}",
         ),
-        name=f"antigravity-auto-mode-{session_id}",
     )
-    _AGY_AUTO_MODE_NOTICE_TASKS.add(_auto_mode_task)
-    _auto_mode_task.add_done_callback(_AGY_AUTO_MODE_NOTICE_TASKS.discard)
     return terminal_view
 
 
-# agy auto-mode checks still running (see ``_notice_if_agy_auto_mode_unavailable``).
-_AGY_AUTO_MODE_NOTICE_TASKS: set[asyncio.Task[str | None]] = set()
+# Each session's running agy auto-mode check (``_notice_if_agy_auto_mode_unavailable``).
+_AGY_AUTO_MODE_NOTICE_TASKS: dict[str, asyncio.Task[Any]] = {}
+
+
+def _track_agy_auto_mode_task(session_id: str, task: asyncio.Task[Any]) -> None:
+    """Hold *task* as the session's auto-mode check, cancelling any earlier one.
+
+    :param session_id: Session/conversation id.
+    :param task: The freshly created check for this launch.
+    :returns: None.
+    """
+    previous = _AGY_AUTO_MODE_NOTICE_TASKS.get(session_id)
+    if previous is not None and previous is not task and not previous.done():
+        previous.cancel()
+    _AGY_AUTO_MODE_NOTICE_TASKS[session_id] = task
+
+    def _forget(done: asyncio.Task[Any]) -> None:
+        if _AGY_AUTO_MODE_NOTICE_TASKS.get(session_id) is done:
+            del _AGY_AUTO_MODE_NOTICE_TASKS[session_id]
+
+    task.add_done_callback(_forget)
+
+
+def _cancel_agy_auto_mode_task(session_id: str) -> None:
+    """Cancel the session's auto-mode check, if one is still running."""
+    task = _AGY_AUTO_MODE_NOTICE_TASKS.pop(session_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
 # How long to give agy's TUI to show the mode it runs in after launch.
 _AGY_AUTO_MODE_CHECK_TIMEOUT_S = 20.0
 
@@ -7492,6 +7523,7 @@ async def _notice_if_agy_auto_mode_unavailable(
     terminal_launch_args: Sequence[str] | None,
     tmux_socket: str | Path | None,
     tmux_target: str | None,
+    log_dir: Path | None = None,
     timeout_s: float = _AGY_AUTO_MODE_CHECK_TIMEOUT_S,
 ) -> str | None:
     """Tell the user when agy refused the requested auto mode.
@@ -7499,8 +7531,9 @@ async def _notice_if_agy_auto_mode_unavailable(
     Omnigent's ``auto`` permission mode launches ``agy --mode auto``. agy 1.5.25
     refuses auto mode on some accounts (a Gemini API key, for one) and continues
     in its default mode, where every tool asks for approval; the user saw only
-    their tool calls being refused. This surfaces that fallback as a launch
-    notice and reports the effective mode as ``default``. It never escalates to
+    their tool calls being refused. On agy's explicit refusal this posts a launch
+    notice, logs the effective mode (``default``) and returns it; nothing writes
+    it back to the session. It never escalates to
     ``--dangerously-skip-permissions``: the user asked for auto, not bypass.
 
     Best-effort and non-raising: nothing here may fail the session.
@@ -7510,9 +7543,11 @@ async def _notice_if_agy_auto_mode_unavailable(
     :param terminal_launch_args: The session's agy launch args (carry ``--mode``).
     :param tmux_socket: tmux socket of this session's agy pane, if known.
     :param tmux_target: tmux target of this session's agy pane, if known.
+    :param log_dir: The bridge dir holding agy's ``--log-file``, if known.
     :param timeout_s: Maximum seconds to wait for agy to show its mode.
-    :returns: The effective mode when auto was requested (``"auto"`` or
-        ``"default"``), else ``None``.
+    :returns: When auto was requested, the mode agy shows (``"auto"``, a mode the
+        user picked since, or ``"default"`` on its refusal), or ``None`` when
+        nothing conclusive showed; ``None`` when auto was not requested.
     """
     from omnigent.harnesses.antigravity_native.bridge import (
         AGY_AUTO_MODE_UNAVAILABLE_NOTICE,
@@ -7526,7 +7561,11 @@ async def _notice_if_agy_auto_mode_unavailable(
         return None
     try:
         effective = await asyncio.to_thread(
-            read_agy_auto_launch_mode, str(tmux_socket), tmux_target, timeout_s=timeout_s
+            read_agy_auto_launch_mode,
+            str(tmux_socket),
+            tmux_target,
+            log_dir=log_dir,
+            timeout_s=timeout_s,
         )
     except Exception:  # best-effort: a failed read only loses the notice
         _logger.warning(

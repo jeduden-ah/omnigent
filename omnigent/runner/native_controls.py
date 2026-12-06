@@ -59,6 +59,9 @@ if TYPE_CHECKING:
     pass
 
 _logger = logging.getLogger("omnigent.runner.app")
+# How long an agy control waits for agy's idle prompt before refusing (a 503 the
+# user can retry). Long enough for a just-finished turn's footer to settle.
+_AGY_CONTROL_READY_TIMEOUT_S = 5.0
 
 
 # After a stale-pane recreate the TUI reboots with ``--resume``. Poll until
@@ -1817,14 +1820,14 @@ def build_native_controls(
     def _antigravity_native_control_error(exc: BaseException, *, context: str) -> str:
         """Client detail for a failed agy control.
 
-        agy's "waiting for a tool approval" refusal is fixed text the user needs to
-        act on (answer the menu), so it is shown as is; anything else gets the
-        generic, log-pointing detail.
+        agy's refusals (a pending tool approval, a running turn, a prompt that is
+        not ready) are fixed text the user needs to act on, so they are shown as
+        is; anything else gets the generic, log-pointing detail.
         """
-        from omnigent.harnesses.antigravity_native.bridge import AGY_APPROVAL_PENDING
+        from omnigent.harnesses.antigravity_native.bridge import AGY_CONTROL_REFUSALS
 
         detail = _client_safe_error_detail(exc, context=context)
-        if isinstance(exc, RuntimeError) and str(exc).startswith(AGY_APPROVAL_PENDING):
+        if isinstance(exc, RuntimeError) and str(exc).startswith(AGY_CONTROL_REFUSALS):
             return f"{exc} {detail}"
         return detail
 
@@ -1842,7 +1845,7 @@ def build_native_controls(
                 inject_model_command,
                 bridge_dir,
                 model=model.strip(),
-                timeout_s=1.0,
+                timeout_s=_AGY_CONTROL_READY_TIMEOUT_S,
             )
         except Exception as exc:  # noqa: BLE001 — any failure is a 503 with a reason, never a bare 500
             return JSONResponse(
@@ -1870,7 +1873,7 @@ def build_native_controls(
                 inject_effort_command,
                 bridge_dir,
                 effort=effort.strip(),
-                timeout_s=1.0,
+                timeout_s=_AGY_CONTROL_READY_TIMEOUT_S,
             )
         except Exception as exc:  # noqa: BLE001 — any failure is a 503 with a reason, never a bare 500
             return JSONResponse(
@@ -1898,9 +1901,9 @@ def build_native_controls(
                 inject_permission_mode,
                 bridge_dir,
                 mode=mode.strip(),
-                timeout_s=1.0,
+                timeout_s=_AGY_CONTROL_READY_TIMEOUT_S,
             )
-        except (RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 — any failure is a 503 with a reason, never a bare 500
             return JSONResponse(
                 status_code=503,
                 content={

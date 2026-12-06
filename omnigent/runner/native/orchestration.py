@@ -3249,6 +3249,7 @@ async def _post_native_launch_notice(
     server_client: httpx.AsyncClient | None,
     code: str,
     notice: str,
+    title: str | None = None,
 ) -> None:
     """Surface an informational launch notice (e.g. an ignored effort setting).
 
@@ -3260,6 +3261,8 @@ async def _post_native_launch_notice(
     :param server_client: Runner Omnigent server client (``None`` in tests).
     :param code: Stable notice code, e.g. ``"pi_native_effort_ignored"``.
     :param notice: The user-facing notice text to surface.
+    :param title: Short headline. The web UI's notice pill shows it collapsed
+        and keeps *notice* behind an expand; without one the pill reads "Notice".
     """
     if server_client is None:
         return
@@ -3275,6 +3278,7 @@ async def _post_native_launch_notice(
                         "code": code,
                         "message": notice,
                         "level": "info",
+                        **({"title": title} if title else {}),
                     },
                 },
             },
@@ -7563,6 +7567,7 @@ async def _notice_if_agy_auto_mode_unavailable(
     """
     from omnigent.harnesses.antigravity_native.bridge import (
         AGY_AUTO_MODE_UNAVAILABLE_NOTICE,
+        AGY_AUTO_MODE_UNAVAILABLE_TITLE,
         agy_launch_permission_mode,
         read_agy_auto_launch_mode,
     )
@@ -7597,6 +7602,7 @@ async def _notice_if_agy_auto_mode_unavailable(
         server_client=server_client,
         code="antigravity_native_auto_mode_unavailable",
         notice=AGY_AUTO_MODE_UNAVAILABLE_NOTICE,
+        title=AGY_AUTO_MODE_UNAVAILABLE_TITLE,
     )
     return effective
 

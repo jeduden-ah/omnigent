@@ -1228,6 +1228,10 @@ _AGY_ACTIVE_MARKER = "esc to cancel"
 # Start of agy's selection-menu footer: approval "· tab Amend · ...", trust and
 # onboarding "· enter Confirm". While a menu is open any key answers it.
 _AGY_MENU_FOOTER_PREFIX = "↑/↓ Navigate"
+# The slash-command autocomplete shares that prefix but asks for nothing; Enter
+# submits the typed command. An approval names "tab Amend"/"enter Confirm".
+_AGY_PICKER_FOOTER_HINTS: tuple[str, ...] = ("enter Select", "tab Complete")
+_AGY_APPROVAL_FOOTER_HINTS: tuple[str, ...] = ("tab Amend", "enter Confirm")
 _AGY_MENU_BORDER = "│┃|"
 _AGY_MENU_PROMPT = "Run this command?"
 # Menus and the composer live in the pane's last rows; the transcript is above.
@@ -1688,6 +1692,11 @@ def _wait_for_agy_prompt_ready(
         pane = _capture_pane(socket_path, tmux_target)
         if refuse_menu and _agy_menu_open(pane):
             raise RuntimeError(_AGY_DELIVERY_REFUSED)
+        if refuse_menu and _agy_picker_open(pane):
+            # A leftover "/..." draft: clear it so the paste lands in an empty box.
+            _clear_agy_draft(socket_path, tmux_target)
+            time.sleep(_TMUX_POLL_INTERVAL_S)
+            continue
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -2047,21 +2056,29 @@ _AGY_MENU_ROW_RE = re.compile(r"^(?:>\s*)?(\d+)\.\s+(\S.*)$")
 
 
 def _agy_menu_options(pane: str) -> list[tuple[str, str]] | None:
-    """The open menu's numbered rows as ``(digit, label)``, top to bottom.
+    """The open APPROVAL menu's numbered rows as ``(digit, label)``, top to bottom.
+
+    :param pane: The captured pane.
+    :returns: The rows, or ``None`` when no approval menu is open (the
+        slash-command picker is not one).
+    """
+    if not _agy_menu_open(pane):
+        return None
+    lines = pane.splitlines()
+    footer = _agy_menu_footer_index(lines)
+    assert footer is not None
+    return _agy_menu_rows(lines, footer)
+
+
+def _agy_menu_rows(lines: list[str], footer: int) -> list[tuple[str, str]]:
+    """The numbered rows of the menu block above *footer*, top to bottom.
 
     Walks up from the footer row through the menu block, past the blank row(s)
     agy draws above the footer: numbered rows, with any indented unnumbered line
     joined onto the row above it (a label wrapped by a narrow pane). Stops at
     ``Run this command?``, a blank row after a numbered row, or any other line,
     so numbered text in the transcript above the menu is never read as a row.
-
-    :param pane: The captured pane.
-    :returns: The rows, or ``None`` when no menu is open.
     """
-    lines = pane.splitlines()
-    footer = _agy_menu_footer_index(lines)
-    if footer is None:
-        return None
     options: list[tuple[str, str]] = []
     wrapped: list[str] = []
     for line in reversed(lines[:footer]):
@@ -2259,9 +2276,49 @@ def _agy_menu_footer_index(lines: list[str]) -> int | None:
     return None
 
 
+def _agy_menu_kind(pane: str) -> str | None:
+    """``"approval"``, ``"picker"`` or ``None`` for the menu at the pane's bottom.
+
+    Footer text and row structure both count, and approval wins every tie: numbered
+    "N. Yes, ..." / "N. No, ..." rows, or a footer naming "tab Amend" / "enter
+    Confirm", are an approval. Only a footer naming the autocomplete's own hints
+    ("enter Select", "tab Complete") with no such rows is the slash-command picker.
+    Any other "↑/↓ Navigate" footer is treated as an approval, so an unknown menu
+    blocks rather than gets typed into.
+    """
+    lines = pane.splitlines()
+    footer = _agy_menu_footer_index(lines)
+    if footer is None:
+        return None
+    rows = _agy_menu_rows(lines, footer)
+    if any(label.lower().startswith(("yes,", "no,")) for _digit, label in rows):
+        return "approval"
+    footer_text = _agy_unbordered(lines[footer])
+    if any(hint in footer_text for hint in _AGY_APPROVAL_FOOTER_HINTS):
+        return "approval"
+    if all(hint in footer_text for hint in _AGY_PICKER_FOOTER_HINTS):
+        return "picker"
+    return "approval"
+
+
 def _agy_menu_open(pane: str) -> bool:
-    """Whether agy shows a selection menu (a tool approval, most often)."""
-    return _agy_menu_footer_index(pane.splitlines()) is not None
+    """Whether agy shows a blocking menu (a tool approval, trust, onboarding)."""
+    return _agy_menu_kind(pane) == "approval"
+
+
+def _agy_picker_open(pane: str) -> bool:
+    """Whether agy shows its slash-command autocomplete picker (not blocking)."""
+    return _agy_menu_kind(pane) == "picker"
+
+
+def _clear_agy_draft(socket_path: str, tmux_target: str) -> None:
+    """Clear the composer (C-a C-k), which also closes the autocomplete picker.
+
+    Never Escape: the picker can sit over a running turn's composer, and Escape
+    there cancels the turn.
+    """
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
 
 
 def _agy_footer_mode(pane: str) -> str | None:
@@ -2331,6 +2388,11 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
             raise RuntimeError(
                 f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
             )
+        if _agy_picker_open(pane):
+            # A leftover "/..." draft hides the idle footer under its picker.
+            _clear_agy_draft(socket_path, tmux_target)
+            time.sleep(_TMUX_POLL_INTERVAL_S)
+            continue
         bottom = _agy_bottom_rows(pane)
         running = _AGY_ACTIVE_MARKER in bottom
         if not running and _AGY_IDLE_MARKER in bottom:
@@ -2354,6 +2416,7 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
 
 #: Session notice when agy refuses ``--mode auto`` (unavailable on some accounts,
 #: e.g. a Gemini API key) and runs in its default, ask-per-tool mode instead.
+AGY_AUTO_MODE_UNAVAILABLE_TITLE = "agy auto mode is unavailable for this account"
 AGY_AUTO_MODE_UNAVAILABLE_NOTICE = (
     "agy auto mode is unavailable for this account; running in default mode, "
     "so tools ask for approval"

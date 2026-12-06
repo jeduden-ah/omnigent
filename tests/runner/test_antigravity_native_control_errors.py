@@ -51,8 +51,14 @@ def _boom(*_args: object, **_kwargs: object) -> None:
             "high",
             "antigravity_native_effort_failed",
         ),
+        (
+            "handle_antigravity_native_permission_mode_change",
+            "inject_permission_mode",
+            "plan",
+            "antigravity_native_permission_mode_failed",
+        ),
     ],
-    ids=["model", "effort"],
+    ids=["model", "effort", "permission-mode"],
 )
 async def test_any_bridge_failure_is_a_503_with_a_reason(
     monkeypatch: pytest.MonkeyPatch, handler: str, patched: str, value: str, code: str

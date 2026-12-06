@@ -687,3 +687,16 @@ def test_switching_to_default_is_confirmed_by_a_bare_idle_footer(
         _mod.inject_permission_mode(_bridge(tmp_path), mode="default", timeout_s=0.2) == "default"
     )
     assert _sent_keys(calls) == []
+
+
+def test_a_running_turn_at_the_deadline_is_reported_as_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline is read once per pass: a clock that crosses it between two
+    reads must not turn a running turn into "not ready" (seen as a flaky test)."""
+    _fake_tmux(monkeypatch, _RUNNING_PANE)
+    monkeypatch.setattr(_mod.time, "sleep", lambda _s: None)
+    ticks = iter([0.0, 0.1, 0.3])
+    monkeypatch.setattr(_mod.time, "monotonic", lambda: next(ticks, 0.3))
+    with pytest.raises(RuntimeError, match="agy is running a turn"):
+        _mod._require_agy_prompt_for_keys("/tmp/tmux.sock", "main", timeout_s=0.2)

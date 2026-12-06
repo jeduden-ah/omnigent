@@ -27,30 +27,36 @@ _IDLE_PANE = "> \n? for shortcuts"
 _RUNNING_PANE = "● thinking…\n> \nesc to cancel"
 _AUTO_IDLE_PANE = "> \n? for shortcuts                       auto · Gemini 4 Neon · high"
 _PLAN_IDLE_PANE = "> \n? for shortcuts                       plan · Gemini 4 Neon · high"
-# agy 1.5.25's tool-approval menu, captured on the Robot box (183x50 pane, Gemini
-# API key, default mode). The ACTIVE footer sits right under the menu: a menu and
-# "esc to cancel" show together, and the menu must win.
+# agy 1.5.25's tool-approval menu, captured verbatim (183x50 pane, Gemini API key,
+# default mode), blank rows included: one sits between "4. No, cancel" and the
+# footer. The ACTIVE footer row "esc to cancel ... · low" shows under the menu.
+_CAPTURE_FILE = (
+    Path(__file__).parents[2] / "fixtures" / "antigravity" / "approval_menu_1.5.25_183x50.txt"
+)
+_APPROVAL_PANE = _CAPTURE_FILE.read_text(encoding="utf-8")
 _APPROVAL_FOOTER = "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command"
-_APPROVAL_STATUS = "esc to cancel" + " " * 147 + "Gemini 3.1 Pro · low"
-
-
-def _approval_menu(rows: str, *, rule: int = 183, status: str = _APPROVAL_STATUS) -> str:
-    return (
-        "> !uname -a\n"
-        "● Ran (uname -a) (ctrl+o to expand)\n"
-        "Command\n" + "─" * rule + "\n"
-        "Requesting permission for:\n"
-        "   uname -a\n"
-        "Run this command?\n" + rows + _APPROVAL_FOOTER + "\n" + status
-    )
-
-
-_APPROVAL_PANE = _approval_menu(
+_APPROVAL_STATUS = "esc to cancel" + " " * 150 + "Gemini 3.1 Pro · low"
+_CAPTURED_ROWS = (
     "> 1. Yes, run command\n"
     "  2. Yes, and always allow in this conversation for commands that start with 'uname'\n"
     "  3. Yes, and always allow for commands that start with 'uname' (Persist to settings.json)\n"
     "  4. No, cancel\n"
 )
+
+
+def _approval_menu(
+    rows: str = _CAPTURED_ROWS, *, width: int = 183, status: str | None = None
+) -> str:
+    """The verbatim capture with its rows, rule width or status row swapped out."""
+    assert _CAPTURED_ROWS in _APPROVAL_PANE and _APPROVAL_STATUS in _APPROVAL_PANE, (
+        "capture changed"
+    )
+    pane = _APPROVAL_PANE.replace(_CAPTURED_ROWS, rows).replace("─" * 183, "─" * width)
+    if status is not None:
+        pane = pane.replace(_APPROVAL_STATUS + "\n", status + "\n" if status else "")
+    return pane
+
+
 # The same menu in an 80-column pane: rows 2 and 3 wrap onto unnumbered lines.
 _APPROVAL_PANE_80 = _approval_menu(
     "> 1. Yes, run command\n"
@@ -59,7 +65,7 @@ _APPROVAL_PANE_80 = _approval_menu(
     "  3. Yes, and always allow for commands that start with 'uname' (Persist to\n"
     "     settings.json)\n"
     "  4. No, cancel\n",
-    rule=80,
+    width=80,
     status="esc to cancel" + " " * 47 + "Gemini 3.1 Pro · low",
 )
 # A 60-column pane: "(Persist to" lands on row 3's continuation line.
@@ -70,7 +76,7 @@ _APPROVAL_PANE_60 = _approval_menu(
     "  3. Yes, and always allow for commands that start with\n"
     "     'uname' (Persist to settings.json)\n"
     "  4. No, cancel\n",
-    rule=60,
+    width=60,
     status="esc to cancel" + " " * 27 + "Gemini 3.1 Pro · low",
 )
 # A prompt with no persist pattern offers only the plain rows.
@@ -641,3 +647,43 @@ def test_an_unreached_mode_reports_only_a_positively_read_footer(
     with pytest.raises(_mod.AgyPermissionModeRefused) as err:
         _mod.inject_permission_mode(_bridge(tmp_path), mode="plan", timeout_s=0.2)
     assert err.value.settled_mode == "accept-edits"
+
+
+# --- final review: default mode renders nothing --------------------------------
+
+
+def test_a_bare_status_row_keeps_the_last_positive_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """agy shows no segment for default mode (see the capture's status row), so a
+    bare row is no evidence of default: the mode last read positively stands."""
+    _fake_tmux(
+        monkeypatch,
+        _ACCEPT_EDITS_IDLE_PANE,
+        then=_APPROVAL_PANE,
+        switch_when=lambda c: c[-1] == "BTab",
+    )
+    with pytest.raises(_mod.AgyPermissionModeRefused) as err:
+        _mod.inject_permission_mode(_bridge(tmp_path), mode="plan", timeout_s=0.2)
+    assert err.value.settled_mode == "accept-edits"
+
+
+def test_a_cycle_that_never_read_a_mode_reports_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """Only bare footers were seen: nothing positive to report, so nothing is pinned."""
+    _fake_tmux(monkeypatch, _IDLE_PANE, then=_APPROVAL_PANE, switch_when=lambda c: c[-1] == "BTab")
+    with pytest.raises(_mod.AgyPermissionModeRefused) as err:
+        _mod.inject_permission_mode(_bridge(tmp_path), mode="plan", timeout_s=0.2)
+    assert err.value.settled_mode is None
+
+
+def test_switching_to_default_is_confirmed_by_a_bare_idle_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """Reaching default is still recognised: no mode segment on the idle footer."""
+    calls = _fake_tmux(monkeypatch, _IDLE_PANE)
+    assert (
+        _mod.inject_permission_mode(_bridge(tmp_path), mode="default", timeout_s=0.2) == "default"
+    )
+    assert _sent_keys(calls) == []

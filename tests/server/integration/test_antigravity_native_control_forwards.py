@@ -147,3 +147,51 @@ async def test_a_refused_agy_model_is_rolled_back(
     assert response.status_code >= 400
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["model_override"] == "gemini-3.1-pro"
+
+
+async def test_a_refused_effort_in_a_combined_change_rolls_back_the_model_too(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model part was never forwarded, so it must not stay stored either."""
+    session_id = await _agy_session(
+        client, model_override="gemini-3.1-pro", reasoning_effort="low"
+    )
+    forward = _Forward(503, {"error": "antigravity_native_effort_failed", **_REFUSAL})
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+
+    response = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "gemini-4-neon", "reasoning_effort": "high"},
+    )
+
+    assert response.status_code >= 400
+    assert "model_change" not in [event["type"] for event, _ in forward.calls]
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["model_override"] == "gemini-3.1-pro"
+    assert snapshot["reasoning_effort"] == "low"
+
+
+async def test_a_settled_mode_is_pinned_into_the_launch_args(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relaunch reopens agy in the mode the label names, as on a confirmed switch."""
+    from omnigent.server.routes._sessions.helpers import _pin_antigravity_permission_launch_args
+
+    session_id = await _agy_session(client)
+    forward = _Forward(
+        503,
+        {
+            "error": "antigravity_native_permission_mode_failed",
+            "detail": "agy is waiting for a tool approval: a menu opened",
+            "permission_mode": "accept-edits",
+        },
+    )
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+
+    await client.patch(f"/v1/sessions/{session_id}", json={"permission_mode": "plan"})
+
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["labels"].get(_PERMISSION_LABEL) == "accept-edits"
+    assert snapshot["terminal_launch_args"] == _pin_antigravity_permission_launch_args(
+        [], "accept-edits"
+    )

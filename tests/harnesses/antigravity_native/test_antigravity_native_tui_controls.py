@@ -503,3 +503,47 @@ def test_auto_mode_never_escalates_to_skip_permissions() -> None:
     )
     assert "--dangerously-skip-permissions" not in argv
     assert argv[argv.index("--mode") + 1] == "auto"
+
+
+# --- third review round ------------------------------------------------------
+
+_ACCEPT_EDITS_IDLE_PANE = "> \n? for shortcuts                accept-edits · Gemini 4 Neon · high"
+
+
+def test_a_reject_dismissal_sends_nothing_without_a_menu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """With no menu on screen, Escape would cancel the running turn: send nothing."""
+    calls = _fake_tmux(monkeypatch, _RUNNING_PANE)
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
+    assert [c for c in calls if "send-keys" in c] == []
+
+
+def test_a_menu_hiding_the_footer_reports_the_mode_last_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """The footer is gone under the menu: report the mode read before, not a guess."""
+    _fake_tmux(
+        monkeypatch,
+        _ACCEPT_EDITS_IDLE_PANE,
+        then=_MENU_ONLY_PANE,
+        switch_when=lambda c: c[-1] == "BTab",
+    )
+    with pytest.raises(_mod.AgyPermissionModeRefused) as err:
+        _mod.inject_permission_mode(_bridge(tmp_path), mode="plan", timeout_s=0.2)
+    assert err.value.settled_mode == "accept-edits"
+
+
+def test_an_unreached_mode_reports_only_a_positively_read_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """No footer at the end of the cycle: never the 'default' fallback guess."""
+    _fake_tmux(
+        monkeypatch,
+        _ACCEPT_EDITS_IDLE_PANE,
+        then="agy redrew something unrecognisable",
+        switch_when=lambda c: c[-1] == "BTab",
+    )
+    with pytest.raises(_mod.AgyPermissionModeRefused) as err:
+        _mod.inject_permission_mode(_bridge(tmp_path), mode="plan", timeout_s=0.2)
+    assert err.value.settled_mode == "accept-edits"

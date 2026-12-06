@@ -1231,6 +1231,11 @@ _AGY_MENU_FOOTER_PREFIX = "↑/↓ Navigate"
 # The slash-command autocomplete shares that prefix but asks for nothing; Enter
 # submits the typed command. An approval names "tab Amend"/"enter Confirm".
 _AGY_PICKER_FOOTER_HINTS: tuple[str, ...] = ("enter Select", "tab Complete")
+# A narrow pane cuts the footer short; this much of it still names the picker.
+_AGY_PICKER_FOOTER_START = f"{_AGY_MENU_FOOTER_PREFIX} · enter Select"
+# Clears of a leftover picker per control or delivery; a picker that outlives them
+# is left alone (the wait then runs out as "not ready").
+_AGY_PICKER_MAX_CLEARS = 2
 _AGY_APPROVAL_FOOTER_HINTS: tuple[str, ...] = ("tab Amend", "enter Confirm")
 _AGY_MENU_BORDER = "│┃|"
 _AGY_MENU_PROMPT = "Run this command?"
@@ -1688,13 +1693,21 @@ def _wait_for_agy_prompt_ready(
     :raises RuntimeError: With *refuse_menu*, when a selection menu is open.
     """
     deadline = time.monotonic() + timeout_s
+    clears = 0
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
         if refuse_menu and _agy_menu_open(pane):
             raise RuntimeError(_AGY_DELIVERY_REFUSED)
-        if refuse_menu and _agy_picker_open(pane):
-            # A leftover "/..." draft: clear it so the paste lands in an empty box.
+        if (
+            refuse_menu
+            and clears < _AGY_PICKER_MAX_CLEARS
+            and _AGY_ACTIVE_MARKER not in _agy_bottom_rows(pane)
+            and _agy_picker_open(pane)
+        ):
+            # A leftover "/..." draft on an idle composer: clear it so the paste
+            # lands in an empty box. During a turn it is left alone.
             _clear_agy_draft(socket_path, tmux_target)
+            clears += 1
             time.sleep(_TMUX_POLL_INTERVAL_S)
             continue
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
@@ -2296,7 +2309,9 @@ def _agy_menu_kind(pane: str) -> str | None:
     footer_text = _agy_unbordered(lines[footer])
     if any(hint in footer_text for hint in _AGY_APPROVAL_FOOTER_HINTS):
         return "approval"
-    if all(hint in footer_text for hint in _AGY_PICKER_FOOTER_HINTS):
+    if all(hint in footer_text for hint in _AGY_PICKER_FOOTER_HINTS) or footer_text.startswith(
+        _AGY_PICKER_FOOTER_START
+    ):
         return "picker"
     return "approval"
 
@@ -2382,17 +2397,13 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     """
     deadline = time.monotonic() + timeout_s
     running = False
+    clears = 0
     while True:
         pane = _capture_pane(socket_path, tmux_target)
         if _agy_menu_open(pane):
             raise RuntimeError(
                 f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
             )
-        if _agy_picker_open(pane):
-            # A leftover "/..." draft hides the idle footer under its picker.
-            _clear_agy_draft(socket_path, tmux_target)
-            time.sleep(_TMUX_POLL_INTERVAL_S)
-            continue
         bottom = _agy_bottom_rows(pane)
         running = _AGY_ACTIVE_MARKER in bottom
         if not running and _AGY_IDLE_MARKER in bottom:
@@ -2400,6 +2411,19 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
         # One clock read per pass: two could straddle the deadline and report a
         # running turn as "not ready".
         expired = time.monotonic() >= deadline
+        if (
+            not expired
+            and not running
+            and clears < _AGY_PICKER_MAX_CLEARS
+            and _agy_picker_open(pane)
+        ):
+            # A leftover "/..." draft on an IDLE composer hides the idle footer
+            # under its picker: clear it. During a turn the draft is the terminal
+            # user's, so the turn is waited out instead.
+            _clear_agy_draft(socket_path, tmux_target)
+            clears += 1
+            time.sleep(_TMUX_POLL_INTERVAL_S)
+            continue
         if expired and running:
             raise RuntimeError(
                 f"{AGY_TURN_RUNNING}: tool approvals can open at any moment of a turn, so "

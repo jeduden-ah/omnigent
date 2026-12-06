@@ -27,16 +27,54 @@ _IDLE_PANE = "> \n? for shortcuts"
 _RUNNING_PANE = "● thinking…\n> \nesc to cancel"
 _AUTO_IDLE_PANE = "> \n? for shortcuts                       auto · Gemini 4 Neon · high"
 _PLAN_IDLE_PANE = "> \n? for shortcuts                       plan · Gemini 4 Neon · high"
-# agy's tool-approval menu: a numbered selection with the menu footer. The idle
-# footer is left in on purpose: the menu check must win even if it is visible.
-_APPROVAL_PANE = (
-    "● Bash(uname -a; free -h; nvidia-smi)\n"
-    "> 1. Allow once\n"
-    "  2. Always allow\n"
-    "  3. Deny\n"
-    "  ↑/↓ Navigate · enter Confirm\n"
-    "? for shortcuts"
+# agy 1.5.25's tool-approval menu, captured on the Robot box (183x50 pane, Gemini
+# API key, default mode). The ACTIVE footer sits right under the menu: a menu and
+# "esc to cancel" show together, and the menu must win.
+_APPROVAL_FOOTER = "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command"
+_APPROVAL_STATUS = "esc to cancel" + " " * 147 + "Gemini 3.1 Pro · low"
+
+
+def _approval_menu(rows: str, *, rule: int = 183, status: str = _APPROVAL_STATUS) -> str:
+    return (
+        "> !uname -a\n"
+        "● Ran (uname -a) (ctrl+o to expand)\n"
+        "Command\n" + "─" * rule + "\n"
+        "Requesting permission for:\n"
+        "   uname -a\n"
+        "Run this command?\n" + rows + _APPROVAL_FOOTER + "\n" + status
+    )
+
+
+_APPROVAL_PANE = _approval_menu(
+    "> 1. Yes, run command\n"
+    "  2. Yes, and always allow in this conversation for commands that start with 'uname'\n"
+    "  3. Yes, and always allow for commands that start with 'uname' (Persist to settings.json)\n"
+    "  4. No, cancel\n"
 )
+# The same menu in an 80-column pane: rows 2 and 3 wrap onto unnumbered lines.
+_APPROVAL_PANE_80 = _approval_menu(
+    "> 1. Yes, run command\n"
+    "  2. Yes, and always allow in this conversation for commands that start with\n"
+    "     'uname'\n"
+    "  3. Yes, and always allow for commands that start with 'uname' (Persist to\n"
+    "     settings.json)\n"
+    "  4. No, cancel\n",
+    rule=80,
+    status="esc to cancel" + " " * 47 + "Gemini 3.1 Pro · low",
+)
+# A 60-column pane: "(Persist to" lands on row 3's continuation line.
+_APPROVAL_PANE_60 = _approval_menu(
+    "> 1. Yes, run command\n"
+    "  2. Yes, and always allow in this conversation for\n"
+    "     commands that start with 'uname'\n"
+    "  3. Yes, and always allow for commands that start with\n"
+    "     'uname' (Persist to settings.json)\n"
+    "  4. No, cancel\n",
+    rule=60,
+    status="esc to cancel" + " " * 27 + "Gemini 3.1 Pro · low",
+)
+# A prompt with no persist pattern offers only the plain rows.
+_APPROVAL_PANE_PLAIN = _approval_menu("> 1. Yes, run command\n  2. No, cancel\n")
 # The menu footer's words far up in the transcript (the user pasted them, or an
 # earlier menu scrolled away); the composer at the bottom is idle.
 _TRANSCRIPT_MENTION_PANE = (
@@ -50,26 +88,28 @@ _QUOTED_FOOTER_PANE = (
     "  ↑/↓ Navigate · enter Confirm is the footer of its selection menus.\n"
     "> \n? for shortcuts"
 )
-# A menu drawn in place of the composer: no idle footer at all.
-_MENU_ONLY_PANE = (
-    "● Bash(nvidia-smi)\n> 1. Yes, run command\n  2. No, cancel\n  ↑/↓ Navigate · enter Confirm"
+# The menu with its status row gone: no idle or active footer at all.
+_MENU_ONLY_PANE = _approval_menu("> 1. Yes, run command\n  2. No, cancel\n", status="")
+# A menu over a status row showing where the Shift+Tab cycle left agy.
+_APPROVAL_OVER_ACCEPT_EDITS_PANE = _approval_menu(
+    "> 1. Yes, run command\n  2. No, cancel\n",
+    status="esc to cancel" + " " * 120 + "accept-edits · Gemini 3.1 Pro · low",
 )
-# A menu over a footer that shows where the Shift+Tab cycle left agy.
-_APPROVAL_OVER_ACCEPT_EDITS_PANE = _APPROVAL_PANE.replace(
-    "? for shortcuts", "? for shortcuts                accept-edits · Gemini 4 Neon · high"
+# The trust and onboarding menus' footer, inside a bordered box.
+_BORDERED_MENU_PANE = (
+    "Do you trust the contents of this project?\n"
+    "│ > Yes, I trust this folder │\n"
+    "│   No, exit                 │\n"
+    "│ ↑/↓ Navigate · enter Confirm │\n"
+    "Gemini 3.1 Pro · low"
 )
-# agy 1.5.25's labels (from its binary), in an order that is NOT agy 1.2.7's.
-_AGY_1_5_PERMISSION_MENU = (
-    "● Bash(uname -a)\n"
-    "  Run this command?\n"
-    "> 1. Yes, run command\n"
-    "  2. Yes, and use Auto mode until you exit (auto-approve edits and safe commands)\n"
-    "  3. Yes, and always allow in this conversation for commands that start with 'uname'\n"
-    "  4. Yes, and always allow 'uname' (Persist to settings.json)\n"
-    "  5. No, and always deny for commands that start with 'uname'\n"
-    "  6. No, and tell Antigravity what to do next\n"
-    "  7. No, cancel\n"
-    "  ↑/↓ Navigate · enter Confirm"
+# Transcript rows that merely START with Yes/No words, and a numbered "Yes" row in
+# the transcript above a menu that has no plain Yes row.
+_YES_NO_WORDS_PANE = "  Yesterday it worked.\n  Nothing changed since.\n> \n? for shortcuts"
+_TRANSCRIPT_YES_ABOVE_MENU_PANE = (
+    "  9. Yes, run command\n"
+    "Run this command?\n"
+    "> 1. No, cancel\n" + _APPROVAL_FOOTER + "\n" + _APPROVAL_STATUS
 )
 _BOOTING_PANE = "loading..."
 _AUTO_UNAVAILABLE_PANE = (
@@ -317,16 +357,70 @@ def test_answering_an_approval_sends_keys_while_the_menu_is_on_screen(
 
 
 @pytest.mark.parametrize(
+    "pane",
+    [_APPROVAL_PANE, _APPROVAL_PANE_80, _APPROVAL_PANE_60],
+    ids=["183-cols", "80-cols", "60-cols"],
+)
+@pytest.mark.parametrize(
     ("choice", "row"),
-    [("approve", "1"), ("session", "3"), ("persist", "4"), ("reject", "7")],
+    [("approve", "1"), ("session", "2"), ("persist", "3"), ("reject", "4")],
 )
 def test_permission_verdicts_select_agys_menu_row_by_label(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, choice: str, row: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, pane: str, choice: str, row: str
 ) -> None:
-    """agy 1.5.25's menu is not 1.2.7's: the row is found by its label, not a fixed digit."""
-    calls = _fake_tmux(monkeypatch, _AGY_1_5_PERMISSION_MENU)
+    """agy 1.5.25's real menu, wrapped or not: the row is found by its label."""
+    calls = _fake_tmux(monkeypatch, pane)
     _mod.send_interaction_keys_via_tui(_bridge(tmp_path), f"agy-permission:{choice}")
     assert [c[-2:] for c in calls if "send-keys" in c] == [[row, "Enter"]]
+
+
+@pytest.mark.parametrize("choice", ["session", "persist"])
+def test_a_missing_always_allow_row_is_refused_not_downgraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, choice: str
+) -> None:
+    """The user asked for a standing rule: never silently approve just once instead."""
+    calls = _fake_tmux(monkeypatch, _APPROVAL_PANE_PLAIN)
+    with pytest.raises(RuntimeError, match=f"no '{choice}' row"):
+        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), f"agy-permission:{choice}")
+    assert [c for c in calls if "send-keys" in c] == []
+
+
+def test_no_choice_is_pressed_without_a_menu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """Transcript rows starting with "Yesterday"/"Nothing" are not menu rows."""
+    calls = _fake_tmux(monkeypatch, _YES_NO_WORDS_PANE)
+    with pytest.raises(RuntimeError, match="no approval menu"):
+        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
+    assert [c for c in calls if "send-keys" in c] == []
+
+
+def test_rows_above_the_menu_prompt_are_not_menu_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """The menu block ends at "Run this command?": a numbered transcript row is not it."""
+    calls = _fake_tmux(monkeypatch, _TRANSCRIPT_YES_ABOVE_MENU_PANE)
+    with pytest.raises(RuntimeError, match="no 'approve' row"):
+        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
+    assert [c for c in calls if "send-keys" in c] == []
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [_APPROVAL_PANE, _APPROVAL_PANE_80, _BORDERED_MENU_PANE],
+    ids=["approval-183", "approval-80", "bordered-trust"],
+)
+def test_real_menu_footers_are_recognised_and_win_over_a_running_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, pane: str
+) -> None:
+    """The approval footer has no "enter Confirm", and "esc to cancel" shows with it."""
+    calls = _fake_tmux(monkeypatch, pane)
+    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval"):
+        _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=5.0)
+    assert _sent_keys(calls) == []
+    # Refused at once, not after waiting out the "running" turn.
+    assert sum("capture-pane" in c for c in calls) == 1
 
 
 def test_an_unreadable_menu_rejects_with_escape_and_never_guesses_an_approval(

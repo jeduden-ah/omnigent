@@ -1205,6 +1205,10 @@ _TMUX_SEND_TIMEOUT_S = 10.0
 _TMUX_READY_TIMEOUT_S = 30.0
 # Poll cadence for the readiness / paste-commit / submit-verify loops.
 _TMUX_POLL_INTERVAL_S = 0.2
+# Settle pause between typing a slash command and its Enter, so agy's command
+# palette has rendered the typed text before the submit (same value as the kiro
+# and devin bridges' ``_TYPE_SETTLE_S``).
+_TMUX_TYPE_SETTLE_S = 0.3
 # How long to wait for the pasted draft to render in the input box before Enter.
 _PASTE_COMMIT_TIMEOUT_S = 5.0
 # Settle pause after the draft renders, before the submit Enter.
@@ -1221,6 +1225,13 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
+# agy's selection menus - the tool-approval prompt ("Allow once" / "Always allow"
+# / "Deny"), and the trust and onboarding menus - render this navigation footer.
+# While one is open, ANY key sent to the pane answers the menu: a slash command's
+# C-a/C-k/text recorded a tool approval as ``approved=false`` and cancelled the
+# user's turn (agy 1.5.25). Controls that type into the pane check for it first.
+_AGY_MENU_MARKERS: tuple[str, ...] = ("enter Confirm", "↑/↓ Navigate")
+AGY_APPROVAL_PENDING = "agy is waiting for a tool approval"
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -2083,6 +2094,87 @@ def agy_permission_mode_from_pane(pane: str) -> str:
     return AGY_DEFAULT_PERMISSION_MODE
 
 
+def _agy_menu_open(pane: str) -> bool:
+    """Whether agy shows a selection menu (a tool approval, most often)."""
+    return any(marker in pane for marker in _AGY_MENU_MARKERS)
+
+
+def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+    """
+    Wait until agy's input box can take keys, or refuse.
+
+    Unlike :func:`_wait_for_agy_prompt_ready`, which delivery uses and which falls
+    through on timeout, this never lets a control type into a screen it has not
+    recognised: an open selection menu, or no footer within *timeout_s*, raises
+    before any key is sent. A control that cannot run is a clear error; a key
+    landing in agy's approval menu silently denies the user's tool call.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param timeout_s: Maximum seconds to wait for the input box footer.
+    :returns: None once the idle or active footer shows and no menu is open.
+    :raises RuntimeError: While a menu is open, or when no footer renders in time.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        pane = _capture_pane(socket_path, tmux_target)
+        if _agy_menu_open(pane):
+            raise RuntimeError(
+                f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
+            )
+        if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{AGY_APPROVAL_PENDING}, or its input box is not ready: no prompt within "
+                f"{timeout_s:.1f}s, so no keys were sent"
+            )
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
+#: Session notice when agy refuses ``--mode auto`` (unavailable on some accounts,
+#: e.g. a Gemini API key) and runs in its default, ask-per-tool mode instead.
+AGY_AUTO_MODE_UNAVAILABLE_NOTICE = (
+    "agy auto mode is unavailable for this account; running in default mode, "
+    "so tools ask for approval"
+)
+# agy prints this before its TUI when a requested ``--mode`` is refused.
+_AGY_MODE_UNAVAILABLE_WARNING = "is not available for this account"
+
+
+def read_agy_auto_launch_mode(
+    socket_path: str, tmux_target: str, *, timeout_s: float
+) -> str | None:
+    """
+    Read whether an agy launched with ``--mode auto`` really runs in auto mode.
+
+    agy 1.5.25 refuses auto mode on some accounts and continues in its default
+    mode with nothing in the TUI but a missing ``auto ·`` footer marker (plus a
+    one-line warning printed before the TUI starts). Polls the pane until the
+    footer shows the auto marker, or the warning shows, or *timeout_s* passes.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param timeout_s: Maximum seconds to wait for agy to show its mode.
+    :returns: ``"auto"`` when the footer shows auto mode, ``"default"`` when agy
+        refused it (the warning, or a footer that never shows auto), ``None`` when
+        no footer ever rendered (nothing can be said).
+    """
+    deadline = time.monotonic() + timeout_s
+    footer_seen = False
+    while True:
+        pane = _capture_pane(socket_path, tmux_target)
+        if _AGY_MODE_UNAVAILABLE_WARNING in pane:
+            return AGY_DEFAULT_PERMISSION_MODE
+        if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+            footer_seen = True
+            if agy_permission_mode_from_pane(pane) == "auto":
+                return "auto"
+        if time.monotonic() >= deadline:
+            return AGY_DEFAULT_PERMISSION_MODE if footer_seen else None
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
 def inject_slash_command(
     bridge_dir: Path,
     *,
@@ -2103,7 +2195,7 @@ def inject_slash_command(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
-    _wait_for_agy_prompt_ready(socket_path, tmux_target, timeout_s=timeout_s)
+    _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
     _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, command)
@@ -2153,7 +2245,7 @@ def inject_permission_mode(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
-    _wait_for_agy_prompt_ready(socket_path, tmux_target, timeout_s=timeout_s)
+    _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
     for _press in range(_AGY_PERMISSION_CYCLE_MAX_PRESSES):
         if agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target)) == target:
             return target

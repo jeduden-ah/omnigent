@@ -7462,7 +7462,92 @@ async def _auto_create_antigravity_terminal(
         "Auto-created antigravity terminal + RPC reader for session %s",
         session_id,
     )
+    # Off the launch path: reading agy's mode waits for its TUI, and the notice is
+    # informational. Strongly referenced until done (a bare task can be collected).
+    _auto_mode_task = asyncio.create_task(
+        _notice_if_agy_auto_mode_unavailable(
+            session_id=session_id,
+            server_client=server_client,
+            terminal_launch_args=terminal_launch_args,
+            tmux_socket=tmux_socket,
+            tmux_target=tmux_target,
+        ),
+        name=f"antigravity-auto-mode-{session_id}",
+    )
+    _AGY_AUTO_MODE_NOTICE_TASKS.add(_auto_mode_task)
+    _auto_mode_task.add_done_callback(_AGY_AUTO_MODE_NOTICE_TASKS.discard)
     return terminal_view
+
+
+# agy auto-mode checks still running (see ``_notice_if_agy_auto_mode_unavailable``).
+_AGY_AUTO_MODE_NOTICE_TASKS: set[asyncio.Task[str | None]] = set()
+# How long to give agy's TUI to show the mode it runs in after launch.
+_AGY_AUTO_MODE_CHECK_TIMEOUT_S = 20.0
+
+
+async def _notice_if_agy_auto_mode_unavailable(
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    terminal_launch_args: Sequence[str] | None,
+    tmux_socket: str | Path | None,
+    tmux_target: str | None,
+    timeout_s: float = _AGY_AUTO_MODE_CHECK_TIMEOUT_S,
+) -> str | None:
+    """Tell the user when agy refused the requested auto mode.
+
+    Omnigent's ``auto`` permission mode launches ``agy --mode auto``. agy 1.5.25
+    refuses auto mode on some accounts (a Gemini API key, for one) and continues
+    in its default mode, where every tool asks for approval; the user saw only
+    their tool calls being refused. This surfaces that fallback as a launch
+    notice and reports the effective mode as ``default``. It never escalates to
+    ``--dangerously-skip-permissions``: the user asked for auto, not bypass.
+
+    Best-effort and non-raising: nothing here may fail the session.
+
+    :param session_id: Session/conversation identifier.
+    :param server_client: Runner Omnigent server client (``None`` in tests).
+    :param terminal_launch_args: The session's agy launch args (carry ``--mode``).
+    :param tmux_socket: tmux socket of this session's agy pane, if known.
+    :param tmux_target: tmux target of this session's agy pane, if known.
+    :param timeout_s: Maximum seconds to wait for agy to show its mode.
+    :returns: The effective mode when auto was requested (``"auto"`` or
+        ``"default"``), else ``None``.
+    """
+    from omnigent.harnesses.antigravity_native.bridge import (
+        AGY_AUTO_MODE_UNAVAILABLE_NOTICE,
+        agy_launch_permission_mode,
+        read_agy_auto_launch_mode,
+    )
+
+    if agy_launch_permission_mode(terminal_launch_args) != "auto":
+        return None
+    if tmux_socket is None or tmux_target is None:
+        return None
+    try:
+        effective = await asyncio.to_thread(
+            read_agy_auto_launch_mode, str(tmux_socket), tmux_target, timeout_s=timeout_s
+        )
+    except Exception:  # best-effort: a failed read only loses the notice
+        _logger.warning(
+            "could not read agy's permission mode for session %s", session_id, exc_info=True
+        )
+        return None
+    if effective != "default":
+        return effective
+    _logger.warning(
+        "agy refused auto mode for session %s; effective permission mode: %s",
+        session_id,
+        effective,
+        extra={"session_id": session_id},
+    )
+    await _post_native_launch_notice(
+        session_id=session_id,
+        server_client=server_client,
+        code="antigravity_native_auto_mode_unavailable",
+        notice=AGY_AUTO_MODE_UNAVAILABLE_NOTICE,
+    )
+    return effective
 
 
 def _mint_runner_agy_conversation_id() -> str:

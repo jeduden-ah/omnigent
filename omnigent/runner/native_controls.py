@@ -1814,6 +1814,20 @@ def build_native_controls(
             _logger.debug("antigravity-native bridge_id lookup failed for %s", conv_id)
         return bridge_dir_for_bridge_id(bridge_id)
 
+    def _antigravity_native_control_error(exc: BaseException, *, context: str) -> str:
+        """Client detail for a failed agy control.
+
+        agy's "waiting for a tool approval" refusal is fixed text the user needs to
+        act on (answer the menu), so it is shown as is; anything else gets the
+        generic, log-pointing detail.
+        """
+        from omnigent.harnesses.antigravity_native.bridge import AGY_APPROVAL_PENDING
+
+        detail = _client_safe_error_detail(exc, context=context)
+        if isinstance(exc, RuntimeError) and str(exc).startswith(AGY_APPROVAL_PENDING):
+            return f"{exc} {detail}"
+        return detail
+
     async def _handle_antigravity_native_model_change(
         conv_id: str,
         model: str | None,
@@ -1830,12 +1844,12 @@ def build_native_controls(
                 model=model.strip(),
                 timeout_s=1.0,
             )
-        except (RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 — any failure is a 503 with a reason, never a bare 500
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "antigravity_native_model_failed",
-                    "detail": _client_safe_error_detail(
+                    "detail": _antigravity_native_control_error(
                         exc, context="antigravity-native model change"
                     ),
                 },
@@ -1858,12 +1872,12 @@ def build_native_controls(
                 effort=effort.strip(),
                 timeout_s=1.0,
             )
-        except (RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 — any failure is a 503 with a reason, never a bare 500
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": "antigravity_native_effort_failed",
-                    "detail": _client_safe_error_detail(
+                    "detail": _antigravity_native_control_error(
                         exc, context="antigravity-native effort change"
                     ),
                 },
@@ -1891,7 +1905,7 @@ def build_native_controls(
                 status_code=503,
                 content={
                     "error": "antigravity_native_permission_mode_failed",
-                    "detail": _client_safe_error_detail(
+                    "detail": _antigravity_native_control_error(
                         exc, context="antigravity-native permission mode change"
                     ),
                 },

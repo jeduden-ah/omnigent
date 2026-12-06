@@ -1225,9 +1225,11 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
-# Footer of agy's selection menus (tool approval, trust, onboarding). While one is
-# open any key answers it: a switch's keys once denied a tool call (agy 1.5.25).
-_AGY_MENU_FOOTER = "↑/↓ Navigate · enter Confirm"
+# Start of agy's selection-menu footer: approval "· tab Amend · ...", trust and
+# onboarding "· enter Confirm". While a menu is open any key answers it.
+_AGY_MENU_FOOTER_PREFIX = "↑/↓ Navigate"
+_AGY_MENU_BORDER = "│┃|"
+_AGY_MENU_PROMPT = "Run this command?"
 # Menus and the composer live in the pane's last rows; the transcript is above.
 _AGY_BOTTOM_ROWS = 8
 AGY_APPROVAL_PENDING = "agy is waiting for a tool approval"
@@ -2041,55 +2043,90 @@ def send_interaction_keys_via_tui(
 
 
 # A numbered row of agy's selection menu: "> 1. Yes, run command", "  4. No, cancel".
-_AGY_MENU_ROW_RE = re.compile(r"^\s*(?:[>❯›]\s*)?(\d+)[.)]\s+(\S.*?)\s*$")
-# Rows above the footer worth reading for a menu (agy 1.5.25 offers up to ~8).
-_AGY_MENU_SCAN_ROWS = 24
+_AGY_MENU_ROW_RE = re.compile(r"^(?:>\s*)?(\d+)\.\s+(\S.*)$")
+
+
+def _agy_menu_options(pane: str) -> list[tuple[str, str]] | None:
+    """The open menu's numbered rows as ``(digit, label)``, top to bottom.
+
+    Walks up from the footer row through the menu block: numbered rows, with any
+    indented unnumbered line joined onto the row above it (a label wrapped by a
+    narrow pane). Stops at ``Run this command?``, a blank row, or any other line,
+    so numbered text in the transcript above the menu is never read as a row.
+
+    :param pane: The captured pane.
+    :returns: The rows, or ``None`` when no menu is open.
+    """
+    lines = pane.splitlines()
+    footer = _agy_menu_footer_index(lines)
+    if footer is None:
+        return None
+    options: list[tuple[str, str]] = []
+    wrapped: list[str] = []
+    for line in reversed(lines[:footer]):
+        text = _agy_unbordered(line)
+        if not text or text == _AGY_MENU_PROMPT:
+            break
+        match = _AGY_MENU_ROW_RE.match(text)
+        if match:
+            options.append((match.group(1), " ".join([match.group(2), *wrapped])))
+            wrapped = []
+        elif line[:1] in (" ", "\t", *_AGY_MENU_BORDER):
+            wrapped.insert(0, text)
+        else:
+            break
+    return list(reversed(options))
 
 
 def _agy_permission_menu_keys(pane: str, choice: str) -> list[str]:
     """
     The keys that pick *choice* in agy's open approval menu, found by label.
 
-    agy 1.2.7 offered four rows in a fixed order; 1.5.25 adds Auto-mode and
-    always-deny rows (labels from its binary), so a fixed digit can press the
-    wrong row - "4" was "No, cancel" and may now be an always-deny or an Auto-mode
-    grant. Rows are matched by their wording instead.
+    agy 1.5.25 (captured on a Gemini-API-key account) shows "Run this command?"
+    over ``1. Yes, run command``, ``2. Yes, and always allow in this conversation
+    for commands that start with '<p>'``, ``3. Yes, and always allow for commands
+    that start with '<p>' (Persist to settings.json)`` and ``4. No, cancel``. The
+    order matches agy 1.2.7's, but other accounts and modes add rows (Auto mode,
+    always-deny), so rows are matched by wording, never by a fixed digit.
 
-    :param pane: The captured pane with agy's menu on screen.
+    :param pane: The captured pane.
     :param choice: ``"approve"``, ``"session"``, ``"persist"`` or ``"reject"``.
-    :returns: ``[<row digit>, "Enter"]``; for a reject with no plain "No" row,
-        ``["Escape"]`` while a menu is open, else ``[]`` (nothing to dismiss).
-    :raises RuntimeError: When no row matches an approving choice: never guess a grant.
+    :returns: ``[<row digit>, "Enter"]``. For a reject: ``["Escape"]`` when the
+        menu has no plain "No" row, ``[]`` when no menu is open (Escape would
+        cancel a running turn).
+    :raises RuntimeError: Without a menu (except reject), or when the menu has no
+        row for an approving choice: a standing rule is never downgraded to a
+        one-time approval, nor a guess pressed.
     """
-    rows = [
-        (match.group(1), match.group(2).lower())
-        for line in pane.splitlines()[-_AGY_MENU_SCAN_ROWS:]
-        if (match := _AGY_MENU_ROW_RE.match(line))
-    ]
+    options = _agy_menu_options(pane)
+    if options is None:
+        if choice == "reject":
+            return []
+        raise RuntimeError(f"agy shows no approval menu, so no keys were sent for {choice!r}")
 
     def _plain(label: str) -> bool:
         return not any(word in label for word in ("always", "auto mode", "tell "))
 
     wanted = {
-        "approve": lambda label: label.startswith("yes") and _plain(label),
+        "approve": lambda label: label.startswith("yes, ") and _plain(label),
         "session": lambda label: (
-            label.startswith("yes, and always allow") and "in this conversation" in label
+            label.startswith("yes, ") and "always allow in this conversation" in label
         ),
-        "persist": lambda label: (
-            label.startswith("yes, and always allow") and "(persist to" in label
+        "persist": lambda label: label.startswith("yes, ") and "(persist to" in label,
+        "reject": lambda label: (
+            label.startswith("no, cancel") or (label.startswith("no, ") and _plain(label))
         ),
-        "reject": lambda label: label.startswith("no") and _plain(label),
     }.get(choice)
     if wanted is None:
         raise RuntimeError(f"unknown agy permission choice {choice!r}")
-    for digit, label in rows:
-        if wanted(label):
+    for digit, label in options:
+        if wanted(label.lower()):
             return [digit, "Enter"]
     if choice == "reject":
-        # Escape cancels the prompt, but with no menu up it cancels the running turn.
-        return ["Escape"] if _agy_menu_open(pane) else []
+        return ["Escape"]  # the menu is open: Escape cancels the prompt
     raise RuntimeError(
-        f"could not find the {choice!r} row in agy's approval menu; no keys were sent"
+        f"agy's approval menu offers no {choice!r} row, so no keys were sent; "
+        "answer it in the agy terminal"
     )
 
 
@@ -2191,18 +2228,33 @@ def _agy_bottom_rows(pane: str) -> str:
     return "\n".join(rows[-_AGY_BOTTOM_ROWS:])
 
 
-def _agy_menu_open(pane: str) -> bool:
-    """Whether agy shows a selection menu (a tool approval, most often).
+def _agy_unbordered(line: str) -> str:
+    """*line* without surrounding blanks and box-drawing borders."""
+    return line.strip().strip(_AGY_MENU_BORDER).strip()
 
-    Matches the menu's footer ROW in the bottom rows: a row that is the footer, or
-    the footer followed by more ``·`` segments. The footer's words quoted in the
-    transcript, even right above the composer, are not a menu.
+
+def _agy_menu_footer_index(lines: list[str]) -> int | None:
+    """Index in *lines* of agy's open-menu footer row, or ``None``.
+
+    The footer row starts with ``↑/↓ Navigate`` (borders stripped) and is at the
+    bottom: below it at most agy's one status row, never the composer (``>``). So
+    the footer's words quoted in the transcript above the composer are no menu.
+    (agy 1.5.25 capture: the approval footer, then ``esc to cancel ... · low``.)
     """
-    for row in _agy_bottom_rows(pane).splitlines():
-        stripped = row.strip()
-        if stripped == _AGY_MENU_FOOTER or stripped.startswith(f"{_AGY_MENU_FOOTER} ·"):
-            return True
-    return False
+    filled = [index for index, line in enumerate(lines) if line.strip()]
+    for position in range(len(filled) - 1, max(len(filled) - 3, -1), -1):
+        index = filled[position]
+        if not _agy_unbordered(lines[index]).startswith(_AGY_MENU_FOOTER_PREFIX):
+            continue
+        below = [lines[i] for i in filled[position + 1 :]]
+        if len(below) <= 1 and not any(row.lstrip().startswith(">") for row in below):
+            return index
+    return None
+
+
+def _agy_menu_open(pane: str) -> bool:
+    """Whether agy shows a selection menu (a tool approval, most often)."""
+    return _agy_menu_footer_index(pane.splitlines()) is not None
 
 
 def _agy_footer_mode(pane: str) -> str | None:

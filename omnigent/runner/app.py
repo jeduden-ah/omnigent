@@ -8705,11 +8705,13 @@ def create_runner_app(
                     return _acknowledge_settings_rollback(response)
                 return response
             # In-process harnesses apply the effort on their next turn, from the
-            # forwarded turn body (see ``_turn_reasoning``).
-            if effort:
-                _session_reasoning_effort[conversation_id] = effort
-            else:
-                _session_reasoning_effort.pop(conversation_id, None)
+            # forwarded turn body (see ``_turn_reasoning``). agy's handler stores it
+            # itself, only once agy has switched, so a refusal keeps the old value.
+            if harness != "antigravity-native":
+                if effort:
+                    _session_reasoning_effort[conversation_id] = effort
+                else:
+                    _session_reasoning_effort.pop(conversation_id, None)
             if harness in ("claude-native", "pi-native", "devin-native", "antigravity-native"):
                 if harness == "pi-native":
                     return await _handle_pi_native_effort_change(

@@ -465,19 +465,25 @@ class TestToTuiSelectionKeysPermission:
         return spec
 
     def test_accept_types_option_1_then_enter(self) -> None:
-        """Approve → option 1 ("Yes") + Enter (the always-safe choice)."""
+        """Approve → the plain "Yes" row, picked by label (the always-safe choice)."""
         result = ElicitationResult(action="accept")
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:approve"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == [
+            "agy-permission:approve"
+        ]
 
     def test_decline_types_option_4_then_enter(self) -> None:
-        """Reject → option 4 ("No") + Enter."""
+        """Reject → the plain "No" row, picked by label."""
         result = ElicitationResult(action="decline")
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:reject"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == [
+            "agy-permission:reject"
+        ]
 
     def test_cancel_types_option_4_then_enter(self) -> None:
         """Cancel maps to the reject option, like the RPC ``allow: False`` path."""
         result = ElicitationResult(action="cancel")
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:reject"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == [
+            "agy-permission:reject"
+        ]
 
     def _persistable_spec(self) -> dict[str, object]:
         spec = _PERSISTABLE_PERMISSION_PENDING["spec"]
@@ -511,10 +517,12 @@ class TestToTuiSelectionKeysPermission:
         result = ElicitationResult.model_validate(
             {"action": "accept", "_meta": {"persist": persist}}
         )
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:approve"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == [
+            "agy-permission:approve"
+        ]
 
     def test_plain_accept_on_persistable_prompt_types_option_1(self) -> None:
-        """Approve without a persist choice stays the bare "Yes" (option 1)."""
+        """Approve without a persist choice stays the bare "Yes" row."""
         result = ElicitationResult(action="accept")
         keys = to_tui_selection_keys("permission", result, self._persistable_spec())
         assert keys == ["agy-permission:approve"]

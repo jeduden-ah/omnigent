@@ -382,12 +382,15 @@ def _agy_permission_response(result: ElicitationResult) -> dict[str, Any]:
     return {"permission": {"allow": result.action == "accept"}}
 
 
-# Digits typed into the agy pane for each permission verdict; see
-# ``to_tui_selection_keys`` for the live-verified menu these map onto.
-_AGY_TUI_PERMISSION_APPROVE_OPTION = "1"
-_AGY_TUI_PERMISSION_SESSION_ALLOW_OPTION = "2"
-_AGY_TUI_PERMISSION_PERSIST_ALLOW_OPTION = "3"
-_AGY_TUI_PERMISSION_REJECT_OPTION = "4"
+# A permission verdict travels to the bridge as ONE symbolic key,
+# ``agy-permission:<choice>``; the bridge presses the menu row whose label matches
+# (``send_interaction_keys_via_tui``). agy's menu order changes between releases.
+AGY_PERMISSION_CHOICE_PREFIX = "agy-permission:"
+_AGY_TUI_PERMISSION_APPROVE = f"{AGY_PERMISSION_CHOICE_PREFIX}approve"
+_AGY_TUI_PERMISSION_SESSION_ALLOW = f"{AGY_PERMISSION_CHOICE_PREFIX}session"
+_AGY_TUI_PERMISSION_PERSIST_ALLOW = f"{AGY_PERMISSION_CHOICE_PREFIX}persist"
+_AGY_TUI_PERMISSION_REJECT = f"{AGY_PERMISSION_CHOICE_PREFIX}reject"
+# Confirms a typed question answer.
 _AGY_TUI_CONFIRM_KEY = "Enter"
 
 
@@ -403,17 +406,16 @@ def to_tui_selection_keys(
     before answering the step. Other verdicts use these keys as best-effort
     dismissal for legacy prompts left open after RPC delivery.
 
-    * **permission** — agy's numbered menu, live-verified on agy 1.2.7:
-      ``1`` "Yes, run command"; ``2`` "Yes, and always allow in this
-      conversation for commands that start with '<pattern>'"; ``3`` "Yes, and
-      always allow ... (Persist to settings.json)"; ``4`` "No, cancel". Both
-      always-allow entries are pattern-scoped, not blanket grants, and exist
-      only when the spec advertised a persist pattern. Approve → ``"1"``; a
-      persist accept → ``_meta.persist == "session"`` → ``"2"``
-      (conversation-scoped) or ``_meta.persist == "always"`` → ``"3"``
-      (settings.json); Reject → ``"4"`` ("No") — each followed by ``Enter``. The
-      reject digit assumes this advertised-persist menu (all captured prompts);
-      rejection is a best-effort dismissal after the RPC verdict.
+    * **permission** — one symbolic key the bridge resolves against the menu on
+      screen, by label: ``agy-permission:approve`` ("Yes, run command"),
+      ``:session`` ("Yes, and always allow in this conversation ..."),
+      ``:persist`` ("Yes, and always allow ... (Persist to ...)") and
+      ``:reject`` ("No, cancel"; Escape when no plain "No" row is readable).
+      agy 1.2.7 showed exactly those four rows as 1-4; agy 1.5.25 adds Auto-mode
+      and always-deny rows, so a fixed digit could press the wrong one. Both
+      always-allow entries are pattern-scoped and exist only when the spec
+      advertised a persist pattern; rejection is a best-effort dismissal after
+      the RPC verdict.
     * **ask_question** — type the selected option id(s) ("1".."N") then ``Enter``;
       agy's TUI numbers questions' options the same way its RPC ``selectedOptionIds``
       do. A decline/cancel (or no usable selection) presses ``Escape`` to dismiss.
@@ -429,19 +431,19 @@ def to_tui_selection_keys(
     """
     if kind == "permission":
         if result.action != "accept":
-            return [_AGY_TUI_PERMISSION_REJECT_OPTION, _AGY_TUI_CONFIRM_KEY]
+            return [_AGY_TUI_PERMISSION_REJECT]
         persist = result.meta.get("persist") if result.meta is not None else None
         if _suggested_persist_pattern(spec) is not None:
             if persist == "session":
-                return [_AGY_TUI_PERMISSION_SESSION_ALLOW_OPTION, _AGY_TUI_CONFIRM_KEY]
+                return [_AGY_TUI_PERMISSION_SESSION_ALLOW]
             if persist == "always":
-                return [_AGY_TUI_PERMISSION_PERSIST_ALLOW_OPTION, _AGY_TUI_CONFIRM_KEY]
+                return [_AGY_TUI_PERMISSION_PERSIST_ALLOW]
         if persist in ("session", "always"):
             _logger.info(
                 "agy persist accept downgraded to one-time approve: the "
                 "consented gate advertises no always-allow entry"
             )
-        return [_AGY_TUI_PERMISSION_APPROVE_OPTION, _AGY_TUI_CONFIRM_KEY]
+        return [_AGY_TUI_PERMISSION_APPROVE]
     if kind == "ask_question":
         return _agy_ask_question_tui_keys(result, spec)
     raise ValueError(f"Unsupported agy interaction kind: {kind!r}")

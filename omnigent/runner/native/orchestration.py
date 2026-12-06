@@ -7474,7 +7474,7 @@ async def _auto_create_antigravity_terminal(
                 terminal_launch_args=terminal_launch_args,
                 tmux_socket=tmux_socket,
                 tmux_target=tmux_target,
-                log_dir=bridge_dir,
+                log_file=_agy_launch_log_file(argv),
             ),
             name=f"antigravity-auto-mode-{session_id}",
         ),
@@ -7484,6 +7484,18 @@ async def _auto_create_antigravity_terminal(
 
 # Each session's running agy auto-mode check (``_notice_if_agy_auto_mode_unavailable``).
 _AGY_AUTO_MODE_NOTICE_TASKS: dict[str, asyncio.Task[Any]] = {}
+
+
+def _agy_launch_log_file(argv: Sequence[str]) -> Path | None:
+    """The ``--log-file`` this launch handed agy, so its auto-mode check reads only it.
+
+    :param argv: The agy launch argv (``build_agy_launch``'s, possibly wrapped).
+    :returns: The log path, or ``None`` when the launch passed none.
+    """
+    for arg in argv:
+        if arg.startswith("--log-file="):
+            return Path(arg.split("=", 1)[1])
+    return None
 
 
 def _track_agy_auto_mode_task(session_id: str, task: asyncio.Task[Any]) -> None:
@@ -7523,7 +7535,7 @@ async def _notice_if_agy_auto_mode_unavailable(
     terminal_launch_args: Sequence[str] | None,
     tmux_socket: str | Path | None,
     tmux_target: str | None,
-    log_dir: Path | None = None,
+    log_file: Path | None = None,
     timeout_s: float = _AGY_AUTO_MODE_CHECK_TIMEOUT_S,
 ) -> str | None:
     """Tell the user when agy refused the requested auto mode.
@@ -7543,7 +7555,7 @@ async def _notice_if_agy_auto_mode_unavailable(
     :param terminal_launch_args: The session's agy launch args (carry ``--mode``).
     :param tmux_socket: tmux socket of this session's agy pane, if known.
     :param tmux_target: tmux target of this session's agy pane, if known.
-    :param log_dir: The bridge dir holding agy's ``--log-file``, if known.
+    :param log_file: The ``--log-file`` this launch passed agy, if known.
     :param timeout_s: Maximum seconds to wait for agy to show its mode.
     :returns: When auto was requested, the mode agy shows (``"auto"``, a mode the
         user picked since, or ``"default"`` on its refusal), or ``None`` when
@@ -7564,7 +7576,7 @@ async def _notice_if_agy_auto_mode_unavailable(
             read_agy_auto_launch_mode,
             str(tmux_socket),
             tmux_target,
-            log_dir=log_dir,
+            log_file=log_file,
             timeout_s=timeout_s,
         )
     except Exception:  # best-effort: a failed read only loses the notice

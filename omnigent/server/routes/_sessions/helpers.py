@@ -5201,6 +5201,27 @@ def _require_collaboration_mode_forward(
         )
 
 
+def _permission_mode_settled_on_refusal(
+    runner_result: _RunnerForwardResult | None,
+) -> str | None:
+    """The mode a refused permission switch left the TUI in, when the runner says.
+
+    A Shift+Tab cycle refused part-way (an approval menu opened) has already moved
+    the TUI; the runner's 503 then carries the mode the footer showed.
+
+    :param runner_result: HTTP result returned by the runner, or ``None``.
+    :returns: The settled mode, or ``None`` on success, no reply or no report.
+    """
+    if runner_result is None or 200 <= runner_result.status_code < 300:
+        return None
+    try:
+        payload = json.loads(runner_result.body)
+    except (TypeError, ValueError):
+        return None
+    settled = payload.get("permission_mode") if isinstance(payload, dict) else None
+    return settled if isinstance(settled, str) and settled else None
+
+
 def _require_permission_mode_forward(
     session_id: str,
     mode: str,

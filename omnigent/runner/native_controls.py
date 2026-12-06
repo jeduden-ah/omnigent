@@ -1831,6 +1831,27 @@ def build_native_controls(
             return f"{exc} {detail}"
         return detail
 
+    def _antigravity_native_refusal_flags(exc: BaseException) -> dict[str, bool]:
+        """Reply flags for an agy refusal of a model or effort switch.
+
+        A refusal sends no Enter, so agy kept its old setting: the server must roll
+        back the value it stored (``rollback_on_refusal``). A pending approval or a
+        running turn only needs the person, so it is a notice (``waiting_on_person``).
+        """
+        from omnigent.harnesses.antigravity_native.bridge import (
+            AGY_APPROVAL_PENDING,
+            AGY_CONTROL_REFUSALS,
+            AGY_TURN_RUNNING,
+        )
+
+        text = str(exc)
+        if not isinstance(exc, RuntimeError) or not text.startswith(AGY_CONTROL_REFUSALS):
+            return {}
+        flags = {"rollback_on_refusal": True}
+        if text.startswith((AGY_APPROVAL_PENDING, AGY_TURN_RUNNING)):
+            flags["waiting_on_person"] = True
+        return flags
+
     async def _handle_antigravity_native_model_change(
         conv_id: str,
         model: str | None,
@@ -1855,6 +1876,7 @@ def build_native_controls(
                     "detail": _antigravity_native_control_error(
                         exc, context="antigravity-native model change"
                     ),
+                    **_antigravity_native_refusal_flags(exc),
                 },
             )
         return Response(status_code=204)
@@ -1865,7 +1887,10 @@ def build_native_controls(
     ) -> Response:
         from omnigent.harnesses.antigravity_native.bridge import inject_effort_command
 
+        # The runner remembers agy's effort here, only once agy has it: a refused
+        # switch must leave the effort agy is really on.
         if effort is None or not effort.strip():
+            _session_reasoning_effort.pop(conv_id, None)
             return Response(status_code=204)
         bridge_dir = await _antigravity_native_bridge_dir(conv_id)
         try:
@@ -1883,15 +1908,20 @@ def build_native_controls(
                     "detail": _antigravity_native_control_error(
                         exc, context="antigravity-native effort change"
                     ),
+                    **_antigravity_native_refusal_flags(exc),
                 },
             )
+        _session_reasoning_effort[conv_id] = effort.strip()
         return Response(status_code=204)
 
     async def _handle_antigravity_native_permission_mode_change(
         conv_id: str,
         mode: str | None,
     ) -> Response:
-        from omnigent.harnesses.antigravity_native.bridge import inject_permission_mode
+        from omnigent.harnesses.antigravity_native.bridge import (
+            AgyPermissionModeRefused,
+            inject_permission_mode,
+        )
 
         if mode is None or not mode.strip():
             return Response(status_code=204)
@@ -1910,6 +1940,13 @@ def build_native_controls(
                     "error": "antigravity_native_permission_mode_failed",
                     "detail": _antigravity_native_control_error(
                         exc, context="antigravity-native permission mode change"
+                    ),
+                    # A cycle stopped part-way moved agy: report where it settled,
+                    # so the server's label names agy's real mode.
+                    **(
+                        {"permission_mode": exc.settled_mode}
+                        if isinstance(exc, AgyPermissionModeRefused) and exc.settled_mode
+                        else {}
                     ),
                 },
             )

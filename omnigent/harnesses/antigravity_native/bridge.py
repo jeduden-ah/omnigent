@@ -1227,12 +1227,16 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 _AGY_ACTIVE_MARKER = "esc to cancel"
 # Footer of agy's selection menus (tool approval, trust, onboarding). While one is
 # open any key answers it: a switch's keys once denied a tool call (agy 1.5.25).
-_AGY_MENU_MARKERS: tuple[str, ...] = ("enter Confirm", "↑/↓ Navigate")
+_AGY_MENU_FOOTER = "↑/↓ Navigate · enter Confirm"
 # Menus and the composer live in the pane's last rows; the transcript is above.
 _AGY_BOTTOM_ROWS = 8
 AGY_APPROVAL_PENDING = "agy is waiting for a tool approval"
 AGY_TURN_RUNNING = "agy is running a turn"
 AGY_INPUT_NOT_READY = "agy's input box is not ready"
+_AGY_DELIVERY_REFUSED = (
+    f"{AGY_APPROVAL_PENDING}: answer the pending approval (in Omnigent or the agy "
+    "terminal), then send the message again; it was not delivered"
+)
 #: Refusals whose fixed text tells the user what to do; safe to show as is.
 AGY_CONTROL_REFUSALS: tuple[str, ...] = (
     AGY_APPROVAL_PENDING,
@@ -1654,7 +1658,9 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     return candidates
 
 
-def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+def _wait_for_agy_prompt_ready(
+    socket_path: str, tmux_target: str, *, timeout_s: float, refuse_menu: bool = False
+) -> None:
     """
     Best-effort wait until agy's input box is mounted (its footer is rendered).
 
@@ -1670,11 +1676,16 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for a footer to render.
+    :param refuse_menu: Raise at once when agy shows a selection menu, instead of
+        waiting out the budget (a paste would answer the menu).
     :returns: None.
+    :raises RuntimeError: With *refuse_menu*, when a selection menu is open.
     """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
+        if refuse_menu and _agy_menu_open(pane):
+            raise RuntimeError(_AGY_DELIVERY_REFUSED)
         if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -1944,7 +1955,10 @@ def inject_user_message_via_tui(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _wait_for_agy_prompt_ready(
-        socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
+        socket_path,
+        tmux_target,
+        timeout_s=max(0.0, deadline - time.monotonic()),
+        refuse_menu=True,
     )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
@@ -1954,10 +1968,7 @@ def inject_user_message_via_tui(
     while True:
         # A paste into agy's approval menu would answer it, and the message is lost.
         if _agy_menu_open(_capture_pane(socket_path, tmux_target)):
-            raise RuntimeError(
-                f"{AGY_APPROVAL_PENDING}: answer it in the agy terminal, then send the "
-                "message again; it was not delivered"
-            )
+            raise RuntimeError(_AGY_DELIVERY_REFUSED)
         _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
         if not _account_verification_rejected(socket_path, tmux_target):
             return
@@ -2001,6 +2012,10 @@ def send_interaction_keys_via_tui(
     """
     if not keys:
         raise RuntimeError("antigravity-native TUI selection requires at least one key")
+    from omnigent.server.routes._antigravity_elicitation import AGY_PERMISSION_CHOICE_PREFIX
+
+    choices = [k.removeprefix(AGY_PERMISSION_CHOICE_PREFIX) for k in keys]
+    permission_choice = choices[0] if keys[0].startswith(AGY_PERMISSION_CHOICE_PREFIX) else None
     info = read_tmux_info(bridge_dir)
     if info is None:
         raise RuntimeError(
@@ -2012,7 +2027,63 @@ def send_interaction_keys_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
+    if permission_choice is not None:
+        keys = tuple(
+            _agy_permission_menu_keys(_capture_pane(socket_path, tmux_target), permission_choice)
+        )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
+
+
+# A numbered row of agy's selection menu: "> 1. Yes, run command", "  4. No, cancel".
+_AGY_MENU_ROW_RE = re.compile(r"^\s*(?:[>❯›]\s*)?(\d+)[.)]\s+(\S.*?)\s*$")
+# Rows above the footer worth reading for a menu (agy 1.5.25 offers up to ~8).
+_AGY_MENU_SCAN_ROWS = 24
+
+
+def _agy_permission_menu_keys(pane: str, choice: str) -> list[str]:
+    """
+    The keys that pick *choice* in agy's open approval menu, found by label.
+
+    agy 1.2.7 offered four rows in a fixed order; 1.5.25 adds Auto-mode and
+    always-deny rows (labels from its binary), so a fixed digit can press the
+    wrong row - "4" was "No, cancel" and may now be an always-deny or an Auto-mode
+    grant. Rows are matched by their wording instead.
+
+    :param pane: The captured pane with agy's menu on screen.
+    :param choice: ``"approve"``, ``"session"``, ``"persist"`` or ``"reject"``.
+    :returns: ``[<row digit>, "Enter"]``; ``["Escape"]`` for a reject when no
+        plain "No" row is readable (Escape cancels the prompt).
+    :raises RuntimeError: When no row matches an approving choice: never guess a grant.
+    """
+    rows = [
+        (match.group(1), match.group(2).lower())
+        for line in pane.splitlines()[-_AGY_MENU_SCAN_ROWS:]
+        if (match := _AGY_MENU_ROW_RE.match(line))
+    ]
+
+    def _plain(label: str) -> bool:
+        return not any(word in label for word in ("always", "auto mode", "tell "))
+
+    wanted = {
+        "approve": lambda label: label.startswith("yes") and _plain(label),
+        "session": lambda label: (
+            label.startswith("yes, and always allow") and "in this conversation" in label
+        ),
+        "persist": lambda label: (
+            label.startswith("yes, and always allow") and "(persist to" in label
+        ),
+        "reject": lambda label: label.startswith("no") and _plain(label),
+    }.get(choice)
+    if wanted is None:
+        raise RuntimeError(f"unknown agy permission choice {choice!r}")
+    for digit, label in rows:
+        if wanted(label):
+            return [digit, "Enter"]
+    if choice == "reject":
+        return ["Escape"]
+    raise RuntimeError(
+        f"could not find the {choice!r} row in agy's approval menu; no keys were sent"
+    )
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
@@ -2114,24 +2185,38 @@ def _agy_bottom_rows(pane: str) -> str:
 
 
 def _agy_menu_open(pane: str) -> bool:
-    """Whether agy shows a selection menu (a tool approval, most often)."""
-    bottom = _agy_bottom_rows(pane)
-    return any(marker in bottom for marker in _AGY_MENU_MARKERS)
+    """Whether agy shows a selection menu (a tool approval, most often).
 
-
-def _refuse_if_agy_menu(socket_path: str, tmux_target: str, *, sent: str) -> None:
-    """Raise, sending nothing more, if a menu opened since the last check.
-
-    :param socket_path: tmux server socket path.
-    :param tmux_target: tmux pane target.
-    :param sent: What was already sent, for the error (e.g. ``"the typed command"``).
-    :raises RuntimeError: When agy now shows a selection menu.
+    Matches the menu's footer ROW in the bottom rows: a row that is the footer, or
+    the footer followed by more ``·`` segments. The footer's words quoted in the
+    transcript, even right above the composer, are not a menu.
     """
-    if _agy_menu_open(_capture_pane(socket_path, tmux_target)):
-        raise RuntimeError(
-            f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal after {sent}; "
-            "no further keys were sent. Answer it, then retry"
-        )
+    for row in _agy_bottom_rows(pane).splitlines():
+        stripped = row.strip()
+        if stripped == _AGY_MENU_FOOTER or stripped.startswith(f"{_AGY_MENU_FOOTER} ·"):
+            return True
+    return False
+
+
+def _agy_footer_mode(pane: str) -> str | None:
+    """The permission mode agy's footer shows, or ``None`` when no footer is visible."""
+    bottom = _agy_bottom_rows(pane)
+    if _AGY_IDLE_MARKER not in bottom and _AGY_ACTIVE_MARKER not in bottom:
+        return None
+    return agy_permission_mode_from_pane(bottom)
+
+
+class AgyPermissionModeRefused(RuntimeError):
+    """A Shift+Tab cycle stopped before reaching its mode.
+
+    :ivar settled_mode: The mode agy's footer showed when it stopped, or ``None``
+        when no footer was visible. The server stores it, so the session label
+        names the mode agy is really in rather than the one it was in before.
+    """
+
+    def __init__(self, message: str, *, settled_mode: str | None) -> None:
+        super().__init__(message)
+        self.settled_mode = settled_mode
 
 
 def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
@@ -2140,8 +2225,8 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
 
     Controls (``/model``, ``/effort``, Shift+Tab) only run on the IDLE composer:
     approval menus open during a running turn, and a key landing in one answers
-    it. So an open menu or a running turn refuses at once, and no idle footer
-    within *timeout_s* refuses too. Unlike delivery's
+    it. An open menu refuses at once; a running turn is waited out until
+    *timeout_s* and refused only then, as is no idle footer at all. Unlike delivery's
     :func:`_wait_for_agy_prompt_ready`, this does not fall through on timeout: a
     refused control is a visible, retryable 503, while keys typed into a screen
     nobody recognised can silently deny a tool call. A renamed footer in a future
@@ -2154,19 +2239,23 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     :raises RuntimeError: For an open menu, a running turn, or no idle footer in time.
     """
     deadline = time.monotonic() + timeout_s
+    running = False
     while True:
-        bottom = _agy_bottom_rows(_capture_pane(socket_path, tmux_target))
-        if any(marker in bottom for marker in _AGY_MENU_MARKERS):
+        pane = _capture_pane(socket_path, tmux_target)
+        if _agy_menu_open(pane):
             raise RuntimeError(
                 f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
             )
-        if _AGY_ACTIVE_MARKER in bottom:
-            raise RuntimeError(
-                f"{AGY_TURN_RUNNING}; tool approvals can open at any moment of a turn, so "
-                "this waits until it finishes: retry then"
-            )
-        if _AGY_IDLE_MARKER in bottom:
+        bottom = _agy_bottom_rows(pane)
+        running = _AGY_ACTIVE_MARKER in bottom
+        if not running and _AGY_IDLE_MARKER in bottom:
             return
+        if time.monotonic() >= deadline and running:
+            raise RuntimeError(
+                f"{AGY_TURN_RUNNING}: tool approvals can open at any moment of a turn, so "
+                f"controls wait for it to end; it was still running after {timeout_s:.1f}s. "
+                "Retry when it finishes"
+            )
         if time.monotonic() >= deadline:
             raise RuntimeError(
                 f"{AGY_INPUT_NOT_READY}: no idle prompt within {timeout_s:.1f}s, "
@@ -2189,17 +2278,11 @@ _AGY_AUTO_REFUSED_LOG_LINE = "auto mode is unavailable, falling back to default"
 _AGY_LOG_SCAN_BYTES = 256 * 1024
 
 
-def _agy_log_refused_auto(log_dir: Path) -> bool:
-    """Whether the newest agy log in *log_dir* records the auto-mode refusal."""
+def _agy_log_refused_auto(log_path: Path) -> bool:
+    """Whether agy's log at *log_path* (this launch's ``--log-file``) records the refusal."""
     try:
-        logs = sorted(log_dir.glob("agy-*.log"), key=lambda p: p.stat().st_mtime)
-    except OSError:
-        return False
-    if not logs:
-        return False
-    try:
-        with logs[-1].open("rb") as f:
-            head = f.read(_AGY_LOG_SCAN_BYTES)
+        with log_path.open("rb") as log_file:
+            head = log_file.read(_AGY_LOG_SCAN_BYTES)
     except OSError:
         return False
     return _AGY_AUTO_REFUSED_LOG_LINE.encode() in head
@@ -2209,7 +2292,7 @@ def read_agy_auto_launch_mode(
     socket_path: str,
     tmux_target: str,
     *,
-    log_dir: Path | None,
+    log_file: Path | None,
     timeout_s: float,
 ) -> str | None:
     """
@@ -2218,13 +2301,13 @@ def read_agy_auto_launch_mode(
     agy 1.5.25 refuses auto mode on some accounts and continues in its default
     mode. Only agy's explicit word counts: a footer showing a recognised mode
     (``auto ·``, or another mode the user has since picked), its refusal line in
-    the ``--log-file`` under *log_dir*, or a pane warning naming ``--mode auto``.
+    THIS launch's ``--log-file``, or a pane warning naming ``--mode auto``.
     A bare footer is NOT evidence: the mode segment can be cut off in a narrow
     pane. Polls until one of those shows or *timeout_s* passes.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :param log_dir: Directory holding agy's ``agy-*.log`` (the bridge dir), if any.
+    :param log_file: The ``--log-file`` this launch passed to agy, if known.
     :param timeout_s: Maximum seconds to wait for agy to show its mode.
     :returns: The mode the footer shows (``"auto"``, ``"plan"``, ...), ``"default"``
         on agy's explicit refusal, or ``None`` when nothing conclusive showed.
@@ -2239,7 +2322,7 @@ def read_agy_auto_launch_mode(
                 return shown
         if _AGY_AUTO_REFUSED_WARNING in pane:
             return AGY_DEFAULT_PERMISSION_MODE
-        if log_dir is not None and _agy_log_refused_auto(log_dir):
+        if log_file is not None and _agy_log_refused_auto(log_file):
             return AGY_DEFAULT_PERMISSION_MODE
         if time.monotonic() >= deadline:
             return None
@@ -2271,8 +2354,14 @@ def inject_slash_command(
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
     _run_tmux(socket_path, "send-keys", "-l", "-t", tmux_target, command)
     time.sleep(_TMUX_TYPE_SETTLE_S)
-    # A menu that opened while typing would take this Enter as "Allow once".
-    _refuse_if_agy_menu(socket_path, tmux_target, sent="the typed command")
+    # A menu that opened while typing would take this Enter as "Allow once". The
+    # next control or delivery starts with C-a/C-k, which clears any leftover draft.
+    if _agy_menu_open(_capture_pane(socket_path, tmux_target)):
+        raise RuntimeError(
+            f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal while {command!r} was "
+            "typed; typed text may have reached the menu, and Enter was not sent. Answer it, "
+            "then retry"
+        )
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
 
 
@@ -2322,12 +2411,20 @@ def inject_permission_mode(
     for _press in range(_AGY_PERMISSION_CYCLE_MAX_PRESSES):
         if agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target)) == target:
             return target
-        _refuse_if_agy_menu(socket_path, tmux_target, sent=f"{_press} Shift+Tab press(es)")
+        pane = _capture_pane(socket_path, tmux_target)
+        if _agy_menu_open(pane):
+            raise AgyPermissionModeRefused(
+                f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal after {_press} "
+                "Shift+Tab press(es); no further keys were sent. Answer it, then retry",
+                settled_mode=_agy_footer_mode(pane),
+            )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         time.sleep(_AGY_PERMISSION_SETTLE_S)
     settled = agy_permission_mode_from_pane(_capture_pane(socket_path, tmux_target))
     if settled == target:
         return target
-    raise RuntimeError(
-        f"antigravity-native could not reach permission mode {target!r}; the pane is on {settled!r}"
+    raise AgyPermissionModeRefused(
+        f"antigravity-native could not reach permission mode {target!r}; "
+        f"the pane is on {settled!r}",
+        settled_mode=settled,
     )

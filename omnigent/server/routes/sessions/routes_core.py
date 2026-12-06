@@ -193,6 +193,7 @@ from omnigent.server.routes._sessions.helpers import (
     _owns_host_runner,
     _parse_session_create_metadata,
     _permission_level_from_grants,
+    _permission_mode_settled_on_refusal,
     _pin_antigravity_permission_launch_args,
     _pin_claude_permission_launch_args,
     _presentation_labels_for_agent,
@@ -3822,6 +3823,7 @@ def register_core_routes(
             requested_codex_collaboration_mode = body.collaboration_mode
         permission_mode_requested = "permission_mode" in body.model_fields_set
         requested_permission_mode: str | None = None
+        allowed_permission_modes: tuple[str, ...] = ()
         if permission_mode_requested:
             if body.permission_mode is None:
                 raise OmnigentError(
@@ -3841,7 +3843,7 @@ def register_core_routes(
                 _CLAUDE_NATIVE_WRAPPER_LABEL_KEY
             )
             if wrapper_for_permission_mode == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE:
-                allowed_permission_modes: tuple[str, ...] = tuple(_CLAUDE_NATIVE_PERMISSION_MODES)
+                allowed_permission_modes = tuple(_CLAUDE_NATIVE_PERMISSION_MODES)
             elif wrapper_for_permission_mode == _DEVIN_NATIVE_WRAPPER_LABEL_VALUE:
                 from omnigent.harnesses.devin_native.bridge import DEVIN_PERMISSION_MODES
 
@@ -4510,6 +4512,10 @@ def register_core_routes(
             updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
             == _CODEX_NATIVE_WRAPPER_LABEL_VALUE
         )
+        antigravity_native = (
+            updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+            == _ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE
+        )
         # This server rolls back Codex refusals and keeps unconfirmed changes, so the
         # runner neither saves a refusal nor waits out this server's forward timeout.
         negotiation: dict[str, object] = (
@@ -4520,6 +4526,7 @@ def register_core_routes(
         )
         combined_model_forward = False
         _model_forward = None
+        effort_forward_result = None
         if (
             live_forward
             and (effort is not None or clear_effort)
@@ -4566,6 +4573,7 @@ def register_core_routes(
                         effort_event,
                         timeout_s=settings_forward_timeout,
                     )
+            effort_forward_result = effort_forward
             if codex_native and (
                 (effort_forward is None and model_applied)
                 or (
@@ -4603,6 +4611,32 @@ def register_core_routes(
                     else "The terminal did not apply the reasoning effort change. Please try again.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
+        if (
+            antigravity_native
+            and conv is not None
+            and effort_forward_result is not None
+            and not 200 <= effort_forward_result.status_code < 300
+            and _runner_reply_field(effort_forward_result.body, "rollback_on_refusal") is True
+        ):
+            # agy refused the switch (an approval menu, a running turn): it kept its
+            # effort, so the stored value goes back too.
+            await _restore_refused_settings(
+                conversation_store,
+                session_id,
+                previous=conv,
+                attempted=updated,
+                restore_model=False,
+                live_change=live_change,
+                began=began,
+                saved=saved,
+            )
+            refusal = _runner_reply_field(effort_forward_result.body, "detail")
+            raise OmnigentError(
+                refusal
+                if isinstance(refusal, str) and refusal
+                else "The terminal did not apply the reasoning effort change. Please try again.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
         if live_model_change:
             if not combined_model_forward:
                 _model_forward = await _forward_session_change_to_runner(
@@ -4635,8 +4669,17 @@ def register_core_routes(
                         conversation_store,
                     )
                 )
+                # agy refused the switch (approval menu, running turn): it kept its
+                # model, so the stored one goes back. The notice is already posted.
+                antigravity_refused = (
+                    forward_failed
+                    and antigravity_native
+                    and _model_forward is not None
+                    and _runner_reply_field(_model_forward.body, "rollback_on_refusal") is True
+                )
                 if conv is not None and (
                     unsupported is not None
+                    or antigravity_refused
                     or (wake_for_model_change and (_model_forward is None or forward_failed))
                     or (forward_failed and configured_snapshot(conv.inference_snapshot))
                 ):
@@ -4702,7 +4745,20 @@ def register_core_routes(
                     "type": "permission_mode_change",
                     "permission_mode": requested_permission_mode,
                 },
+                # agy waits for its prompt and cycles Shift+Tab up to six times, past
+                # the 5s default; same budget as its model and effort forwards.
+                **({"timeout_s": _TUI_INJECT_FORWARD_TIMEOUT_S} if antigravity_native else {}),
             )
+            # A cycle refused part-way moved the TUI: store where it settled before
+            # failing, so the label never names a mode the pane left.
+            _settled_on_refusal = _permission_mode_settled_on_refusal(_mode_result)
+            if _settled_on_refusal is not None and _settled_on_refusal in allowed_permission_modes:
+                await asyncio.to_thread(
+                    conversation_store.set_labels,
+                    session_id,
+                    {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: _settled_on_refusal},
+                )
+                _publish_permission_mode(session_id, _settled_on_refusal)
             # Raises unless the runner confirms the switch, so the label can
             # never claim a mode Claude isn't in. Stores the mode it reached.
             _confirmed_permission_mode = _require_permission_mode_forward(

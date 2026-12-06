@@ -838,3 +838,65 @@ def test_the_auto_mode_notice_shows_its_text_without_expanding(
     assert item["level"] == "info"
     assert item["title"] == "agy auto mode is unavailable for this account"
     assert "running in default mode, so tools ask for approval" in item["message"]
+
+
+# --- picker review: bounded clears, never during a turn, narrow footers --------
+
+_PICKER_STATUS_ROW = [row for row in _PICKER_PANE.splitlines() if row.strip()][-1]
+# The picker over a RUNNING turn: the status row shows "esc to cancel".
+_PICKER_RUNNING_PANE = _PICKER_PANE.replace(
+    _PICKER_STATUS_ROW, "esc to cancel" + _PICKER_STATUS_ROW[len("esc to cancel") :]
+)
+# The picker in a pane about 40 columns wide: its footer is cut off.
+_PICKER_NARROW_PANE = _PICKER_PANE.replace(
+    "  ↑/↓ Navigate · enter Select · tab Complete", "  ↑/↓ Navigate · enter Select · tab Com"
+)
+
+
+def _clears(calls: list[list[str]]) -> int:
+    return sum(1 for c in calls if "send-keys" in c and c[-1] == "C-k")
+
+
+def test_a_picker_that_never_closes_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """A picker C-a C-k cannot close: a couple of clears, then "not ready" in budget."""
+    import time
+
+    calls = _fake_tmux(monkeypatch, _PICKER_PANE)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="not ready"):
+        _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.2)
+    assert time.monotonic() - started < 1.0
+    assert _clears(calls) <= 2
+
+
+def test_a_picker_over_a_running_turn_gets_no_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """A draft typed during a turn is the terminal user's: no clear, the turn is waited out."""
+    calls = _fake_tmux(monkeypatch, _PICKER_RUNNING_PANE)
+    with pytest.raises(RuntimeError, match="agy is running a turn"):
+        _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.2)
+    assert _sent_keys(calls) == []
+
+
+def test_delivery_does_not_clear_a_picker_over_a_running_turn(
+    monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """The delivery wait sees the running turn and sends no clear of its own."""
+    calls = _fake_tmux(monkeypatch, _PICKER_RUNNING_PANE)
+    _mod._wait_for_agy_prompt_ready("/tmp/tmux.sock", "main", timeout_s=0.2, refuse_menu=True)
+    assert _sent_keys(calls) == []
+
+
+def test_a_narrow_picker_footer_is_still_the_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """A footer cut at ~40 columns ("… enter Select · tab Com") is the picker, not an approval."""
+    assert _mod._agy_menu_kind(_PICKER_NARROW_PANE) == "picker"
+    calls = _fake_tmux(
+        monkeypatch, _IDLE_PANE, then=_PICKER_NARROW_PANE, switch_when=lambda c: "-l" in c
+    )
+    _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.5)
+    assert _sent_keys(calls)[-1] == "Enter"

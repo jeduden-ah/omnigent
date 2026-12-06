@@ -17,7 +17,7 @@
 ● Ran (uname -a) (ctrl+o to expand)
 
 
-    Linux production-node-runner 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64 GNU/Linux
+    Linux example-host 6.12.0-generic #1 SMP x86_64 GNU/Linux
 
 ────────────────────────────────────────────────────────────
 > !uname -a
@@ -25,7 +25,7 @@
 ● Ran (uname -a) (ctrl+o to expand)
 
 
-    Linux production-node-runner 6.12.101+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.101-1 (2026-08-05) x86_64 GNU/Linux
+    Linux example-host 6.12.0-generic #1 SMP x86_64 GNU/Linux
 
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 > /model gemini-4-neon

@@ -19,11 +19,12 @@ import omnigent.harnesses.antigravity_native.bridge as agy_bridge
 from omnigent.runner.native_controls import NativeControls, build_native_controls
 
 
-def _controls() -> NativeControls:
+def _controls(efforts: dict[str, str] | None = None) -> NativeControls:
     """Build the handlers with inert collaborators; only server_client is consulted."""
     kwargs: dict[str, Any] = {
         name: MagicMock(name=name) for name in inspect.signature(build_native_controls).parameters
     }
+    kwargs["_session_reasoning_effort"] = {} if efforts is None else efforts
     server = MagicMock(name="server_client")
     # The bridge-id lookup falls back to the session id on anything but a 200.
     server.get = AsyncMock(return_value=SimpleNamespace(status_code=404))
@@ -69,3 +70,88 @@ async def test_any_bridge_failure_is_a_503_with_a_reason(
     body = json.loads(response.body)
     assert body["error"] == code
     assert body.get("detail"), "the 503 must say what went wrong"
+
+
+def _raising(message: str):
+    def _raise(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(message)
+
+    return _raise
+
+
+_APPROVAL = f"{agy_bridge.AGY_APPROVAL_PENDING}: a menu is open in its terminal"
+_RUNNING = f"{agy_bridge.AGY_TURN_RUNNING}; retry when it finishes"
+_NOT_READY = f"{agy_bridge.AGY_INPUT_NOT_READY}: no idle prompt within 5.0s"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "patched", "value"),
+    [
+        ("handle_antigravity_native_model_change", "inject_model_command", "gemini-4-neon"),
+        ("handle_antigravity_native_effort_change", "inject_effort_command", "high"),
+    ],
+    ids=["model", "effort"],
+)
+@pytest.mark.parametrize(
+    ("message", "waiting"),
+    [(_APPROVAL, True), (_RUNNING, True), (_NOT_READY, False)],
+    ids=["approval", "running", "not-ready"],
+)
+async def test_an_agy_refusal_asks_the_server_to_roll_back(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: str,
+    patched: str,
+    value: str,
+    message: str,
+    waiting: bool,
+) -> None:
+    """A refused switch was not applied: the server must restore the stored value,
+    and a refusal that only needs the person (a menu, a running turn) is a notice."""
+    monkeypatch.setattr(agy_bridge, patched, _raising(message))
+    response = await getattr(_controls(), handler)("sess-1", value)
+    body = json.loads(response.body)
+    assert response.status_code == 503
+    assert body.get("rollback_on_refusal") is True
+    assert body.get("waiting_on_person", False) is waiting
+    assert body["detail"].startswith(message)
+
+
+@pytest.mark.asyncio
+async def test_a_bug_is_not_marked_as_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only agy's own refusals ask for a rollback; an unexpected error does not."""
+    monkeypatch.setattr(agy_bridge, "inject_model_command", _boom)
+    body = json.loads((await _controls().handle_antigravity_native_model_change("s", "m")).body)
+    assert "rollback_on_refusal" not in body
+    assert "waiting_on_person" not in body
+
+
+@pytest.mark.asyncio
+async def test_a_refused_effort_is_not_remembered_and_an_applied_one_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner keeps the effort agy is really on, not the refused request."""
+    efforts = {"sess-1": "low"}
+    controls = _controls(efforts)
+    monkeypatch.setattr(agy_bridge, "inject_effort_command", _raising(_APPROVAL))
+    await controls.handle_antigravity_native_effort_change("sess-1", "high")
+    assert efforts == {"sess-1": "low"}
+    monkeypatch.setattr(agy_bridge, "inject_effort_command", lambda *a, **k: None)
+    await controls.handle_antigravity_native_effort_change("sess-1", "high")
+    assert efforts == {"sess-1": "high"}
+
+
+@pytest.mark.asyncio
+async def test_a_mode_cycle_refused_midway_reports_where_agy_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 503 carries the mode agy settled in, so the server stores the truth."""
+
+    def _refuse(*_args: object, **_kwargs: object) -> None:
+        raise agy_bridge.AgyPermissionModeRefused(_APPROVAL, settled_mode="accept-edits")
+
+    monkeypatch.setattr(agy_bridge, "inject_permission_mode", _refuse)
+    response = await _controls().handle_antigravity_native_permission_mode_change("s", "plan")
+    body = json.loads(response.body)
+    assert response.status_code == 503
+    assert body["permission_mode"] == "accept-edits"

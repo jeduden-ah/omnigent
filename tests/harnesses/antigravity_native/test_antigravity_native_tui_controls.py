@@ -16,6 +16,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -42,6 +43,33 @@ _TRANSCRIPT_MENTION_PANE = (
     "> what does '↑/↓ Navigate · enter Confirm' mean in agy?\n"
     + "".join(f"  answer line {i}\n" for i in range(12))
     + "> \n? for shortcuts"
+)
+# The footer's words quoted 1-3 rows above the composer, with nothing between.
+_QUOTED_FOOTER_PANE = (
+    "> why does agy show '↑/↓ Navigate · enter Confirm' sometimes?\n"
+    "  ↑/↓ Navigate · enter Confirm is the footer of its selection menus.\n"
+    "> \n? for shortcuts"
+)
+# A menu drawn in place of the composer: no idle footer at all.
+_MENU_ONLY_PANE = (
+    "● Bash(nvidia-smi)\n> 1. Yes, run command\n  2. No, cancel\n  ↑/↓ Navigate · enter Confirm"
+)
+# A menu over a footer that shows where the Shift+Tab cycle left agy.
+_APPROVAL_OVER_ACCEPT_EDITS_PANE = _APPROVAL_PANE.replace(
+    "? for shortcuts", "? for shortcuts                accept-edits · Gemini 4 Neon · high"
+)
+# agy 1.5.25's labels (from its binary), in an order that is NOT agy 1.2.7's.
+_AGY_1_5_PERMISSION_MENU = (
+    "● Bash(uname -a)\n"
+    "  Run this command?\n"
+    "> 1. Yes, run command\n"
+    "  2. Yes, and use Auto mode until you exit (auto-approve edits and safe commands)\n"
+    "  3. Yes, and always allow in this conversation for commands that start with 'uname'\n"
+    "  4. Yes, and always allow 'uname' (Persist to settings.json)\n"
+    "  5. No, and always deny for commands that start with 'uname'\n"
+    "  6. No, and tell Antigravity what to do next\n"
+    "  7. No, cancel\n"
+    "  ↑/↓ Navigate · enter Confirm"
 )
 _BOOTING_PANE = "loading..."
 _AUTO_UNAVAILABLE_PANE = (
@@ -76,6 +104,7 @@ def _fake_tmux(
     *,
     then: str | None = None,
     switch_when: Callable[[list[str]], bool] | None = None,
+    switch_after_captures: int | None = None,
 ) -> list[list[str]]:
     """Answer tmux with a live session; record every call.
 
@@ -83,13 +112,17 @@ def _fake_tmux(
     a menu that opens in the middle of a control's key sequence.
     """
     calls: list[list[str]] = []
-    state = {"pane": pane}
+    state: dict[str, Any] = {"pane": pane}
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         del kwargs
         calls.append(list(cmd))
         if "capture-pane" in cmd:
-            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
+            captured = state["pane"]
+            state["captures"] = state.get("captures", 0) + 1
+            if then is not None and switch_after_captures == state["captures"]:
+                state["pane"] = then
+            return SimpleNamespace(returncode=0, stdout=captured, stderr="")
         if then is not None and switch_when is not None and switch_when(cmd):
             state["pane"] = then
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -153,11 +186,14 @@ def test_slash_command_settle_is_defined() -> None:
     assert isinstance(getattr(_mod, "_TMUX_TYPE_SETTLE_S", None), float)
 
 
+@pytest.mark.parametrize(
+    "pane", [_TRANSCRIPT_MENTION_PANE, _QUOTED_FOOTER_PANE], ids=["far", "near"]
+)
 def test_menu_words_in_the_transcript_do_not_block_a_switch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, pane: str
 ) -> None:
-    """Only the bottom rows (composer and menu) count, not text further up."""
-    calls = _fake_tmux(monkeypatch, _TRANSCRIPT_MENTION_PANE)
+    """Only agy's menu footer ROW counts, never the words quoted in the transcript."""
+    calls = _fake_tmux(monkeypatch, pane)
     _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.2)
     assert _sent_keys(calls)[-1] == "Enter"
 
@@ -187,6 +223,15 @@ def test_controls_refuse_while_a_turn_is_running(
     assert _sent_keys(calls) == []
 
 
+def test_controls_wait_out_a_running_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """A turn that ends within the wait is not a refusal: the switch then runs."""
+    calls = _fake_tmux(monkeypatch, _RUNNING_PANE, then=_IDLE_PANE, switch_after_captures=3)
+    _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.5)
+    assert _sent_keys(calls) == ["C-a", "C-k", "/model gemini-4-neon", "Enter"]
+
+
 def test_slash_command_stops_before_enter_when_a_menu_opens_mid_sequence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:
@@ -194,9 +239,10 @@ def test_slash_command_stops_before_enter_when_a_menu_opens_mid_sequence(
     calls = _fake_tmux(
         monkeypatch, _IDLE_PANE, then=_APPROVAL_PANE, switch_when=lambda c: "-l" in c
     )
-    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval"):
+    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval") as err:
         _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.2)
     assert "Enter" not in _sent_keys(calls)
+    assert "typed text may have reached the menu" in str(err.value)
 
 
 def test_permission_cycle_stops_when_a_menu_opens_mid_cycle(
@@ -204,11 +250,18 @@ def test_permission_cycle_stops_when_a_menu_opens_mid_cycle(
 ) -> None:
     """A menu that opens after one BTab gets no further key."""
     calls = _fake_tmux(
-        monkeypatch, _IDLE_PANE, then=_APPROVAL_PANE, switch_when=lambda c: c[-1] == "BTab"
+        monkeypatch,
+        _IDLE_PANE,
+        then=_APPROVAL_OVER_ACCEPT_EDITS_PANE,
+        switch_when=lambda c: c[-1] == "BTab",
     )
-    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval"):
+    with pytest.raises(
+        _mod.AgyPermissionModeRefused, match="agy is waiting for a tool approval"
+    ) as err:
         _mod.inject_permission_mode(_bridge(tmp_path), mode="plan", timeout_s=0.2)
     assert _sent_keys(calls) == ["BTab"]
+    # The cycle stopped part-way: report where agy actually is, not the old label.
+    assert err.value.settled_mode == "accept-edits"
 
 
 @pytest.mark.parametrize("call", _CONTROLS)
@@ -228,9 +281,63 @@ def test_message_delivery_refuses_an_open_approval_menu(
 ) -> None:
     """A web message is not pasted into the approval menu (it would answer it)."""
     calls = _fake_tmux(monkeypatch, _APPROVAL_PANE)
-    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval"):
+    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval") as err:
         _mod.inject_user_message_via_tui(_bridge(tmp_path), content="hello there", timeout_s=0.2)
     assert _pastes(calls) == []
+    assert (
+        "answer the pending approval (in Omnigent or the agy terminal), then send the "
+        "message again; it was not delivered"
+    ) in str(err.value)
+
+
+def test_message_delivery_refuses_a_menu_without_waiting_out_the_prompt_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """A menu drawn in place of the composer is refused at once, not after the wait."""
+    import time
+
+    calls = _fake_tmux(monkeypatch, _MENU_ONLY_PANE)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="agy is waiting for a tool approval"):
+        _mod.inject_user_message_via_tui(_bridge(tmp_path), content="hello there", timeout_s=3.0)
+    assert time.monotonic() - started < 1.0
+    assert _pastes(calls) == []
+
+
+# --- answering approval cards still works (send_interaction_keys_via_tui) -----
+
+
+def test_answering_an_approval_sends_keys_while_the_menu_is_on_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """The verdict path is exempt from the menu refusals: it is how a menu is answered."""
+    calls = _fake_tmux(monkeypatch, _APPROVAL_PANE)
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "1", "Enter")
+    assert [c[-2:] for c in calls if "send-keys" in c] == [["1", "Enter"]]
+
+
+@pytest.mark.parametrize(
+    ("choice", "row"),
+    [("approve", "1"), ("session", "3"), ("persist", "4"), ("reject", "7")],
+)
+def test_permission_verdicts_select_agys_menu_row_by_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, choice: str, row: str
+) -> None:
+    """agy 1.5.25's menu is not 1.2.7's: the row is found by its label, not a fixed digit."""
+    calls = _fake_tmux(monkeypatch, _AGY_1_5_PERMISSION_MENU)
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), f"agy-permission:{choice}")
+    assert [c[-2:] for c in calls if "send-keys" in c] == [[row, "Enter"]]
+
+
+def test_an_unreadable_menu_rejects_with_escape_and_never_guesses_an_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
+) -> None:
+    """No numbered rows: a reject cancels with Escape, an approval is refused."""
+    calls = _fake_tmux(monkeypatch, "  something agy drew\n  ↑/↓ Navigate · enter Confirm")
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
+    assert [c[-1] for c in calls if "send-keys" in c] == ["Escape"]
+    with pytest.raises(RuntimeError, match="approval menu"):
+        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
 
 
 # --- 3. agy's auto mode falling back is surfaced, never escalated ------------
@@ -263,13 +370,21 @@ def _check_auto(
     pane: str,
     args: tuple[str, ...] = ("--mode", "auto"),
     agy_log: str | None = None,
+    previous_launch_log: str | None = None,
 ) -> tuple[str | None, list[str]]:
     from omnigent.runner.native import orchestration
 
     log_dir = tmp_path / "bridge"
     log_dir.mkdir(exist_ok=True)
-    if agy_log is not None:
-        (log_dir / "agy-0123abcd.log").write_text(agy_log, encoding="utf-8")
+    log_file = log_dir / "agy-0123abcd.log"
+    log_file.write_text(agy_log or "I1206 1 common.go:196] Launching CLI mode\n", encoding="utf-8")
+    if previous_launch_log is not None:
+        # An earlier launch's log, written AFTER this one: newest in the dir.
+        older = log_dir / "agy-ffffeeee.log"
+        older.write_text(previous_launch_log, encoding="utf-8")
+        import os
+
+        os.utime(older, (log_file.stat().st_mtime + 60,) * 2)
     _fake_tmux(monkeypatch, pane)
     server = _RecordingServer()
     effective = asyncio.run(
@@ -279,7 +394,7 @@ def _check_auto(
             terminal_launch_args=args,
             tmux_socket="/tmp/tmux.sock",
             tmux_target="main",
-            log_dir=log_dir,
+            log_file=log_file,
             timeout_s=0.2,
         )
     )
@@ -332,6 +447,27 @@ def test_no_auto_notice_without_agys_explicit_refusal(
     effective, notices = _check_auto(monkeypatch, tmp_path, pane=pane, args=args)
     assert notices == []
     assert effective != "default"
+
+
+def test_an_earlier_launchs_refusal_is_not_this_launchs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Only the log file this launch passed to agy counts."""
+    effective, notices = _check_auto(
+        monkeypatch, tmp_path, pane=_IDLE_PANE, previous_launch_log=_AGY_LOG_AUTO_REFUSED
+    )
+    assert notices == []
+    assert effective is None
+
+
+def test_the_launch_log_file_is_read_from_the_agy_argv(tmp_path: Path) -> None:
+    """The check reads exactly the ``--log-file`` the launch handed agy."""
+    from omnigent.runner.native import orchestration
+
+    path = tmp_path / "agy-0123abcd.log"
+    argv = ["agy", "--csrf_token=x", f"--log-file={path}", "--mode", "auto"]
+    assert orchestration._agy_launch_log_file(argv) == path
+    assert orchestration._agy_launch_log_file(["agy", "--mode", "auto"]) is None
 
 
 def test_a_relaunch_cancels_the_previous_auto_mode_check() -> None:

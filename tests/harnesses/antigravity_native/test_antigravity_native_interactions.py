@@ -453,7 +453,7 @@ async def test_permission_accept_delivers_allow_true() -> None:
     assert deliver.calls[0]["step_index"] == 2
     # #1200: Approve drives agy's TUI prompt to option 1 ("Yes") + Enter, so the
     # attended terminal advances (the RPC alone leaves the TUI prompt open).
-    assert inject_tui.calls == [["1", "Enter"]]
+    assert inject_tui.calls == [["agy-permission:approve"]]
 
 
 @pytest.mark.asyncio
@@ -477,7 +477,7 @@ async def test_permission_reject_delivers_allow_false_and_types_no() -> None:
 
     assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
     # #1200: Reject drives agy's TUI prompt to option 4 ("No") + Enter.
-    assert inject_tui.calls == [["4", "Enter"]]
+    assert inject_tui.calls == [["agy-permission:reject"]]
 
 
 @pytest.mark.asyncio
@@ -570,7 +570,7 @@ async def test_changed_permission_requires_fresh_consent(
     assert len(deliver.calls) == 1
     assert deliver.calls[0]["step_index"] == 3
     assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
-    assert inject_tui.calls == [["4", "Enter"]]
+    assert inject_tui.calls == [["agy-permission:reject"]]
 
 
 @pytest.mark.asyncio
@@ -626,7 +626,7 @@ async def test_fallback_gate_with_matching_pattern_still_types_persist_entry() -
     )
 
     assert deliver.calls == []
-    assert inject_tui.calls == [["2", "Enter"]]
+    assert inject_tui.calls == [["agy-permission:session"]]
 
 
 @pytest.mark.asyncio
@@ -658,7 +658,7 @@ async def test_tui_dismissal_failure_does_not_undo_delivered_verdict() -> None:
     # despite the TUI keystroke raising.
     assert len(deliver.calls) == 1
     assert deliver.calls[0]["payload"] == {"permission": {"allow": True}}
-    assert inject_tui.calls == [["1", "Enter"]]
+    assert inject_tui.calls == [["agy-permission:approve"]]
 
 
 @pytest.mark.asyncio

@@ -467,17 +467,17 @@ class TestToTuiSelectionKeysPermission:
     def test_accept_types_option_1_then_enter(self) -> None:
         """Approve → option 1 ("Yes") + Enter (the always-safe choice)."""
         result = ElicitationResult(action="accept")
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["1", "Enter"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:approve"]
 
     def test_decline_types_option_4_then_enter(self) -> None:
         """Reject → option 4 ("No") + Enter."""
         result = ElicitationResult(action="decline")
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["4", "Enter"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:reject"]
 
     def test_cancel_types_option_4_then_enter(self) -> None:
         """Cancel maps to the reject option, like the RPC ``allow: False`` path."""
         result = ElicitationResult(action="cancel")
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["4", "Enter"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:reject"]
 
     def _persistable_spec(self) -> dict[str, object]:
         spec = _PERSISTABLE_PERMISSION_PENDING["spec"]
@@ -490,7 +490,7 @@ class TestToTuiSelectionKeysPermission:
             {"action": "accept", "_meta": {"persist": "session"}}
         )
         keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["2", "Enter"]
+        assert keys == ["agy-permission:session"]
 
     def test_always_persist_accept_types_option_3_then_enter(self) -> None:
         """An always persist accept selects agy's settings-persisted entry."""
@@ -498,7 +498,7 @@ class TestToTuiSelectionKeysPermission:
             {"action": "accept", "_meta": {"persist": "always"}}
         )
         keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["3", "Enter"]
+        assert keys == ["agy-permission:persist"]
 
     @pytest.mark.parametrize("persist", ["session", "always"])
     def test_unadvertised_persist_falls_back_to_plain_approve(self, persist: str) -> None:
@@ -511,13 +511,13 @@ class TestToTuiSelectionKeysPermission:
         result = ElicitationResult.model_validate(
             {"action": "accept", "_meta": {"persist": persist}}
         )
-        assert to_tui_selection_keys("permission", result, self._spec()) == ["1", "Enter"]
+        assert to_tui_selection_keys("permission", result, self._spec()) == ["agy-permission:approve"]
 
     def test_plain_accept_on_persistable_prompt_types_option_1(self) -> None:
         """Approve without a persist choice stays the bare "Yes" (option 1)."""
         result = ElicitationResult(action="accept")
         keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["1", "Enter"]
+        assert keys == ["agy-permission:approve"]
 
     def test_persist_decline_still_types_option_4(self) -> None:
         """A decline can never ride the persist path into an approve option."""
@@ -525,7 +525,7 @@ class TestToTuiSelectionKeysPermission:
             {"action": "decline", "_meta": {"persist": "always"}}
         )
         keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["4", "Enter"]
+        assert keys == ["agy-permission:reject"]
 
 
 class TestToTuiSelectionKeysAskQuestion:

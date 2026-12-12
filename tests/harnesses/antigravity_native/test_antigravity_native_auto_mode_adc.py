@@ -1,0 +1,353 @@
+"""agy auto mode under Google ADC sign-in: it must stick, and a pre-sign-in refusal is no refusal.
+
+agy 1.5.25 signed in through Application Default Credentials (operator log,
+08:48:46-47) does this with ``--mode auto``:
+
+* 46.703 ``SetCycleMode called: auto``, then ``auto mode is unavailable, falling
+  back to default``: the mode is applied BEFORE sign-in completes.
+* 46.908 ``ChainedAuth: authenticated via adc``: sign-in completes. ("Auth
+  succeeded, refreshing features" at 46.691 comes before the refusal, so it is
+  no sign-in marker.)
+* 47.651 ``SetCycleMode called: auto`` with no refusal: auto IS available now.
+* 47.652 ``SetCycleMode called: `` (default): something resets it, and the
+  session ends in default mode, where every tool asks.
+
+The Gemini API key path logs ``ChainedAuth: authenticated via gemini_api_key``
+BEFORE its refusal (real agy 1.5.25 logs), so a refusal after sign-in is still
+agy's real word and must still be noticed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+import omnigent.harnesses.antigravity_native.bridge as _mod
+
+
+def _glog(stamp: str, source: str, message: str) -> str:
+    """One agy log line in its glog format (``I1208 08:48:46.703201  364 file.go:N] msg``)."""
+    return f"I1208 08:48:{stamp}     364 {source}] {message}\n"
+
+
+_AUTH_SUCCEEDED = _glog(
+    "46.691012", "server.go:5586", "Auth succeeded, refreshing features and managers"
+)
+_SETTINGS = _glog(
+    "46.696104",
+    "cli_setting_manager.go:99",
+    "CLI settings initialized: permissions=<nil>, toolPermission=request-review",
+)
+_APPLY_AUTO_EARLY = _glog("46.703201", "manager.go:1848", "SetCycleMode called: auto")
+_REFUSED_EARLY = _glog(
+    "46.703266", "manager.go:1854", "auto mode is unavailable, falling back to default"
+)
+_ADC_SIGNED_IN = _glog(
+    "46.908417", "auth.go:157", "ChainedAuth: authenticated via adc (effective: adc)"
+)
+_APPLY_AUTO = _glog("47.651023", "manager.go:1848", "SetCycleMode called: auto")
+# agy formats ``SetCycleMode called: %s`` with the empty default mode: a trailing blank.
+_RESET_TO_DEFAULT = _glog("47.652118", "manager.go:1848", "SetCycleMode called: ")
+_REFUSED_LATE = _glog(
+    "47.651090", "manager.go:1854", "auto mode is unavailable, falling back to default"
+)
+
+# Phase 1's sequence, split where agy's sign-in lands.
+_ADC_BEFORE_SIGN_IN = [_AUTH_SUCCEEDED, _SETTINGS, _APPLY_AUTO_EARLY, _REFUSED_EARLY]
+_ADC_LOG = [*_ADC_BEFORE_SIGN_IN, _ADC_SIGNED_IN, _APPLY_AUTO, _RESET_TO_DEFAULT]
+# ADC sign-in, then agy still refuses: auto really is unavailable on this account.
+_ADC_REFUSED_AFTER_SIGN_IN = [*_ADC_BEFORE_SIGN_IN, _ADC_SIGNED_IN, _APPLY_AUTO, _REFUSED_LATE]
+# ADC sign-in and agy keeps auto: nothing to fix.
+_ADC_KEPT_AUTO = [*_ADC_BEFORE_SIGN_IN, _ADC_SIGNED_IN, _APPLY_AUTO]
+# The Gemini API key path as agy 1.5.25 logs it: sign-in first, then the refusal.
+_KEY_LOG = [
+    _AUTH_SUCCEEDED,
+    _SETTINGS,
+    _glog(
+        "46.712345",
+        "auth.go:157",
+        "ChainedAuth: authenticated via gemini_api_key (effective: gemini_api_key)",
+    ),
+    _APPLY_AUTO_EARLY,
+    _REFUSED_EARLY,
+]
+# The existing key-path fixture: a refusal and no ChainedAuth line at all.
+_NO_SIGN_IN_LINE_LOG = [
+    "I1206 18:35:33.686501 1 manager.go:1848] SetCycleMode called: auto\n",
+    "I1206 18:35:33.686555 1 manager.go:1854] auto mode is unavailable, falling back to default\n",
+]
+
+_NOTICE = (
+    "agy auto mode is unavailable for this account; running in default mode, "
+    "so tools ask for approval"
+)
+_APPROVAL_PANE = (
+    Path(__file__).parents[2] / "fixtures" / "antigravity" / "approval_menu_1.5.25_183x50.txt"
+).read_text(encoding="utf-8")
+_RUNNING_PANE = "● thinking…\n> \nesc to cancel"
+_CHECK_TIMEOUT_S = 2.0
+
+
+class _FakeAgy:
+    """agy's TUI behind tmux: a permission mode, its ``--log-file`` and a timeline.
+
+    *timeline* maps a capture count to a step that runs before that capture is
+    answered: a log line landing, agy switching mode, a menu opening. Shift+Tab
+    (``BTab``) cycles default, accept-edits, auto, plan as agy 1.5.25 does once
+    auto is available, and logs ``SetCycleMode called:`` for each step. Every key
+    is recorded with whether a menu or a running turn covered the composer then.
+    """
+
+    _CYCLE = ("default", "accept-edits", "auto", "plan")
+
+    def __init__(
+        self,
+        log_file: Path,
+        lines: list[str],
+        *,
+        timeline: dict[int, Any] | None = None,
+        overlay: str | None = None,
+    ) -> None:
+        self.log_file = log_file
+        log_file.write_text("".join(lines), encoding="utf-8")
+        self.mode = "default"
+        self.overlay = overlay
+        self.timeline = dict(timeline or {})
+        self.captures = 0
+        self.keys: list[tuple[str, bool]] = []
+
+    def log(self, *lines: str) -> None:
+        with self.log_file.open("a", encoding="utf-8") as handle:
+            handle.write("".join(lines))
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        self.log(
+            _glog("47.700000", "manager.go:1848", f"SetCycleMode called: {_cycle_name(mode)}")
+        )
+
+    def pane(self) -> str:
+        if self.overlay is not None:
+            return self.overlay
+        if self.mode == "default":
+            return "> \n? for shortcuts"
+        return f"> \n? for shortcuts                       {self.mode} · Gemini 4 Neon · high"
+
+    def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "capture-pane" in cmd:
+            self.captures += 1
+            step = self.timeline.pop(self.captures, None)
+            if step is not None:
+                step(self)
+            return SimpleNamespace(returncode=0, stdout=self.pane(), stderr="")
+        if "send-keys" in cmd:
+            key = cmd[-1]
+            self.keys.append((key, self.overlay is not None))
+            if key == "BTab" and self.overlay is None:
+                index = self._CYCLE.index(self.mode)
+                self.set_mode(self._CYCLE[(index + 1) % len(self._CYCLE)])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _cycle_name(mode: str) -> str:
+    return "" if mode == "default" else mode
+
+
+class _RecordingServer:
+    """The runner's server client: records the session events it is sent."""
+
+    def __init__(self) -> None:
+        self.posts: list[dict[str, Any]] = []
+
+    async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> SimpleNamespace:
+        del url, timeout
+        self.posts.append(json)
+        return SimpleNamespace(raise_for_status=lambda: None)
+
+
+@pytest.fixture
+def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No real sleeping; the deadline still runs on the real clock."""
+    monkeypatch.setattr(_mod, "_TMUX_POLL_INTERVAL_S", 0.001)
+    monkeypatch.setattr(_mod.time, "sleep", lambda _s: None)
+
+
+def _launch(
+    monkeypatch: pytest.MonkeyPatch,
+    agy: _FakeAgy,
+    *,
+    args: tuple[str, ...] = ("--mode", "auto"),
+) -> tuple[str | None, list[str]]:
+    """Run the session's post-launch auto-mode check against *agy*."""
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr("subprocess.run", agy.run)
+    server = _RecordingServer()
+    effective = asyncio.run(
+        orchestration._notice_if_agy_auto_mode_unavailable(
+            session_id="sess-1",
+            server_client=server,  # type: ignore[arg-type]
+            terminal_launch_args=args,
+            tmux_socket="/tmp/tmux.sock",
+            tmux_target="main",
+            log_file=agy.log_file,
+            timeout_s=_CHECK_TIMEOUT_S,
+        )
+    )
+    notices = [
+        str(body["data"]["item_data"]["message"])
+        for body in server.posts
+        if body.get("type") == "external_conversation_item"
+    ]
+    return effective, notices
+
+
+def _agy(tmp_path: Path, lines: list[str], **kwargs: Any) -> _FakeAgy:
+    log_dir = tmp_path / "bridge"
+    log_dir.mkdir(exist_ok=True)
+    return _FakeAgy(log_dir / "agy-0123abcd.log", lines, **kwargs)
+
+
+# --- (b) only a refusal after sign-in is agy's word ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("lines", "refused"),
+    [
+        (_ADC_LOG, False),
+        (_ADC_REFUSED_AFTER_SIGN_IN, True),
+        (_KEY_LOG, True),
+        (_NO_SIGN_IN_LINE_LOG, True),
+    ],
+    ids=[
+        "adc-refused-before-sign-in",
+        "adc-refused-after-sign-in",
+        "gemini-key",
+        "no-sign-in-line",
+    ],
+)
+def test_only_a_refusal_after_sign_in_counts(
+    tmp_path: Path, lines: list[str], refused: bool
+) -> None:
+    """A refusal logged before ``ChainedAuth: authenticated via`` is no refusal."""
+    log_file = tmp_path / "agy.log"
+    log_file.write_text("".join(lines), encoding="utf-8")
+    assert _mod._agy_log_refused_auto(log_file) is refused
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [_ADC_REFUSED_AFTER_SIGN_IN, _KEY_LOG, _NO_SIGN_IN_LINE_LOG],
+    ids=["adc-refused-after-sign-in", "gemini-key", "no-sign-in-line"],
+)
+def test_a_real_refusal_is_still_noticed_and_never_cycled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None, lines: list[str]
+) -> None:
+    """Auto refused after sign-in: the notice fires, the session reports default, no keys."""
+    agy = _agy(tmp_path, lines)
+    effective, notices = _launch(monkeypatch, agy)
+    assert notices == [_NOTICE]
+    assert effective == "default"
+    assert agy.keys == []
+
+
+# --- (a) auto sticks after ADC sign-in ---------------------------------------
+
+
+def test_adc_session_ends_in_auto_after_sign_in_resets_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Phase 1's whole log: agy sits in default after the reset; the check puts it in auto."""
+    agy = _agy(tmp_path, _ADC_LOG)
+    effective, notices = _launch(monkeypatch, agy)
+    assert notices == []
+    assert agy.mode == "auto"
+    assert effective == "auto"
+    assert {key for key, _covered in agy.keys} == {"BTab"}
+
+
+def _sign_in_lands(agy: _FakeAgy) -> None:
+    agy.log(_ADC_SIGNED_IN)
+
+
+def _agy_applies_auto(agy: _FakeAgy) -> None:
+    agy.mode = "auto"
+    agy.log(_APPLY_AUTO)
+
+
+def _agy_resets_to_default(agy: _FakeAgy) -> None:
+    agy.mode = "default"
+    agy.log(_RESET_TO_DEFAULT)
+
+
+def test_adc_sign_in_landing_mid_check_still_ends_in_auto(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The check starts between the early refusal and sign-in, as it does in production.
+
+    The footer flashes ``auto ·`` for the millisecond between 47.651 and the reset
+    at 47.652; reading that flash as "auto honoured" would leave the session in
+    default.
+    """
+    agy = _agy(
+        tmp_path,
+        _ADC_BEFORE_SIGN_IN,
+        timeline={3: _sign_in_lands, 6: _agy_applies_auto, 9: _agy_resets_to_default},
+    )
+    effective, notices = _launch(monkeypatch, agy)
+    assert notices == []
+    assert agy.mode == "auto"
+    assert effective == "auto"
+
+
+def _overlay_clears(agy: _FakeAgy) -> None:
+    agy.overlay = None
+
+
+@pytest.mark.parametrize("overlay", [_APPROVAL_PANE, _RUNNING_PANE], ids=["approval", "turn"])
+def test_auto_is_reapplied_only_once_the_composer_is_idle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None, overlay: str
+) -> None:
+    """An approval menu or a running turn covers the composer: no key until it is gone."""
+    agy = _agy(tmp_path, _ADC_LOG, overlay=overlay, timeline={40: _overlay_clears})
+    effective, notices = _launch(monkeypatch, agy)
+    assert [key for key, covered in agy.keys if covered] == []
+    assert notices == []
+    assert agy.mode == "auto"
+    assert effective == "auto"
+
+
+@pytest.mark.parametrize("overlay", [_APPROVAL_PANE, _RUNNING_PANE], ids=["approval", "turn"])
+def test_no_key_ever_reaches_a_covered_composer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None, overlay: str
+) -> None:
+    """The composer stays covered for the whole check: nothing is typed at all."""
+    agy = _agy(tmp_path, _ADC_LOG, overlay=overlay)
+    _launch(monkeypatch, agy)
+    assert agy.keys == []
+
+
+def test_auto_kept_after_sign_in_needs_no_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """agy kept auto after sign-in: the check reads it and types nothing."""
+    agy = _agy(tmp_path, _ADC_KEPT_AUTO)
+    agy.mode = "auto"
+    effective, notices = _launch(monkeypatch, agy)
+    assert (effective, notices, agy.keys) == ("auto", [], [])
+
+
+@pytest.mark.parametrize("args", [("--mode", "plan"), ()], ids=["plan", "no-mode"])
+def test_a_session_not_launched_in_auto_is_never_moved_into_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None, args: tuple[str, ...]
+) -> None:
+    """The re-apply serves a requested auto only; it never escalates another mode."""
+    agy = _agy(tmp_path, _ADC_LOG)
+    _launch(monkeypatch, agy, args=args)
+    assert agy.keys == []
+    assert agy.mode == "default"

@@ -783,3 +783,92 @@ def test_a_switch_between_launch_and_the_checks_worker_is_kept(
     assert agy.keys[user_keys:] == []
     assert agy.mode == "default"
     assert effective != "auto"
+
+
+# --- fourth review round: a switch straddling the claim, a user's pick of auto --
+
+
+def _scheduled_check(agy: _FakeAgy, server: _RecordingServer) -> Any:
+    """The check as orchestration hands it to ``create_task``: the claim is taken now."""
+    from omnigent.runner.native import orchestration
+
+    return orchestration._notice_if_agy_auto_mode_unavailable(
+        session_id="sess-1",
+        server_client=server,  # type: ignore[arg-type]
+        terminal_launch_args=("--mode", "auto"),
+        tmux_socket="/tmp/tmux.sock",
+        tmux_target="main",
+        log_file=agy.log_file,
+        timeout_s=_CHECK_TIMEOUT_S,
+    )
+
+
+def _tmux_bridge(tmp_path: Path) -> Path:
+    from omnigent.harnesses.antigravity_native.bridge import write_tmux_target
+
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    return bridge_dir
+
+
+def test_a_switch_asked_before_the_claim_and_finished_after_it_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The user's switch was asked before the launch claimed the pane but moved agy after.
+
+    It finished after the claim, so it is the user's latest word: the check
+    must not cycle default back to auto.
+    """
+    agy = _agy(
+        tmp_path, [*_ADC_LOG, _glog("47.900000", "manager.go:1848", "SetCycleMode called: plan")]
+    )
+    agy.mode = "plan"
+    monkeypatch.setattr("subprocess.run", agy.run)
+    bridge_dir = _tmux_bridge(tmp_path)
+    server = _RecordingServer()
+    real = _mod._require_agy_prompt_for_keys
+    scheduled: dict[str, Any] = {}
+
+    def _require(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+        # The launch claims the pane while the user's switch is already under way.
+        if "check" not in scheduled:
+            scheduled["check"] = _scheduled_check(agy, server)
+        real(socket_path, tmux_target, timeout_s=timeout_s)
+
+    monkeypatch.setattr(_mod, "_require_agy_prompt_for_keys", _require)
+    assert _mod.inject_permission_mode(bridge_dir, mode="default", timeout_s=1.0) == "default"
+    user_keys = len(agy.keys)
+    effective = asyncio.run(scheduled["check"])
+    assert agy.keys[user_keys:] == []
+    assert agy.mode == "default"
+    assert effective != "auto"
+
+
+def test_a_user_pick_of_auto_does_not_stand_the_check_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """agy shows auto just before the ADC reset; the user picks auto (no key needed).
+
+    Their pick asks for exactly what the check restores, so it must not stand
+    the check down: after the reset, agy must end in auto again.
+    """
+    agy = _agy(tmp_path, _ADC_KEPT_AUTO)
+    agy.mode = "auto"
+    monkeypatch.setattr("subprocess.run", agy.run)
+    bridge_dir = _tmux_bridge(tmp_path)
+    server = _RecordingServer()
+    check = _scheduled_check(agy, server)
+    assert _mod.inject_permission_mode(bridge_dir, mode="auto", timeout_s=1.0) == "auto"
+    assert agy.keys == []
+    _agy_resets_to_default(agy)
+    effective = asyncio.run(check)
+    assert _notice_messages(server) == []
+    assert (effective, agy.mode) == ("auto", "auto")
+
+
+def _notice_messages(server: _RecordingServer) -> list[str]:
+    return [
+        str(body["data"]["item_data"]["message"])
+        for body in server.posts
+        if body.get("type") == "external_conversation_item"
+    ]

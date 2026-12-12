@@ -5725,3 +5725,43 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
             await forwarder
         native._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         native._AUTO_FORWARDER_TASKS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_claims_the_pane_before_advertising_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The auto-mode check's pane claim predates the tmux advertise.
+
+    A user's permission-mode control finds the pane through the advertised tmux
+    target, so it cannot begin before the advertise. Claiming first means every
+    user switch on this pane counts as after launch and wins over the check.
+    """
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+
+    order: list[str] = []
+    real_claim = bridge_mod.claim_agy_auto_launch
+    real_advertise = bridge_mod.write_tmux_target
+
+    def _claim(*args: Any, **kwargs: Any) -> Any:
+        order.append("claim")
+        return real_claim(*args, **kwargs)
+
+    def _advertise(*args: Any, **kwargs: Any) -> Any:
+        order.append("advertise")
+        return real_advertise(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_mod, "claim_agy_auto_launch", _claim)
+    monkeypatch.setattr(bridge_mod, "write_tmux_target", _advertise)
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id="5a1e2b3c4d5e6f708192a3b4c5d6e7f8",
+        snapshot={},
+        candidate_ports=[61000],
+        pane=(tmp_path / "agy.sock", "main"),
+        pane_scoped_port=61000,
+    )
+    assert order[:2] == ["claim", "advertise"]

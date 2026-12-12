@@ -125,6 +125,8 @@ class _FakeAgy:
         # A pane too narrow for the footer's mode segment: agy switches modes,
         # but the footer never shows which.
         self.narrow = narrow
+        # The modes Shift+Tab steps through; an account may lack one.
+        self.cycle: tuple[str, ...] = self._CYCLE
         # Steps on the real clock (seconds after launch): the check's settle
         # window runs on it, so "after the check first tried" needs it too.
         self.started = time.monotonic()
@@ -162,8 +164,8 @@ class _FakeAgy:
             key = cmd[-1]
             self.keys.append((key, self.overlay is not None))
             if key == "BTab" and self.overlay is None:
-                index = self._CYCLE.index(self.mode)
-                self.set_mode(self._CYCLE[(index + 1) % len(self._CYCLE)])
+                index = self.cycle.index(self.mode)
+                self.set_mode(self.cycle[(index + 1) % len(self.cycle)])
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
@@ -474,3 +476,21 @@ def test_a_mode_picked_after_a_menu_blocked_the_reapply_is_kept(
     effective, notices = _launch(monkeypatch, agy)
     assert agy.keys == []
     assert (effective, notices, agy.mode) == ("plan", [], "plan")
+
+
+def test_a_pane_that_stays_narrow_bounds_the_blind_cycles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Cycles that never read a mode count against the re-apply bound.
+
+    Here the footer never shows a mode and the cycle never lands on auto, so
+    every blind cycle ends somewhere else. Uncounted, the check would keep
+    pressing Shift+Tab until its deadline.
+    """
+    agy = _agy(tmp_path, _ADC_LOG, narrow=True)
+    agy.cycle = ("default", "accept-edits", "plan")
+    effective, notices = _launch(monkeypatch, agy)
+    bound = _mod._AGY_AUTO_REAPPLY_MAX * _mod._AGY_PERMISSION_CYCLE_MAX_PRESSES
+    assert 0 < len(agy.keys) <= bound
+    assert notices == []
+    assert effective != "default"

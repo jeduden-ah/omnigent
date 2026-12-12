@@ -2509,22 +2509,36 @@ def _agy_log_refused_auto(log_path: Path) -> bool:
     return _AGY_AUTO_REFUSED_LOG_LINE in (text if after is None else after)
 
 
-def _reapply_agy_auto(socket_path: str, tmux_target: str, *, timeout_s: float) -> str | None:
+# Outcomes of one :func:`_reapply_agy_auto` attempt, besides a mode it read.
+# Nothing was typed (a menu, a running turn or no idle footer): retry later.
+_AGY_REAPPLY_NOT_TYPED = "not-typed"
+# Keys went out, then a menu or a turn covered the composer: retry once it clears.
+_AGY_REAPPLY_INTERRUPTED = "interrupted"
+# The cycle ran but the footer never showed a mode (a narrow pane cuts the
+# segment off): nothing is known, and it counts against the re-apply bound.
+_AGY_REAPPLY_BLIND = "blind"
+
+
+def _reapply_agy_auto(socket_path: str, tmux_target: str, *, timeout_s: float) -> str:
     """Cycle agy back into auto mode with Shift+Tab, on an idle composer only.
 
-    :returns: ``"auto"`` once the footer shows it, ``"default"`` when the cycle
-        cannot reach auto, or ``None`` when no keys could be sent yet (a menu is
-        open, a turn runs, no idle footer): the caller retries later.
+    :returns: ``"auto"`` once the footer shows it; ``"default"`` when the cycle
+        positively read modes but never auto; otherwise one of
+        ``_AGY_REAPPLY_NOT_TYPED``, ``_AGY_REAPPLY_INTERRUPTED`` or
+        ``_AGY_REAPPLY_BLIND``. Never ``"default"`` for a cycle that read nothing.
     """
     try:
         _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+    except RuntimeError:
+        return _AGY_REAPPLY_NOT_TYPED
+    try:
         return _cycle_agy_permission_mode(socket_path, tmux_target, "auto")
     except AgyPermissionModeRefused as exc:
-        if str(exc).startswith(AGY_APPROVAL_PENDING):
-            return None  # a menu opened mid-cycle: not a refusal, retry once it is answered
+        if str(exc).startswith((AGY_APPROVAL_PENDING, AGY_TURN_RUNNING)):
+            return _AGY_REAPPLY_INTERRUPTED
+        if exc.settled_mode is None:
+            return _AGY_REAPPLY_BLIND
         return AGY_DEFAULT_PERMISSION_MODE
-    except RuntimeError:
-        return None
 
 
 def read_agy_auto_launch_mode(
@@ -2588,14 +2602,15 @@ def read_agy_auto_launch_mode(
                 # mode is this check's own half-finished cycle (a menu cut it off).
                 return last
             if reapplied < _AGY_AUTO_REAPPLY_MAX:
-                cycled = True
                 result = _reapply_agy_auto(
                     socket_path, tmux_target, timeout_s=max(deadline - now, 0.0)
                 )
+                # Only keys actually sent make a later non-auto mode this check's own.
+                cycled = cycled or result != _AGY_REAPPLY_NOT_TYPED
                 if result == AGY_DEFAULT_PERMISSION_MODE:
                     return result
-                if result is not None:
-                    reapplied += 1
+                if result not in (_AGY_REAPPLY_NOT_TYPED, _AGY_REAPPLY_INTERRUPTED):
+                    reapplied += 1  # auto reached, or a blind cycle: both count
                 # Our own Shift+Tab lines land in the log: let them settle too.
                 seen = None
         if now >= deadline:
@@ -2700,7 +2715,8 @@ def inject_permission_mode(
 def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) -> str:
     """Press Shift+Tab until agy's footer shows *target*; the caller checked the composer.
 
-    :raises AgyPermissionModeRefused: When a menu opens or *target* never shows.
+    :raises AgyPermissionModeRefused: When a menu opens or a turn starts between
+        presses, or *target* never shows.
     """
     # The mode the footer last POSITIVELY showed during this cycle. A refusal
     # reports it (the server pins it), so a menu hiding the footer, or a bare row
@@ -2719,6 +2735,14 @@ def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) 
             raise AgyPermissionModeRefused(
                 f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal after {_press} "
                 "Shift+Tab press(es); no further keys were sent. Answer it, then retry",
+                settled_mode=last_read,
+            )
+        if _AGY_ACTIVE_MARKER in _agy_bottom_rows(pane):
+            # A turn started after the caller's idle check (the first web turn
+            # lands about when the launch check fires): no key may reach it.
+            raise AgyPermissionModeRefused(
+                f"{AGY_TURN_RUNNING}: a turn started in its terminal after {_press} "
+                "Shift+Tab press(es); no further keys were sent. Retry when it finishes",
                 settled_mode=last_read,
             )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")

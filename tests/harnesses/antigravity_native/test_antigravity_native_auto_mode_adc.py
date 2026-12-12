@@ -633,3 +633,36 @@ def test_no_press_without_the_idle_footer(
     assert [key for key, covered in agy.keys if covered] == []
     assert notices == []
     assert (effective, agy.mode) == ("auto", "auto")
+
+
+def test_the_pane_key_lock_and_switch_stamp_die_with_their_users(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Nothing per-pane outlives the launch check and the user's switch that shared it."""
+    import gc
+
+    _user_switches_to_plan_during_the_checks_cycle(monkeypatch, tmp_path)
+    gc.collect()
+    assert ("/tmp/tmux.sock", "main") not in _mod._AGY_PANE_KEYS
+
+
+def test_a_wedged_key_holder_costs_a_user_switch_a_refusal_not_a_hang(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The user's switch waits for the pane's keys at most its own timeout, then refuses."""
+    from omnigent.harnesses.antigravity_native.bridge import write_tmux_target
+
+    agy = _agy(tmp_path, _ADC_LOG)
+    monkeypatch.setattr("subprocess.run", agy.run)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    holder = _mod._agy_pane_keys("/tmp/tmux.sock", "main")
+    assert holder.lock.acquire(timeout=1.0)
+    try:
+        began = time.monotonic()
+        with pytest.raises(RuntimeError, match=_mod.AGY_INPUT_NOT_READY):
+            _mod.inject_permission_mode(bridge_dir, mode="plan", timeout_s=0.2)
+        assert time.monotonic() - began < 2.0
+    finally:
+        holder.lock.release()
+    assert agy.keys == []

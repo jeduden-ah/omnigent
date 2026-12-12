@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -2371,9 +2372,12 @@ class AgyPermissionModeRefused(RuntimeError):
         names the mode agy is really in rather than the one it was in before.
     """
 
-    def __init__(self, message: str, *, settled_mode: str | None) -> None:
+    def __init__(
+        self, message: str, *, settled_mode: str | None, presses: int | None = None
+    ) -> None:
         super().__init__(message)
         self.settled_mode = settled_mode
+        self.presses = presses
 
 
 def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
@@ -2517,24 +2521,91 @@ _AGY_REAPPLY_INTERRUPTED = "interrupted"
 # The cycle ran but the footer never showed a mode (a narrow pane cuts the
 # segment off): nothing is known, and it counts against the re-apply bound.
 _AGY_REAPPLY_BLIND = "blind"
+# The user switched mode while this launch check ran: their pick wins.
+_AGY_REAPPLY_STOOD_DOWN = "stood-down"
 
 
-def _reapply_agy_auto(socket_path: str, tmux_target: str, *, timeout_s: float) -> str:
+class _AgyPaneKeys:
+    """Who may press keys into one agy pane, and when its user last switched mode.
+
+    The launch check's re-apply and the user's ``inject_permission_mode`` both
+    cycle Shift+Tab from worker threads. Unserialised, their presses interleave
+    and the check can undo the mode the user just picked. Both take :attr:`lock`
+    around their idle check and cycle, and a user switch stamps
+    :attr:`user_switched_at` so a launch check running then stands down.
+
+    Held only by the callers using it (see :func:`_agy_pane_keys`), so it dies
+    with them: nothing outlives a session's terminal or needs a teardown hook.
+    """
+
+    __slots__ = ("__weakref__", "lock", "user_switched_at")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.user_switched_at = float("-inf")
+
+
+# Weak values: an entry lives while a launch check or a user switch holds it.
+_AGY_PANE_KEYS: weakref.WeakValueDictionary[tuple[str, str], _AgyPaneKeys] = (
+    weakref.WeakValueDictionary()
+)
+_AGY_PANE_KEYS_GUARD = threading.Lock()
+
+
+def _agy_pane_keys(socket_path: str, tmux_target: str) -> _AgyPaneKeys:
+    """The pane's shared :class:`_AgyPaneKeys`; hold the result for as long as it is used."""
+    with _AGY_PANE_KEYS_GUARD:
+        keys = _AGY_PANE_KEYS.get((socket_path, tmux_target))
+        if keys is None:
+            keys = _AgyPaneKeys()
+            _AGY_PANE_KEYS[(socket_path, tmux_target)] = keys
+        return keys
+
+
+def _reapply_agy_auto(
+    socket_path: str,
+    tmux_target: str,
+    pane_keys: _AgyPaneKeys,
+    *,
+    started: float,
+    timeout_s: float,
+) -> str:
     """Cycle agy back into auto mode with Shift+Tab, on an idle composer only.
+
+    Holds the pane's key lock for the idle check and the cycle, so a user's mode
+    switch never interleaves with it, and stands down when the user switched
+    mode since *started*. Never waits out a running turn under the lock: the
+    idle check reads once and the caller retries, so a user switch waits at
+    most one bounded cycle.
 
     :returns: ``"auto"`` once the footer shows it; ``"default"`` when the cycle
         positively read modes but never auto; otherwise one of
-        ``_AGY_REAPPLY_NOT_TYPED``, ``_AGY_REAPPLY_INTERRUPTED`` or
-        ``_AGY_REAPPLY_BLIND``. Never ``"default"`` for a cycle that read nothing.
+        ``_AGY_REAPPLY_NOT_TYPED``, ``_AGY_REAPPLY_INTERRUPTED``,
+        ``_AGY_REAPPLY_BLIND`` or ``_AGY_REAPPLY_STOOD_DOWN``. Never ``"default"``
+        for a cycle that read nothing.
     """
+    if not pane_keys.lock.acquire(timeout=timeout_s):
+        return _AGY_REAPPLY_NOT_TYPED
     try:
-        _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+        if pane_keys.user_switched_at >= started:
+            return _AGY_REAPPLY_STOOD_DOWN
+        return _reapply_agy_auto_locked(socket_path, tmux_target)
+    finally:
+        pane_keys.lock.release()
+
+
+def _reapply_agy_auto_locked(socket_path: str, tmux_target: str) -> str:
+    """:func:`_reapply_agy_auto`'s work, under the pane's key lock."""
+    try:
+        _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=0.0)
     except RuntimeError:
         return _AGY_REAPPLY_NOT_TYPED
     try:
         return _cycle_agy_permission_mode(socket_path, tmux_target, "auto")
     except AgyPermissionModeRefused as exc:
-        if str(exc).startswith((AGY_APPROVAL_PENDING, AGY_TURN_RUNNING)):
+        if exc.presses == 0:
+            return _AGY_REAPPLY_NOT_TYPED  # stopped before its first key: nothing typed
+        if str(exc).startswith((AGY_APPROVAL_PENDING, AGY_TURN_RUNNING, AGY_INPUT_NOT_READY)):
             return _AGY_REAPPLY_INTERRUPTED
         if exc.settled_mode is None:
             return _AGY_REAPPLY_BLIND
@@ -2578,7 +2649,12 @@ def read_agy_auto_launch_mode(
     seen: tuple[int, float] | None = None
     reapplied = 0
     cycled = False
+    started = time.monotonic()
+    # Held for the whole check: a user switch meanwhile finds and stamps it.
+    pane_keys = _agy_pane_keys(socket_path, tmux_target)
     while True:
+        if pane_keys.user_switched_at >= started:
+            return None  # the user picked a mode since launch: theirs wins
         pane = _capture_pane(socket_path, tmux_target)
         if _AGY_AUTO_REFUSED_WARNING in pane:
             return AGY_DEFAULT_PERMISSION_MODE
@@ -2603,8 +2679,14 @@ def read_agy_auto_launch_mode(
                 return last
             if reapplied < _AGY_AUTO_REAPPLY_MAX:
                 result = _reapply_agy_auto(
-                    socket_path, tmux_target, timeout_s=max(deadline - now, 0.0)
+                    socket_path,
+                    tmux_target,
+                    pane_keys,
+                    started=started,
+                    timeout_s=max(deadline - now, 0.0),
                 )
+                if result == _AGY_REAPPLY_STOOD_DOWN:
+                    return None
                 # Only keys actually sent make a later non-auto mode this check's own.
                 cycled = cycled or result != _AGY_REAPPLY_NOT_TYPED
                 if result == AGY_DEFAULT_PERMISSION_MODE:
@@ -2708,8 +2790,21 @@ def inject_permission_mode(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
-    _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
-    return _cycle_agy_permission_mode(socket_path, tmux_target, target)
+    pane_keys = _agy_pane_keys(socket_path, tmux_target)
+    # Stamped before waiting for the lock: a launch check mid-cycle then stands
+    # down as soon as its cycle ends, instead of re-applying over the user's pick.
+    pane_keys.user_switched_at = time.monotonic()
+    # Bounded: a wedged holder costs a retryable refusal, never a hung control.
+    if not pane_keys.lock.acquire(timeout=timeout_s):
+        raise RuntimeError(
+            f"{AGY_INPUT_NOT_READY}: another permission-mode switch held its terminal for "
+            f"{timeout_s:.1f}s, so no keys were sent. Retry"
+        )
+    try:
+        _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+        return _cycle_agy_permission_mode(socket_path, tmux_target, target)
+    finally:
+        pane_keys.lock.release()
 
 
 def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) -> str:
@@ -2736,14 +2831,21 @@ def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) 
                 f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal after {_press} "
                 "Shift+Tab press(es); no further keys were sent. Answer it, then retry",
                 settled_mode=last_read,
+                presses=_press,
             )
-        if _AGY_ACTIVE_MARKER in _agy_bottom_rows(pane):
-            # A turn started after the caller's idle check (the first web turn
-            # lands about when the launch check fires): no key may reach it.
+        bottom = _agy_bottom_rows(pane)
+        if _AGY_ACTIVE_MARKER in bottom or _AGY_IDLE_MARKER not in bottom:
+            # The composer left its idle footer after the caller's idle check: a
+            # turn started (the first web turn lands about when the launch check
+            # fires) or the screen changed. Either way no key may reach it.
+            running = _AGY_ACTIVE_MARKER in bottom
             raise AgyPermissionModeRefused(
-                f"{AGY_TURN_RUNNING}: a turn started in its terminal after {_press} "
-                "Shift+Tab press(es); no further keys were sent. Retry when it finishes",
+                f"{AGY_TURN_RUNNING if running else AGY_INPUT_NOT_READY}: "
+                f"{'a turn started' if running else 'the idle prompt went away'} in its "
+                f"terminal after {_press} Shift+Tab press(es); no further keys were sent. "
+                "Retry when it is idle",
                 settled_mode=last_read,
+                presses=_press,
             )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         time.sleep(_AGY_PERMISSION_SETTLE_S)

@@ -7552,6 +7552,11 @@ async def _notice_if_agy_auto_mode_unavailable(
     it back to the session. It never escalates to
     ``--dangerously-skip-permissions``: the user asked for auto, not bypass.
 
+    Under Google ADC sign-in agy refuses auto before sign-in completes, then
+    offers it and resets to default; the read puts it back in auto with
+    Shift+Tab on an idle composer (see :func:`read_agy_auto_launch_mode`), and
+    only a refusal after sign-in raises the notice.
+
     Best-effort and non-raising: nothing here may fail the session.
 
     :param session_id: Session/conversation identifier.

@@ -2453,14 +2453,78 @@ _AGY_AUTO_REFUSED_LOG_LINE = "auto mode is unavailable, falling back to default"
 _AGY_LOG_SCAN_BYTES = 256 * 1024
 
 
-def _agy_log_refused_auto(log_path: Path) -> bool:
-    """Whether agy's log at *log_path* (this launch's ``--log-file``) records the refusal."""
+# agy's sign-in marker. Under Google ADC it lands AFTER agy has applied (and
+# refused) ``--mode auto``; on the Gemini-key and keyring paths it comes first.
+# "Auth succeeded, refreshing features" is no marker: it precedes the ADC refusal.
+_AGY_SIGNED_IN_LOG_LINE = "ChainedAuth: authenticated via"
+# agy logs every mode change as ``SetCycleMode called: <mode>``, empty for default.
+_AGY_SET_MODE_LOG_LINE = "SetCycleMode called:"
+# How long agy's post-sign-in mode lines must stay unchanged before they count:
+# under ADC agy applies auto and resets it to default about 1ms apart.
+_AGY_MODE_SETTLE_S = 0.5
+# Bound on Shift+Tab re-applies per launch, so a mode that keeps flipping back
+# cannot turn the check into a key loop.
+_AGY_AUTO_REAPPLY_MAX = 2
+
+
+def _agy_log_text(log_path: Path) -> str | None:
+    """The head of agy's log at *log_path* as text, or ``None`` if unreadable."""
     try:
         with log_path.open("rb") as log_file:
-            head = log_file.read(_AGY_LOG_SCAN_BYTES)
+            return log_file.read(_AGY_LOG_SCAN_BYTES).decode("utf-8", "replace")
     except OSError:
+        return None
+
+
+def _agy_log_after_sign_in(text: str) -> str | None:
+    """The part of agy's log after its sign-in line, or ``None`` before sign-in."""
+    index = text.find(_AGY_SIGNED_IN_LOG_LINE)
+    if index < 0:
+        return None
+    end = text.find("\n", index)
+    return "" if end < 0 else text[end + 1 :]
+
+
+def _agy_log_last_mode(text: str) -> str | None:
+    """The mode of the last ``SetCycleMode called:`` line in *text*, or ``None``."""
+    last: str | None = None
+    for line in text.splitlines():
+        _, marker, mode = line.partition(_AGY_SET_MODE_LOG_LINE)
+        if marker:
+            last = mode.strip() or AGY_DEFAULT_PERMISSION_MODE
+    return last
+
+
+def _agy_log_refused_auto(log_path: Path) -> bool:
+    """Whether agy's log at *log_path* (this launch's ``--log-file``) records the refusal.
+
+    Only a refusal after agy's sign-in line counts: under Google ADC agy applies
+    ``--mode auto`` before sign-in, refuses it, and offers it once signed in. A log
+    with no sign-in line at all is read whole, as before.
+    """
+    text = _agy_log_text(log_path)
+    if text is None:
         return False
-    return _AGY_AUTO_REFUSED_LOG_LINE.encode() in head
+    after = _agy_log_after_sign_in(text)
+    return _AGY_AUTO_REFUSED_LOG_LINE in (text if after is None else after)
+
+
+def _reapply_agy_auto(socket_path: str, tmux_target: str, *, timeout_s: float) -> str | None:
+    """Cycle agy back into auto mode with Shift+Tab, on an idle composer only.
+
+    :returns: ``"auto"`` once the footer shows it, ``"default"`` when the cycle
+        cannot reach auto, or ``None`` when no keys could be sent yet (a menu is
+        open, a turn runs, no idle footer): the caller retries later.
+    """
+    try:
+        _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+        return _cycle_agy_permission_mode(socket_path, tmux_target, "auto")
+    except AgyPermissionModeRefused as exc:
+        if str(exc).startswith(AGY_APPROVAL_PENDING):
+            return None  # a menu opened mid-cycle: not a refusal, retry once it is answered
+        return AGY_DEFAULT_PERMISSION_MODE
+    except RuntimeError:
+        return None
 
 
 def read_agy_auto_launch_mode(
@@ -2471,37 +2535,84 @@ def read_agy_auto_launch_mode(
     timeout_s: float,
 ) -> str | None:
     """
-    Read whether an agy launched with ``--mode auto`` really runs in auto mode.
+    Read whether an agy launched with ``--mode auto`` runs in auto mode, and keep it there.
 
     agy 1.5.25 refuses auto mode on some accounts and continues in its default
-    mode. Only agy's explicit word counts: a footer showing a recognised mode
-    (``auto ·``, or another mode the user has since picked), its refusal line in
-    THIS launch's ``--log-file``, or a pane warning naming ``--mode auto``.
-    A bare footer is NOT evidence: the mode segment can be cut off in a narrow
-    pane. Polls until one of those shows or *timeout_s* passes.
+    mode. Only agy's explicit word counts: a footer showing a recognised mode, its
+    refusal line in THIS launch's ``--log-file``, or a pane warning naming
+    ``--mode auto``. A bare footer is NOT evidence: the mode segment can be cut
+    off in a narrow pane.
+
+    Once the log shows agy's sign-in (``ChainedAuth: authenticated via``), the log
+    after it decides. Under Google ADC agy refuses auto BEFORE sign-in, applies it
+    again after, then resets to default: so a refusal counts only after sign-in,
+    and when the post-sign-in mode lines have settled on default, auto is
+    re-applied with Shift+Tab, only on an idle composer (never into an
+    approval menu or a running turn) and checked on the footer. A refusal in a
+    log that never shows a sign-in line is reported at the deadline, since an ADC
+    sign-in may still be on its way.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param log_file: The ``--log-file`` this launch passed to agy, if known.
     :param timeout_s: Maximum seconds to wait for agy to show its mode.
-    :returns: The mode the footer shows (``"auto"``, ``"plan"``, ...), ``"default"``
-        on agy's explicit refusal, or ``None`` when nothing conclusive showed.
+    :returns: The mode agy runs in (``"auto"``, ``"plan"``, ...), ``"default"`` on
+        agy's explicit refusal, or ``None`` when nothing conclusive showed.
     """
     deadline = time.monotonic() + timeout_s
+    # (length of the post-sign-in log, when it last changed): the settle clock.
+    seen: tuple[int, float] | None = None
+    reapplied = 0
+    cycled = False
     while True:
         pane = _capture_pane(socket_path, tmux_target)
-        bottom = _agy_bottom_rows(pane)
-        if _AGY_IDLE_MARKER in bottom or _AGY_ACTIVE_MARKER in bottom:
-            shown = agy_permission_mode_from_pane(bottom)
-            if shown != AGY_DEFAULT_PERMISSION_MODE:
-                return shown
         if _AGY_AUTO_REFUSED_WARNING in pane:
             return AGY_DEFAULT_PERMISSION_MODE
-        if log_file is not None and _agy_log_refused_auto(log_file):
+        text = _agy_log_text(log_file) if log_file is not None else None
+        after = _agy_log_after_sign_in(text) if text is not None else None
+        now = time.monotonic()
+        if after is None:
+            shown = _agy_shown_launch_mode(pane)
+            if shown is not None:
+                return shown
+        elif _AGY_AUTO_REFUSED_LOG_LINE in after:
             return AGY_DEFAULT_PERMISSION_MODE
-        if time.monotonic() >= deadline:
+        elif seen is None or seen[0] != len(after):
+            seen = (len(after), now)
+        elif (last := _agy_log_last_mode(after)) is not None and (
+            now - seen[1] >= _AGY_MODE_SETTLE_S
+        ):
+            if last == "auto" or (last != AGY_DEFAULT_PERMISSION_MODE and not cycled):
+                # auto kept, or a mode the user picked before this check typed
+                # anything: never overridden. After a cycle started, a non-auto
+                # mode is this check's own half-finished cycle (a menu cut it off).
+                return last
+            if reapplied < _AGY_AUTO_REAPPLY_MAX:
+                cycled = True
+                result = _reapply_agy_auto(
+                    socket_path, tmux_target, timeout_s=max(deadline - now, 0.0)
+                )
+                if result == AGY_DEFAULT_PERMISSION_MODE:
+                    return result
+                if result is not None:
+                    reapplied += 1
+                # Our own Shift+Tab lines land in the log: let them settle too.
+                seen = None
+        if now >= deadline:
+            if text is not None and after is None and _AGY_AUTO_REFUSED_LOG_LINE in text:
+                return AGY_DEFAULT_PERMISSION_MODE
             return None
         time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
+def _agy_shown_launch_mode(pane: str) -> str | None:
+    """A non-default mode agy's footer positively shows, else ``None``."""
+    bottom = _agy_bottom_rows(pane)
+    if _AGY_IDLE_MARKER in bottom or _AGY_ACTIVE_MARKER in bottom:
+        shown = agy_permission_mode_from_pane(bottom)
+        if shown != AGY_DEFAULT_PERMISSION_MODE:
+            return shown
+    return None
 
 
 def inject_slash_command(
@@ -2583,6 +2694,14 @@ def inject_permission_mode(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+    return _cycle_agy_permission_mode(socket_path, tmux_target, target)
+
+
+def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) -> str:
+    """Press Shift+Tab until agy's footer shows *target*; the caller checked the composer.
+
+    :raises AgyPermissionModeRefused: When a menu opens or *target* never shows.
+    """
     # The mode the footer last POSITIVELY showed during this cycle. A refusal
     # reports it (the server pins it), so a menu hiding the footer, or a bare row
     # (agy draws nothing for default), never turns into a guess; None if none read.

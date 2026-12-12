@@ -351,3 +351,45 @@ def test_a_session_not_launched_in_auto_is_never_moved_into_it(
     _launch(monkeypatch, agy, args=args)
     assert agy.keys == []
     assert agy.mode == "default"
+
+
+def _user_picks_plan(agy: _FakeAgy) -> None:
+    agy.set_mode("plan")
+
+
+def test_a_mode_the_user_picks_after_sign_in_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Only agy's reset to default is undone; a mode the user picked by hand stays."""
+    agy = _agy(tmp_path, _ADC_LOG, timeline={2: _user_picks_plan})
+    effective, notices = _launch(monkeypatch, agy)
+    assert (effective, notices, agy.keys) == ("plan", [], [])
+    assert agy.mode == "plan"
+
+
+def _menu_opens_on_first_btab(agy: _FakeAgy) -> Any:
+    """Wrap *agy.run* so the first Shift+Tab lands just as an approval menu opens."""
+    run = agy.run
+    state = {"opened": False}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        result = run(cmd, **kwargs)
+        if "send-keys" in cmd and cmd[-1] == "BTab" and not state["opened"]:
+            state["opened"] = True
+            agy.overlay = _APPROVAL_PANE
+            agy.timeline[agy.captures + 30] = _overlay_clears
+        return result
+
+    return _run
+
+
+def test_a_menu_opening_mid_cycle_is_waited_out_not_reported_as_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """A menu that opens during the re-apply pauses it; it is no refusal of auto."""
+    agy = _agy(tmp_path, _ADC_LOG)
+    agy.run = _menu_opens_on_first_btab(agy)  # type: ignore[method-assign]
+    effective, notices = _launch(monkeypatch, agy)
+    assert [key for key, covered in agy.keys if covered] == []
+    assert notices == []
+    assert (effective, agy.mode) == ("auto", "auto")

@@ -20,6 +20,7 @@ agy's real word and must still be noticed.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -111,6 +112,8 @@ class _FakeAgy:
         *,
         timeline: dict[int, Any] | None = None,
         overlay: str | None = None,
+        narrow: bool = False,
+        timed: list[tuple[float, Any]] | None = None,
     ) -> None:
         self.log_file = log_file
         log_file.write_text("".join(lines), encoding="utf-8")
@@ -119,6 +122,13 @@ class _FakeAgy:
         self.timeline = dict(timeline or {})
         self.captures = 0
         self.keys: list[tuple[str, bool]] = []
+        # A pane too narrow for the footer's mode segment: agy switches modes,
+        # but the footer never shows which.
+        self.narrow = narrow
+        # Steps on the real clock (seconds after launch): the check's settle
+        # window runs on it, so "after the check first tried" needs it too.
+        self.started = time.monotonic()
+        self.timed = sorted(timed or [], key=lambda item: item[0])
 
     def log(self, *lines: str) -> None:
         with self.log_file.open("a", encoding="utf-8") as handle:
@@ -133,7 +143,7 @@ class _FakeAgy:
     def pane(self) -> str:
         if self.overlay is not None:
             return self.overlay
-        if self.mode == "default":
+        if self.mode == "default" or self.narrow:
             return "> \n? for shortcuts"
         return f"> \n? for shortcuts                       {self.mode} · Gemini 4 Neon · high"
 
@@ -144,6 +154,9 @@ class _FakeAgy:
             step = self.timeline.pop(self.captures, None)
             if step is not None:
                 step(self)
+            elapsed = time.monotonic() - self.started
+            while self.timed and self.timed[0][0] <= elapsed:
+                self.timed.pop(0)[1](self)
             return SimpleNamespace(returncode=0, stdout=self.pane(), stderr="")
         if "send-keys" in cmd:
             key = cmd[-1]
@@ -393,3 +406,71 @@ def test_a_menu_opening_mid_cycle_is_waited_out_not_reported_as_a_refusal(
     assert [key for key, covered in agy.keys if covered] == []
     assert notices == []
     assert (effective, agy.mode) == ("auto", "auto")
+
+
+# --- review of 9d6b0c3: a turn mid-cycle, a narrow pane, a user's late pick ----
+
+
+def _turn_starts_on_first_btab(agy: _FakeAgy) -> Any:
+    """Wrap *agy.run*: the first web turn is delivered right after the first Shift+Tab.
+
+    The check fires 1-2s after launch, exactly when the first web turn lands in
+    the composer, and nothing serialises the two. The turn ends 0.3s later.
+    """
+    run = agy.run
+    state = {"started": False}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        result = run(cmd, **kwargs)
+        if "send-keys" in cmd and cmd[-1] == "BTab" and not state["started"]:
+            state["started"] = True
+            agy.overlay = _RUNNING_PANE
+            ends = time.monotonic() - agy.started + 0.3
+            agy.timed.append((ends, _overlay_clears))
+        return result
+
+    return _run
+
+
+def test_a_turn_starting_mid_cycle_gets_no_keys_and_is_no_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """A running turn between Shift+Tab presses stops the cycle; it is waited out, not noticed."""
+    agy = _agy(tmp_path, _ADC_LOG)
+    agy.run = _turn_starts_on_first_btab(agy)  # type: ignore[method-assign]
+    effective, notices = _launch(monkeypatch, agy)
+    assert [key for key, covered in agy.keys if covered] == []
+    assert notices == []
+    assert (effective, agy.mode) == ("auto", "auto")
+
+
+def test_a_narrow_pane_is_no_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The footer never shows a mode segment: a cycle that read nothing reports nothing."""
+    agy = _agy(tmp_path, _ADC_LOG, narrow=True)
+    effective, notices = _launch(monkeypatch, agy)
+    assert notices == []
+    assert effective != "default"
+
+
+def _user_answers_menu_and_picks_plan(agy: _FakeAgy) -> None:
+    agy.overlay = None
+    agy.set_mode("plan")
+
+
+def test_a_mode_picked_after_a_menu_blocked_the_reapply_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """A menu covers the composer when the log settles, so no key goes out; the user
+    then answers it and picks plan. Nothing was typed, so plan is the user's choice."""
+    after_first_try = _mod._AGY_MODE_SETTLE_S + 0.3
+    agy = _agy(
+        tmp_path,
+        _ADC_LOG,
+        overlay=_APPROVAL_PANE,
+        timed=[(after_first_try, _user_answers_menu_and_picks_plan)],
+    )
+    effective, notices = _launch(monkeypatch, agy)
+    assert agy.keys == []
+    assert (effective, notices, agy.mode) == ("plan", [], "plan")

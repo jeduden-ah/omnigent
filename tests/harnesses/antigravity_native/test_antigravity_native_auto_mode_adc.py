@@ -20,6 +20,7 @@ agy's real word and must still be noticed.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,6 +126,11 @@ class _FakeAgy:
         # A pane too narrow for the footer's mode segment: agy switches modes,
         # but the footer never shows which.
         self.narrow = narrow
+        # Which thread sent each key, and how long a Shift+Tab holds its thread
+        # (real time): a concurrent cycle without a lock gets in meanwhile.
+        self.senders: list[str] = []
+        self.key_yield_s = 0.0
+        self.first_btab = threading.Event()
         # The modes Shift+Tab steps through; an account may lack one.
         self.cycle: tuple[str, ...] = self._CYCLE
         # Steps on the real clock (seconds after launch): the check's settle
@@ -163,6 +169,11 @@ class _FakeAgy:
         if "send-keys" in cmd:
             key = cmd[-1]
             self.keys.append((key, self.overlay is not None))
+            self.senders.append(threading.current_thread().name)
+            if key == "BTab":
+                self.first_btab.set()
+                if self.key_yield_s:
+                    threading.Event().wait(self.key_yield_s)
             if key == "BTab" and self.overlay is None:
                 index = self.cycle.index(self.mode)
                 self.set_mode(self.cycle[(index + 1) % len(self.cycle)])
@@ -494,3 +505,131 @@ def test_a_pane_that_stays_narrow_bounds_the_blind_cycles(
     assert 0 < len(agy.keys) <= bound
     assert notices == []
     assert effective != "default"
+
+
+# --- second review round: a turn before the first press, a user's concurrent ---
+# --- mode switch, a frame with no idle footer ---------------------------------
+
+
+def _turn_lands_after_the_idle_check(
+    monkeypatch: pytest.MonkeyPatch, agy: _FakeAgy, *, then: Any
+) -> None:
+    """The first web turn lands between the check's idle read and its first press.
+
+    Fault injection at that seam: the idle check passes, and before the first
+    Shift+Tab the composer is running a turn. The turn ends 0.3s later, and
+    *then* runs.
+    """
+    real = _mod._require_agy_prompt_for_keys
+    state = {"done": False}
+
+    def _require(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+        real(socket_path, tmux_target, timeout_s=timeout_s)
+        if not state["done"]:
+            state["done"] = True
+            agy.overlay = _RUNNING_PANE
+            agy.timed.append((time.monotonic() - agy.started + 0.3, then))
+
+    monkeypatch.setattr(_mod, "_require_agy_prompt_for_keys", _require)
+
+
+def test_a_turn_before_the_first_press_leaves_a_later_user_pick_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Zero keys went out, so plan, picked once the turn ends, is the user's choice."""
+    agy = _agy(tmp_path, _ADC_LOG)
+    _turn_lands_after_the_idle_check(monkeypatch, agy, then=_user_answers_menu_and_picks_plan)
+    effective, notices = _launch(monkeypatch, agy)
+    assert agy.keys == []
+    assert (effective, notices, agy.mode) == ("plan", [], "plan")
+
+
+def _user_switches_to_plan_during_the_checks_cycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[_FakeAgy, int, int, str]:
+    """Run the launch check in its thread; once it presses Shift+Tab, the user picks plan.
+
+    Both run off the event loop in production (``asyncio.to_thread``): the launch
+    check from orchestration, the user's control from native_controls.
+
+    :returns: The fake, the index of the user's first key and of the key after
+        their last, and the mode the user's control returned.
+    """
+    from omnigent.harnesses.antigravity_native.bridge import write_tmux_target
+
+    agy = _agy(tmp_path, _ADC_LOG)
+    agy.key_yield_s = 0.05
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    result: dict[str, Any] = {}
+
+    def _check() -> None:
+        result["check"] = _launch(monkeypatch, agy)
+
+    check = threading.Thread(target=_check, name="launch-check")
+    check.start()
+    assert agy.first_btab.wait(5.0), "the launch check never pressed Shift+Tab"
+    user_from = len(agy.keys)
+    returned = _mod.inject_permission_mode(bridge_dir, mode="plan", timeout_s=3.0)
+    user_to = len(agy.keys)
+    check.join(10.0)
+    assert not check.is_alive()
+    user_keys = [i for i in range(user_from, user_to) if agy.senders[i] == "MainThread"]
+    first = user_keys[0] if user_keys else user_to
+    return agy, first, user_to, returned
+
+
+def test_the_launch_check_and_a_user_mode_switch_never_interleave(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """While the user's Shift+Tab cycle runs, no key of the launch check's gets in."""
+    agy, first, last, returned = _user_switches_to_plan_during_the_checks_cycle(
+        monkeypatch, tmp_path
+    )
+    assert returned == "plan"
+    assert agy.senders[first:last] == ["MainThread"] * (last - first)
+
+
+def test_the_launch_check_stands_down_after_a_user_mode_switch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The user's pick wins: the check never presses again after it, and agy stays in plan."""
+    agy, first, _last, returned = _user_switches_to_plan_during_the_checks_cycle(
+        monkeypatch, tmp_path
+    )
+    assert returned == "plan"
+    # The check presses from asyncio's to_thread worker; the user's control here
+    # runs on the main thread.
+    assert [sender for sender in agy.senders[first:] if sender != "MainThread"] == []
+    assert agy.mode == "plan"
+
+
+_NO_FOOTER_PANE = "● working\n> "
+
+
+def _footer_disappears_on_first_btab(agy: _FakeAgy) -> Any:
+    """Wrap *agy.run*: after the first Shift+Tab, a frame with no footer row at all."""
+    run = agy.run
+    state = {"done": False}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        result = run(cmd, **kwargs)
+        if "send-keys" in cmd and cmd[-1] == "BTab" and not state["done"]:
+            state["done"] = True
+            agy.overlay = _NO_FOOTER_PANE
+            agy.timed.append((time.monotonic() - agy.started + 0.3, _overlay_clears))
+        return result
+
+    return _run
+
+
+def test_no_press_without_the_idle_footer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """Between presses, a frame with no idle footer stops the cycle like a running turn."""
+    agy = _agy(tmp_path, _ADC_LOG)
+    agy.run = _footer_disappears_on_first_btab(agy)  # type: ignore[method-assign]
+    effective, notices = _launch(monkeypatch, agy)
+    assert [key for key, covered in agy.keys if covered] == []
+    assert notices == []
+    assert (effective, agy.mode) == ("auto", "auto")

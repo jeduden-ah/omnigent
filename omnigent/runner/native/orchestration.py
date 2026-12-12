@@ -37,6 +37,7 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 if TYPE_CHECKING:
     # Type-only import: the runner keeps codex deps out of its runtime import
     # graph (they are imported lazily inside the codex-native helpers).
+    from omnigent.harnesses.antigravity_native.bridge import AgyAutoLaunchClaim
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import (
         CodexAppServerClient,
@@ -7532,7 +7533,7 @@ def _cancel_agy_auto_mode_task(session_id: str) -> None:
 _AGY_AUTO_MODE_CHECK_TIMEOUT_S = 20.0
 
 
-async def _notice_if_agy_auto_mode_unavailable(
+def _notice_if_agy_auto_mode_unavailable(
     *,
     session_id: str,
     server_client: httpx.AsyncClient | None,
@@ -7541,6 +7542,45 @@ async def _notice_if_agy_auto_mode_unavailable(
     tmux_target: str | None,
     log_file: Path | None = None,
     timeout_s: float = _AGY_AUTO_MODE_CHECK_TIMEOUT_S,
+) -> Coroutine[Any, Any, str | None]:
+    """Schedule-time half of the agy auto-mode check: claim the pane NOW.
+
+    A plain function, not a coroutine function, so the claim (launch time and
+    the pane's key state) is taken when the launch hands this to
+    ``asyncio.create_task``, not when the task's worker thread later starts. A
+    user's mode switch in between is then "after launch" and wins.
+
+    :returns: The coroutine to run (see :func:`_run_agy_auto_mode_check`).
+    """
+    from omnigent.harnesses.antigravity_native.bridge import claim_agy_auto_launch
+
+    claim = (
+        claim_agy_auto_launch(str(tmux_socket), tmux_target)
+        if tmux_socket is not None and tmux_target is not None
+        else None
+    )
+    return _run_agy_auto_mode_check(
+        session_id=session_id,
+        server_client=server_client,
+        terminal_launch_args=terminal_launch_args,
+        tmux_socket=tmux_socket,
+        tmux_target=tmux_target,
+        log_file=log_file,
+        timeout_s=timeout_s,
+        claim=claim,
+    )
+
+
+async def _run_agy_auto_mode_check(
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    terminal_launch_args: Sequence[str] | None,
+    tmux_socket: str | Path | None,
+    tmux_target: str | None,
+    log_file: Path | None = None,
+    timeout_s: float = _AGY_AUTO_MODE_CHECK_TIMEOUT_S,
+    claim: AgyAutoLaunchClaim | None = None,
 ) -> str | None:
     """Tell the user when agy refused the requested auto mode.
 
@@ -7566,6 +7606,7 @@ async def _notice_if_agy_auto_mode_unavailable(
     :param tmux_target: tmux target of this session's agy pane, if known.
     :param log_file: The ``--log-file`` this launch passed agy, if known.
     :param timeout_s: Maximum seconds to wait for agy to show its mode.
+    :param claim: The pane claim taken when the check was scheduled.
     :returns: When auto was requested, the mode agy shows (``"auto"``, a mode the
         user picked since, or ``"default"`` on its refusal), or ``None`` when
         nothing conclusive showed; ``None`` when auto was not requested.
@@ -7588,6 +7629,7 @@ async def _notice_if_agy_auto_mode_unavailable(
             tmux_target,
             log_file=log_file,
             timeout_s=timeout_s,
+            claim=claim,
         )
     except Exception:  # best-effort: a failed read only loses the notice
         _logger.warning(

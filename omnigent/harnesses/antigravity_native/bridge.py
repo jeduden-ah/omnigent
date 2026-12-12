@@ -2562,6 +2562,34 @@ def _agy_pane_keys(socket_path: str, tmux_target: str) -> _AgyPaneKeys:
         return keys
 
 
+@dataclass(frozen=True)
+class AgyAutoLaunchClaim:
+    """What a launch's auto-mode check holds from the moment the launch schedules it.
+
+    The check runs later, on a worker thread. A user mode switch in between
+    must still count as "after launch", and its stamp must survive until the
+    check reads it: the pane's :class:`_AgyPaneKeys` is only weakly registered,
+    so without this strong reference it would be dropped (stamp and all) as
+    soon as the switch returned.
+
+    :ivar launched_at: ``time.monotonic()`` when the launch scheduled the check.
+    :ivar pane_keys: The pane's shared key lock and user-switch stamp.
+    """
+
+    launched_at: float
+    pane_keys: _AgyPaneKeys
+
+
+def claim_agy_auto_launch(socket_path: str, tmux_target: str) -> AgyAutoLaunchClaim:
+    """Take the launch's claim on its agy pane; call it where the check is scheduled.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: The claim to pass to :func:`read_agy_auto_launch_mode`.
+    """
+    return AgyAutoLaunchClaim(time.monotonic(), _agy_pane_keys(socket_path, tmux_target))
+
+
 def _reapply_agy_auto(
     socket_path: str,
     tmux_target: str,
@@ -2618,6 +2646,7 @@ def read_agy_auto_launch_mode(
     *,
     log_file: Path | None,
     timeout_s: float,
+    claim: AgyAutoLaunchClaim | None = None,
 ) -> str | None:
     """
     Read whether an agy launched with ``--mode auto`` runs in auto mode, and keep it there.
@@ -2641,6 +2670,8 @@ def read_agy_auto_launch_mode(
     :param tmux_target: tmux pane target.
     :param log_file: The ``--log-file`` this launch passed to agy, if known.
     :param timeout_s: Maximum seconds to wait for agy to show its mode.
+    :param claim: The launch's :func:`claim_agy_auto_launch`, taken where the
+        check was scheduled; taken here when omitted.
     :returns: The mode agy runs in (``"auto"``, ``"plan"``, ...), ``"default"`` on
         agy's explicit refusal, or ``None`` when nothing conclusive showed.
     """
@@ -2649,9 +2680,12 @@ def read_agy_auto_launch_mode(
     seen: tuple[int, float] | None = None
     reapplied = 0
     cycled = False
-    started = time.monotonic()
-    # Held for the whole check: a user switch meanwhile finds and stamps it.
-    pane_keys = _agy_pane_keys(socket_path, tmux_target)
+    if claim is None:
+        claim = claim_agy_auto_launch(socket_path, tmux_target)
+    # A user switch since launch (not since this worker started) wins; the
+    # claim keeps the pane's keys alive so the switch's stamp is still there.
+    started = claim.launched_at
+    pane_keys = claim.pane_keys
     while True:
         if pane_keys.user_switched_at >= started:
             return None  # the user picked a mode since launch: theirs wins
@@ -2791,9 +2825,7 @@ def inject_permission_mode(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     pane_keys = _agy_pane_keys(socket_path, tmux_target)
-    # Stamped before waiting for the lock: a launch check mid-cycle then stands
-    # down as soon as its cycle ends, instead of re-applying over the user's pick.
-    pane_keys.user_switched_at = time.monotonic()
+    asked_at = time.monotonic()
     # Bounded: a wedged holder costs a retryable refusal, never a hung control.
     if not pane_keys.lock.acquire(timeout=timeout_s):
         raise RuntimeError(
@@ -2802,7 +2834,17 @@ def inject_permission_mode(
         )
     try:
         _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
-        return _cycle_agy_permission_mode(socket_path, tmux_target, target)
+        try:
+            settled = _cycle_agy_permission_mode(socket_path, tmux_target, target)
+        except AgyPermissionModeRefused as exc:
+            if exc.presses != 0:
+                pane_keys.user_switched_at = asked_at  # keys went out: agy moved
+            raise
+        # Only a switch that typed or succeeded stands a launch check down: a
+        # refusal with nothing typed (lock timeout, a turn, a menu, press 0)
+        # left agy where it was, and the check must still restore auto.
+        pane_keys.user_switched_at = asked_at
+        return settled
     finally:
         pane_keys.lock.release()
 

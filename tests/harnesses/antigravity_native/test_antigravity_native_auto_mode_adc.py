@@ -131,6 +131,7 @@ class _FakeAgy:
         self.senders: list[str] = []
         self.key_yield_s = 0.0
         self.first_btab = threading.Event()
+        self.captured = threading.Event()
         # The modes Shift+Tab steps through; an account may lack one.
         self.cycle: tuple[str, ...] = self._CYCLE
         # Steps on the real clock (seconds after launch): the check's settle
@@ -159,6 +160,7 @@ class _FakeAgy:
         del kwargs
         if "capture-pane" in cmd:
             self.captures += 1
+            self.captured.set()
             step = self.timeline.pop(self.captures, None)
             if step is not None:
                 step(self)
@@ -666,3 +668,118 @@ def test_a_wedged_key_holder_costs_a_user_switch_a_refusal_not_a_hang(
     finally:
         holder.lock.release()
     assert agy.keys == []
+
+
+# --- third review round: a refused user switch, and a switch before the worker --
+
+
+def _hold_the_pane_lock(monkeypatch: pytest.MonkeyPatch, agy: _FakeAgy) -> Any:
+    """Another switch holds the pane's keys: the user's switch times out on the lock."""
+    del monkeypatch
+    holder = _mod._agy_pane_keys("/tmp/tmux.sock", "main")
+    assert holder.lock.acquire(timeout=1.0)
+
+    def _release() -> None:
+        holder.lock.release()
+
+    return _release
+
+
+def _run_a_turn(monkeypatch: pytest.MonkeyPatch, agy: _FakeAgy) -> Any:
+    """The first web turn runs: the user's idle check refuses with a running turn."""
+    del monkeypatch
+    agy.overlay = _RUNNING_PANE
+    return lambda: _overlay_clears(agy)
+
+
+def _open_a_menu(monkeypatch: pytest.MonkeyPatch, agy: _FakeAgy) -> Any:
+    """An approval menu is open: the user's idle check refuses at once."""
+    del monkeypatch
+    agy.overlay = _APPROVAL_PANE
+    return lambda: _overlay_clears(agy)
+
+
+def _turn_lands_before_the_users_first_press(
+    monkeypatch: pytest.MonkeyPatch, agy: _FakeAgy
+) -> Any:
+    """The user's idle check passes, then a turn lands: their cycle stops at press 0."""
+    real = _mod._require_agy_prompt_for_keys
+
+    def _require(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
+        real(socket_path, tmux_target, timeout_s=timeout_s)
+        if threading.current_thread() is threading.main_thread():
+            agy.overlay = _RUNNING_PANE
+
+    monkeypatch.setattr(_mod, "_require_agy_prompt_for_keys", _require)
+    return lambda: _overlay_clears(agy)
+
+
+@pytest.mark.parametrize(
+    "refuse",
+    [_hold_the_pane_lock, _run_a_turn, _open_a_menu, _turn_lands_before_the_users_first_press],
+    ids=["lock-timeout", "turn-running", "menu-open", "stopped-at-press-0"],
+)
+def test_a_user_switch_that_typed_nothing_does_not_stand_the_check_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None, refuse: Any
+) -> None:
+    """The user asks for auto, is refused with nothing typed, and the check still lands auto.
+
+    Standing down for a refused switch leaves agy in the default mode the ADC
+    reset left it in, under an "auto" label: the original bug, back.
+    """
+    from omnigent.harnesses.antigravity_native.bridge import write_tmux_target
+
+    agy = _agy(tmp_path, _ADC_LOG)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    result: dict[str, Any] = {}
+    check = threading.Thread(target=lambda: result.update(check=_launch(monkeypatch, agy)))
+    check.start()
+    assert agy.captured.wait(5.0), "the launch check never read the pane"
+    undo = refuse(monkeypatch, agy)
+    try:
+        with pytest.raises(RuntimeError):
+            _mod.inject_permission_mode(bridge_dir, mode="auto", timeout_s=0.1)
+    finally:
+        undo()
+    assert agy.keys == [], "the refused switch must have typed nothing"
+    check.join(10.0)
+    assert not check.is_alive()
+    effective, notices = result["check"]
+    assert notices == []
+    assert (effective, agy.mode) == ("auto", "auto")
+
+
+def test_a_switch_between_launch_and_the_checks_worker_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The check is scheduled at launch; the user's switch to default lands before its
+    worker thread starts. The switch is after launch, so it wins.
+    """
+    from omnigent.harnesses.antigravity_native.bridge import write_tmux_target
+    from omnigent.runner.native import orchestration
+
+    agy = _agy(
+        tmp_path, [*_ADC_LOG, _glog("47.900000", "manager.go:1848", "SetCycleMode called: plan")]
+    )
+    agy.mode = "plan"
+    monkeypatch.setattr("subprocess.run", agy.run)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    server = _RecordingServer()
+    # What orchestration hands asyncio.create_task at launch.
+    check = orchestration._notice_if_agy_auto_mode_unavailable(
+        session_id="sess-1",
+        server_client=server,  # type: ignore[arg-type]
+        terminal_launch_args=("--mode", "auto"),
+        tmux_socket="/tmp/tmux.sock",
+        tmux_target="main",
+        log_file=agy.log_file,
+        timeout_s=_CHECK_TIMEOUT_S,
+    )
+    assert _mod.inject_permission_mode(bridge_dir, mode="default", timeout_s=1.0) == "default"
+    user_keys = len(agy.keys)
+    effective = asyncio.run(check)
+    assert agy.keys[user_keys:] == []
+    assert agy.mode == "default"
+    assert effective != "auto"

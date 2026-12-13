@@ -210,17 +210,16 @@ def _agy_adc_gcloud_dir() -> "Path | None":
 
     Go's ``credsfile.GetWellKnownFileName``: ``%APPDATA%\\gcloud`` on Windows,
     else ``<home>/.config/gcloud`` with the home from :func:`_agy_adc_home`.
-    An empty ``APPDATA`` would make Go's path relative to agy's cwd, which this
-    process cannot see, so it names no directory.
+    An empty or relative ``APPDATA`` makes Go's path relative to agy's cwd (the
+    session workspace), which this process cannot see, so it names no directory.
 
     :returns: The directory, or ``None`` when no source names one.
     """
     import os
-    from pathlib import Path
 
     if IS_WINDOWS:
-        appdata = os.environ.get("APPDATA", "")
-        return Path(appdata) / "gcloud" if appdata else None
+        appdata = _absolute_dir(os.environ.get("APPDATA", ""))
+        return appdata / "gcloud" if appdata is not None else None
     home = _agy_adc_home()
     return home / ".config" / "gcloud" if home is not None else None
 
@@ -230,8 +229,10 @@ def _agy_adc_home() -> "Path | None":
 
     Go's ``credsfile.guessUnixHomeDir``: ``$HOME`` when non-empty, else the
     account's passwd entry. Unlike :meth:`Path.home`, an empty ``HOME`` counts
-    as unset rather than as ``/``. An entry with an empty home names no
-    directory (``Path("")`` would be the cwd). Caveat: a Go binary built
+    as unset rather than as ``/``. A relative home (from either source)
+    resolves against agy's cwd, not this process's, so it names no directory;
+    a relative ``HOME`` does not fall back to the passwd entry, since Go uses it
+    as written. Caveat: a Go binary built
     without cgo reads only ``/etc/passwd``, while :mod:`pwd` also asks NSS
     (LDAP, sssd), so an account known only to NSS can differ.
 
@@ -239,15 +240,30 @@ def _agy_adc_home() -> "Path | None":
         including where :mod:`pwd` does not exist.
     """
     import os
-    from pathlib import Path
 
     home = os.environ.get("HOME", "")
     if home:
-        return Path(home)
+        return _absolute_dir(home)
     try:
         import pwd  # noqa: FlagLocalImports - POSIX-only module
 
         passwd_home = pwd.getpwuid(os.getuid()).pw_dir
     except (ImportError, KeyError):  # no password database, or no entry for this uid
         return None
-    return Path(passwd_home) if passwd_home else None
+    return _absolute_dir(passwd_home)
+
+
+def _absolute_dir(raw: str) -> "Path | None":
+    """*raw* as a directory, or ``None`` when it is empty or relative.
+
+    agy resolves a relative path against its own cwd (the session workspace),
+    which this process cannot see, so only an absolute path is evidence.
+
+    :param raw: An environment or passwd value, used as written.
+    :returns: The absolute path, or ``None``.
+    """
+    from pathlib import Path
+
+    if not raw or not Path(raw).is_absolute():
+        return None
+    return Path(raw)

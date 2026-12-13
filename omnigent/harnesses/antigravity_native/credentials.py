@@ -137,11 +137,49 @@ def resolve_antigravity_credentials() -> AntigravityCredentials | None:
     )
 
 
+# The values agy's ``AGY_ADC_AUTH`` switch is set to when it should sign in through ADC.
+_AGY_ADC_AUTH_ON = frozenset({"1", "true", "yes"})
+
+
 def antigravity_credentials_ready() -> bool:
-    """Resolve configured credentials, otherwise use agy login detection."""
+    """Resolve configured credentials, otherwise use agy login or ADC detection."""
     from omnigent.onboarding.gemini_auth import gemini_login_detected
 
     try:
-        return resolve_antigravity_credentials() is not None or gemini_login_detected()
+        return (
+            resolve_antigravity_credentials() is not None
+            or gemini_login_detected()
+            or _agy_adc_credential_ready()
+        )
     except (OmnigentError, OSError, ValueError):
         return False
+
+
+def _agy_adc_credential_ready() -> bool:
+    """Whether agy is switched to ADC sign-in and its ADC file carries credentials.
+
+    ``AGY_ADC_AUTH`` makes agy sign in with Google Application Default
+    Credentials instead of an API key or its own OAuth token. The file is the
+    one Google's ADC lookup reads: ``GOOGLE_APPLICATION_CREDENTIALS`` when set
+    (a missing file there fails the lookup, it never falls back), else gcloud's
+    default file. It counts only when it declares credential material, since
+    this is a hard launch gate. Local file read only; never raises.
+
+    :returns: ``True`` when the switch is on and the ADC file carries credentials.
+    """
+    import os
+    from pathlib import Path
+
+    # Local import: harness_readiness imports this module at load time.
+    from omnigent.onboarding.harness_readiness import _adc_file_carries_credentials
+
+    if os.environ.get("AGY_ADC_AUTH", "").strip().lower() not in _AGY_ADC_AUTH_ON:
+        return False
+    named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if named:
+        return _adc_file_carries_credentials(Path(named))
+    try:
+        default = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+    except RuntimeError:  # no resolvable home directory
+        return False
+    return _adc_file_carries_credentials(default)

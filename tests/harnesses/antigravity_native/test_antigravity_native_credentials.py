@@ -27,6 +27,7 @@ def isolated_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     for key in ("GEMINI_API_KEY", "ANTIGRAVITY_API_KEY", "GOOGLE_GEMINI_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{key}", raising=False)
+    monkeypatch.delenv("AGY_ADC_AUTH", raising=False)  # a host's ADC sign-in counts too
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: "/test/agy"
     )

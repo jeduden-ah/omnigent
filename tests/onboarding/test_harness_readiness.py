@@ -1060,12 +1060,15 @@ def _agy_signed_in_by_adc_only(
     adc_body: dict[str, object] | None,
     *,
     adc_auth: str | None = "1",
+    gcloud_default: dict[str, object] | None = None,
 ) -> None:
     """A host whose agy authenticates through ADC alone: no API key, no OAuth token file.
 
     :param adc_body: The JSON written to ``GOOGLE_APPLICATION_CREDENTIALS``;
         ``None`` points the variable at a file that does not exist.
     :param adc_auth: ``AGY_ADC_AUTH``'s value; ``None`` leaves it unset.
+    :param gcloud_default: The JSON written to gcloud's default ADC file under
+        ``HOME``; ``None`` writes none.
     """
     import json
 
@@ -1080,6 +1083,10 @@ def _agy_signed_in_by_adc_only(
         monkeypatch.delenv("AGY_ADC_AUTH", raising=False)
     else:
         monkeypatch.setenv("AGY_ADC_AUTH", adc_auth)
+    if gcloud_default is not None:
+        default_file = tmp_path / ".config" / "gcloud" / "application_default_credentials.json"
+        default_file.parent.mkdir(parents=True)
+        default_file.write_text(json.dumps(gcloud_default), encoding="utf-8")
     adc_file = tmp_path / "agy-service-account.json"
     if adc_body is not None:
         adc_file.write_text(json.dumps(adc_body), encoding="utf-8")
@@ -1087,21 +1094,41 @@ def _agy_signed_in_by_adc_only(
 
 
 @pytest.mark.parametrize(
-    "adc_body",
-    [_FAKE_SERVICE_ACCOUNT, _FAKE_AUTHORIZED_USER],
-    ids=["service-account", "authorized-user"],
+    ("adc_body", "adc_auth"),
+    [
+        (_FAKE_SERVICE_ACCOUNT, "1"),
+        (_FAKE_AUTHORIZED_USER, "1"),
+        (_FAKE_SERVICE_ACCOUNT, "true"),
+        (_FAKE_SERVICE_ACCOUNT, "YES"),
+    ],
+    ids=["service-account", "authorized-user", "flag-true", "flag-yes-uppercase"],
 )
 def test_antigravity_native_is_ready_on_agy_adc_auth(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, adc_body: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    adc_body: dict[str, object],
+    adc_auth: str,
 ) -> None:
     """agy signed in through ADC (``AGY_ADC_AUTH=1`` + a credential file) is configured.
 
     Such a host runs ``agy`` with no ``GEMINI_API_KEY`` and no OAuth token file,
     and ``agy models`` works there; the launch gate and the picker must agree.
     """
-    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, adc_body)
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, adc_body, adc_auth=adc_auth)
     assert harness_is_configured("antigravity-native") is True
     assert harness_is_configured("native-antigravity") is True
+    assert configured_harness_map()["antigravity-native"] is True
+
+
+def test_antigravity_native_is_ready_on_gcloud_default_adc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no ``GOOGLE_APPLICATION_CREDENTIALS``, agy's ADC reads gcloud's default file."""
+    _agy_signed_in_by_adc_only(
+        monkeypatch, tmp_path, None, gcloud_default=_FAKE_AUTHORIZED_USER
+    )
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS")
+    assert harness_is_configured("antigravity-native") is True
     assert configured_harness_map()["antigravity-native"] is True
 
 
@@ -1109,10 +1136,12 @@ def test_antigravity_native_is_ready_on_agy_adc_auth(
     ("adc_body", "adc_auth"),
     [
         (_FAKE_SERVICE_ACCOUNT, None),
+        (_FAKE_SERVICE_ACCOUNT, "0"),
         (None, "1"),
         ({}, "1"),
+        ({"type": "service_account"}, "1"),
     ],
-    ids=["adc-auth-unset", "adc-file-missing", "adc-file-empty"],
+    ids=["adc-auth-unset", "adc-auth-0", "adc-file-missing", "adc-file-empty", "no-key"],
 )
 def test_antigravity_native_adc_needs_the_flag_and_credential_material(
     monkeypatch: pytest.MonkeyPatch,
@@ -1120,8 +1149,15 @@ def test_antigravity_native_adc_needs_the_flag_and_credential_material(
     adc_body: dict[str, object] | None,
     adc_auth: str | None,
 ) -> None:
-    """ADC counts only when agy is told to use it and the file carries credentials."""
-    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, adc_body, adc_auth=adc_auth)
+    """ADC counts only when agy is told to use it and the file carries credentials.
+
+    A ``GOOGLE_APPLICATION_CREDENTIALS`` naming a missing file is not rescued
+    by gcloud's default file: Google's ADC lookup fails on the named file
+    rather than falling back, so that host's agy cannot sign in.
+    """
+    _agy_signed_in_by_adc_only(
+        monkeypatch, tmp_path, adc_body, adc_auth=adc_auth, gcloud_default=_FAKE_AUTHORIZED_USER
+    )
     assert harness_is_configured("antigravity-native") is False
     assert configured_harness_map()["antigravity-native"] is False
 

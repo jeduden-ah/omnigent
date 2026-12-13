@@ -2837,33 +2837,38 @@ def inject_permission_mode(
             settled = _cycle_agy_permission_mode(socket_path, tmux_target, target)
         except AgyPermissionModeRefused as exc:
             if exc.presses != 0:
-                _stamp_user_switch(pane_keys, target)  # keys went out: agy moved
+                # Keys went out, so agy moved, and never into *target*: a real
+                # stamp, even for a refused pick of auto.
+                _stamp_user_switch(pane_keys, target, reached=False)
             raise
         # Only a switch that typed or succeeded stands a launch check down: a
         # refusal with nothing typed (lock timeout, a turn, a menu, press 0)
         # left agy where it was, and the check must still restore auto.
-        _stamp_user_switch(pane_keys, target)
+        _stamp_user_switch(pane_keys, target, reached=True)
         return settled
     finally:
         pane_keys.lock.release()
 
 
-def _stamp_user_switch(pane_keys: _AgyPaneKeys, target: str) -> None:
-    """Record, under the pane's key lock, that the user just moved agy to *target*.
+def _stamp_user_switch(pane_keys: _AgyPaneKeys, target: str, *, reached: bool) -> None:
+    """Record, under the pane's key lock, that the user just moved agy toward *target*.
 
     Stamped with the time agy moved, not the time the switch was asked: a switch
     asked before the launch claimed the pane but finished after it is the
-    user's latest word. A pick of ``auto`` asks for exactly what the launch
-    check restores, so it clears any earlier stamp instead: plan then auto
+    user's latest word. A pick that reached ``auto`` asks for exactly what the
+    launch check restores, so it clears any earlier stamp instead: plan then auto
     before the ADC reset re-arms a check still running, and the reset is undone.
     A check that already stood down on the earlier pick has returned and is
     not re-armed; agy then stays where the reset put it until the user picks
-    again. The lock orders every stamp, so the latest pick is always the one kept.
+    again. A refused pick of ``auto`` left agy in another mode, which the server
+    pins as the session's label, so it is stamped like any other switch. The
+    lock orders every stamp, so the latest pick is always the one kept.
 
     :param pane_keys: The pane's shared key lock and user-switch stamp.
-    :param target: The mode the user switched agy to.
+    :param target: The mode the user asked agy for.
+    :param reached: Whether agy's footer showed *target* when the cycle ended.
     """
-    if target == "auto":
+    if reached and target == "auto":
         pane_keys.user_switched_at = float("-inf")
         return
     pane_keys.user_switched_at = max(pane_keys.user_switched_at, time.monotonic())
@@ -2923,4 +2928,5 @@ def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) 
         f"antigravity-native could not reach permission mode {target!r}; "
         f"the footer last showed {last_read!r}",
         settled_mode=last_read,
+        presses=_AGY_PERMISSION_CYCLE_MAX_PRESSES,  # every press went out
     )

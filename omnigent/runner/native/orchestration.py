@@ -7382,12 +7382,15 @@ async def _auto_create_antigravity_terminal(
         resource_registry, session_id, "antigravity", "main"
     )
     # Claim the pane for the auto-mode check BEFORE advertising it below. A user's
-    # permission-mode control finds a pane through the advertised target. Every
-    # launch gets a fresh private tmux socket, so the claim is keyed to this pane
-    # alone. On a re-create, the old advertise still names the old pane's socket
-    # until the write below: a switch through it moves the old agy and stamps the
-    # old key, never this check's. A switch through this advertise starts after
-    # the claim and wins over the check.
+    # permission-mode control finds a pane through the advertised target. A fresh
+    # terminal instance gets a fresh private tmux socket, so on a re-create the
+    # old advertise still names the old pane's socket until the write below: a
+    # switch through it moves the old agy and stamps the old key, never this
+    # check's. A repeat ensure that finds the instance still live gets the same
+    # instance back from the registry, so the claim keys to the same pane. That
+    # is harmless: stamps from before this claim are older than its launch time
+    # and do not stand the check down. A switch through this advertise starts
+    # after the claim and wins over the check.
     from omnigent.harnesses.antigravity_native.bridge import claim_agy_auto_launch
 
     agy_auto_claim = (

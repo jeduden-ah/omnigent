@@ -866,6 +866,28 @@ def test_a_user_pick_of_auto_does_not_stand_the_check_down(
     assert (effective, agy.mode) == ("auto", "auto")
 
 
+def test_a_later_pick_of_auto_re_arms_the_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The user picks plan, then auto, both before the ADC reset.
+
+    Their latest word is auto, which is what the check restores: the earlier
+    plan pick must not stand it down, or the reset leaves agy in default.
+    """
+    agy = _agy(tmp_path, _ADC_KEPT_AUTO)
+    agy.mode = "auto"
+    monkeypatch.setattr("subprocess.run", agy.run)
+    bridge_dir = _tmux_bridge(tmp_path)
+    server = _RecordingServer()
+    check = _scheduled_check(agy, server)
+    assert _mod.inject_permission_mode(bridge_dir, mode="plan", timeout_s=1.0) == "plan"
+    assert _mod.inject_permission_mode(bridge_dir, mode="auto", timeout_s=1.0) == "auto"
+    _agy_resets_to_default(agy)
+    effective = asyncio.run(check)
+    assert _notice_messages(server) == []
+    assert (effective, agy.mode) == ("auto", "auto")
+
+
 def _notice_messages(server: _RecordingServer) -> list[str]:
     return [
         str(body["data"]["item_data"]["message"])

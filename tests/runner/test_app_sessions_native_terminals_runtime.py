@@ -5765,3 +5765,5 @@ async def test_auto_create_antigravity_claims_the_pane_before_advertising_it(
         pane_scoped_port=61000,
     )
     assert order[:2] == ["claim", "advertise"]
+    # One claim, handed to the check: a second would be taken after the advertise.
+    assert order.count("claim") == 1

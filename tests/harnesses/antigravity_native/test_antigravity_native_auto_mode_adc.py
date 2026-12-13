@@ -888,6 +888,35 @@ def test_a_later_pick_of_auto_re_arms_the_check(
     assert (effective, agy.mode) == ("auto", "auto")
 
 
+def test_a_refused_pick_of_auto_still_stands_the_check_down(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
+) -> None:
+    """The user picks plan, then auto before sign-in, which agy refuses.
+
+    The refused cycle still moved agy, and the server pins the mode it ended
+    on. That is the user's latest word, so the check must type nothing after
+    the reset: re-applying auto would leave agy in a mode the label does not
+    name.
+    """
+    agy = _agy(tmp_path, _ADC_KEPT_AUTO)
+    agy.cycle = ("default", "accept-edits", "plan")  # auto refused before sign-in
+    monkeypatch.setattr("subprocess.run", agy.run)
+    bridge_dir = _tmux_bridge(tmp_path)
+    server = _RecordingServer()
+    check = _scheduled_check(agy, server)
+    assert _mod.inject_permission_mode(bridge_dir, mode="plan", timeout_s=1.0) == "plan"
+    with pytest.raises(_mod.AgyPermissionModeRefused) as refused:
+        _mod.inject_permission_mode(bridge_dir, mode="auto", timeout_s=1.0)
+    assert refused.value.settled_mode != "auto"
+    agy.cycle = _FakeAgy._CYCLE  # sign-in makes auto available
+    _agy_resets_to_default(agy)
+    user_keys = len(agy.keys)
+    effective = asyncio.run(check)
+    assert agy.keys[user_keys:] == []
+    assert agy.mode != "auto"
+    assert effective != "auto"
+
+
 def _notice_messages(server: _RecordingServer) -> list[str]:
     return [
         str(body["data"]["item_data"]["message"])

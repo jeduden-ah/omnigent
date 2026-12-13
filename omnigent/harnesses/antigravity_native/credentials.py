@@ -23,6 +23,8 @@ from omnigent.onboarding.provider_config import (
 from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
 
 _logger = logging.getLogger(__name__)
@@ -167,8 +169,9 @@ def agy_adc_credential_ready() -> bool:
     sign in with Google Application Default Credentials instead of an API key
     or its own OAuth token. The file is the one agy's ADC lookup (Go's
     ``cloud.google.com/go/auth``) reads: ``GOOGLE_APPLICATION_CREDENTIALS`` when
-    set, with no fallback when it names a missing file, else
-    ``$HOME/.config/gcloud/application_default_credentials.json``. That lookup
+    set (read raw, with no fallback when it names a missing file), else
+    ``<home>/.config/gcloud/application_default_credentials.json`` with the home
+    from :func:`_agy_adc_home`. That lookup
     never reads ``CLOUDSDK_CONFIG``, so neither does this. A relative
     ``GOOGLE_APPLICATION_CREDENTIALS`` resolves against agy's working directory
     (the session workspace), which this process cannot see, so it does not
@@ -185,7 +188,8 @@ def agy_adc_credential_ready() -> bool:
 
     if os.environ.get("AGY_ADC_AUTH", "").strip().lower() not in _AGY_ADC_AUTH_ON:
         return False
-    named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    # Raw, as Go opens it: a stray space names another file, and agy fails on it.
+    named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
     if named:
         if not Path(named).is_absolute():
             _logger.debug(
@@ -194,8 +198,31 @@ def agy_adc_credential_ready() -> bool:
             )
             return False
         return _adc_file_carries_credentials(Path(named))
-    try:
-        default = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
-    except RuntimeError:  # no resolvable home directory
+    home = _agy_adc_home()
+    if home is None:
         return False
-    return _adc_file_carries_credentials(default)
+    return _adc_file_carries_credentials(
+        home / ".config" / "gcloud" / "application_default_credentials.json"
+    )
+
+
+def _agy_adc_home() -> "Path | None":
+    """The home directory agy's ADC lookup takes gcloud's default file from.
+
+    Go's ``credsfile.guessUnixHomeDir``: ``$HOME`` when non-empty, else the
+    account's passwd entry. Unlike :meth:`Path.home`, an empty ``HOME`` counts
+    as unset rather than as ``/``.
+
+    :returns: The home directory, or ``None`` when neither source names one.
+    """
+    import os
+    import pwd
+    from pathlib import Path
+
+    home = os.environ.get("HOME", "")
+    if home:
+        return Path(home)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:  # no passwd entry for this uid
+        return None

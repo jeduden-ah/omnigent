@@ -1382,10 +1382,50 @@ def test_antigravity_native_gcloud_default_on_windows_is_under_appdata(
 def test_antigravity_native_gcloud_default_on_windows_ignores_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, appdata: str
 ) -> None:
-    """A file under ``HOME`` is one agy on Windows never reads."""
+    """A file under ``HOME`` is one agy on Windows never reads.
+
+    An empty ``APPDATA`` names no directory either: ``./gcloud`` in this
+    process's cwd holds a file too, and must not count.
+    """
     _gcloud_default_only_under(monkeypatch, tmp_path, home=str(tmp_path), passwd_home=tmp_path)
+    _write_adc(tmp_path / "gcloud" / "application_default_credentials.json")
     monkeypatch.chdir(tmp_path)
     _on_windows(monkeypatch, None if appdata == "empty" else tmp_path / "AppData")
+    assert harness_is_configured("antigravity-native") is False
+
+
+def _write_adc(path: Path) -> None:
+    """Write a credential-carrying ADC file at *path*, creating its directories."""
+    import json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_FAKE_AUTHORIZED_USER), encoding="utf-8")
+
+
+def test_antigravity_native_gcloud_default_ignores_a_relative_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relative ``HOME`` resolves against agy's workspace, not this process's cwd.
+
+    Go uses a non-empty ``HOME`` as written, so the passwd home is not a
+    fallback either: this check cannot see the file agy would read.
+    """
+    _gcloud_default_only_under(monkeypatch, tmp_path, home="foo", passwd_home=tmp_path)
+    _write_adc(tmp_path / "foo" / ".config" / "gcloud" / "application_default_credentials.json")
+    monkeypatch.chdir(tmp_path)
+    assert harness_is_configured("antigravity-native") is False
+
+
+def test_antigravity_native_gcloud_default_on_windows_ignores_a_relative_appdata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relative ``APPDATA`` resolves against agy's workspace, not this process's cwd."""
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    _gcloud_default_only_under(monkeypatch, tmp_path, home=str(empty_home), passwd_home=empty_home)
+    _write_adc(tmp_path / "foo" / "gcloud" / "application_default_credentials.json")
+    monkeypatch.chdir(tmp_path)
+    _on_windows(monkeypatch, Path("foo"))
     assert harness_is_configured("antigravity-native") is False
 
 

@@ -1045,6 +1045,87 @@ def test_antigravity_native_requires_credential(
     assert harness_is_configured("native-antigravity") is True
 
 
+# Fake key material only: the readiness gate reads the file locally, never signs.
+_FAKE_SERVICE_ACCOUNT = {
+    "type": "service_account",
+    "client_email": "agy-runner@example-project.iam.gserviceaccount.com",
+    "private_key": "fake-private-key-material",
+}
+_FAKE_AUTHORIZED_USER = {"type": "authorized_user", "refresh_token": "fake-refresh-token"}
+
+
+def _agy_signed_in_by_adc_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    adc_body: dict[str, object] | None,
+    *,
+    adc_auth: str | None = "1",
+) -> None:
+    """A host whose agy authenticates through ADC alone: no API key, no OAuth token file.
+
+    :param adc_body: The JSON written to ``GOOGLE_APPLICATION_CREDENTIALS``;
+        ``None`` points the variable at a file that does not exist.
+    :param adc_auth: ``AGY_ADC_AUTH``'s value; ``None`` leaves it unset.
+    """
+    import json
+
+    import omnigent.onboarding.gemini_auth as _ga
+
+    _all_clis_installed(monkeypatch)
+    # No agy OAuth token anywhere: the module's paths were bound to the real HOME.
+    monkeypatch.setattr(_ga, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "no-agy-oauth-token",))
+    monkeypatch.delenv("OMNIGENT_GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_AGY_ADC_AUTH", raising=False)
+    if adc_auth is None:
+        monkeypatch.delenv("AGY_ADC_AUTH", raising=False)
+    else:
+        monkeypatch.setenv("AGY_ADC_AUTH", adc_auth)
+    adc_file = tmp_path / "agy-service-account.json"
+    if adc_body is not None:
+        adc_file.write_text(json.dumps(adc_body), encoding="utf-8")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_file))
+
+
+@pytest.mark.parametrize(
+    "adc_body",
+    [_FAKE_SERVICE_ACCOUNT, _FAKE_AUTHORIZED_USER],
+    ids=["service-account", "authorized-user"],
+)
+def test_antigravity_native_is_ready_on_agy_adc_auth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, adc_body: dict[str, object]
+) -> None:
+    """agy signed in through ADC (``AGY_ADC_AUTH=1`` + a credential file) is configured.
+
+    Such a host runs ``agy`` with no ``GEMINI_API_KEY`` and no OAuth token file,
+    and ``agy models`` works there; the launch gate and the picker must agree.
+    """
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, adc_body)
+    assert harness_is_configured("antigravity-native") is True
+    assert harness_is_configured("native-antigravity") is True
+    assert configured_harness_map()["antigravity-native"] is True
+
+
+@pytest.mark.parametrize(
+    ("adc_body", "adc_auth"),
+    [
+        (_FAKE_SERVICE_ACCOUNT, None),
+        (None, "1"),
+        ({}, "1"),
+    ],
+    ids=["adc-auth-unset", "adc-file-missing", "adc-file-empty"],
+)
+def test_antigravity_native_adc_needs_the_flag_and_credential_material(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    adc_body: dict[str, object] | None,
+    adc_auth: str | None,
+) -> None:
+    """ADC counts only when agy is told to use it and the file carries credentials."""
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, adc_body, adc_auth=adc_auth)
+    assert harness_is_configured("antigravity-native") is False
+    assert configured_harness_map()["antigravity-native"] is False
+
+
 def test_unanswered_version_probe_still_requires_antigravity_credential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -91,7 +91,12 @@ _APPROVAL_PANE = (
     Path(__file__).parents[2] / "fixtures" / "antigravity" / "approval_menu_1.5.25_183x50.txt"
 ).read_text(encoding="utf-8")
 _RUNNING_PANE = "● thinking…\n> \nesc to cancel"
-_CHECK_TIMEOUT_S = 2.0
+# The check's deadline runs on the real clock, while its expected path needs
+# real settles (_AGY_MODE_SETTLE_S each) and timed steps. A test whose outcome
+# arrives before the deadline gets a generous one, so host load cannot starve
+# it; only a test whose outcome IS the deadline gets the short one.
+_UNTIL_DONE_S = 20.0
+_DEADLINE_S = 2.0
 
 
 class _FakeAgy:
@@ -209,9 +214,15 @@ def _launch(
     monkeypatch: pytest.MonkeyPatch,
     agy: _FakeAgy,
     *,
+    timeout_s: float,
     args: tuple[str, ...] = ("--mode", "auto"),
 ) -> tuple[str | None, list[str]]:
-    """Run the session's post-launch auto-mode check against *agy*."""
+    """Run the session's post-launch auto-mode check against *agy*.
+
+    :param timeout_s: The check's deadline: :data:`_UNTIL_DONE_S` when the
+        expected outcome arrives before it, :data:`_DEADLINE_S` when the outcome
+        is the deadline itself.
+    """
     from omnigent.runner.native import orchestration
 
     monkeypatch.setattr("subprocess.run", agy.run)
@@ -224,7 +235,7 @@ def _launch(
             tmux_socket="/tmp/tmux.sock",
             tmux_target="main",
             log_file=agy.log_file,
-            timeout_s=_CHECK_TIMEOUT_S,
+            timeout_s=timeout_s,
         )
     )
     notices = [
@@ -278,7 +289,9 @@ def test_a_real_refusal_is_still_noticed_and_never_cycled(
 ) -> None:
     """Auto refused after sign-in: the notice fires, the session reports default, no keys."""
     agy = _agy(tmp_path, lines)
-    effective, notices = _launch(monkeypatch, agy)
+    # Without a sign-in line, the refusal is reported only at the deadline.
+    timeout_s = _DEADLINE_S if lines is _NO_SIGN_IN_LINE_LOG else _UNTIL_DONE_S
+    effective, notices = _launch(monkeypatch, agy, timeout_s=timeout_s)
     assert notices == [_NOTICE]
     assert effective == "default"
     assert agy.keys == []
@@ -292,7 +305,7 @@ def test_adc_session_ends_in_auto_after_sign_in_resets_it(
 ) -> None:
     """Phase 1's whole log: agy sits in default after the reset; the check puts it in auto."""
     agy = _agy(tmp_path, _ADC_LOG)
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert notices == []
     assert agy.mode == "auto"
     assert effective == "auto"
@@ -327,7 +340,7 @@ def test_adc_sign_in_landing_mid_check_still_ends_in_auto(
         _ADC_BEFORE_SIGN_IN,
         timeline={3: _sign_in_lands, 6: _agy_applies_auto, 9: _agy_resets_to_default},
     )
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert notices == []
     assert agy.mode == "auto"
     assert effective == "auto"
@@ -343,7 +356,7 @@ def test_auto_is_reapplied_only_once_the_composer_is_idle(
 ) -> None:
     """An approval menu or a running turn covers the composer: no key until it is gone."""
     agy = _agy(tmp_path, _ADC_LOG, overlay=overlay, timeline={40: _overlay_clears})
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert [key for key, covered in agy.keys if covered] == []
     assert notices == []
     assert agy.mode == "auto"
@@ -356,7 +369,7 @@ def test_no_key_ever_reaches_a_covered_composer(
 ) -> None:
     """The composer stays covered for the whole check: nothing is typed at all."""
     agy = _agy(tmp_path, _ADC_LOG, overlay=overlay)
-    _launch(monkeypatch, agy)
+    _launch(monkeypatch, agy, timeout_s=_DEADLINE_S)  # covered until the deadline
     assert agy.keys == []
 
 
@@ -366,7 +379,7 @@ def test_auto_kept_after_sign_in_needs_no_keys(
     """agy kept auto after sign-in: the check reads it and types nothing."""
     agy = _agy(tmp_path, _ADC_KEPT_AUTO)
     agy.mode = "auto"
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert (effective, notices, agy.keys) == ("auto", [], [])
 
 
@@ -376,7 +389,7 @@ def test_a_session_not_launched_in_auto_is_never_moved_into_it(
 ) -> None:
     """The re-apply serves a requested auto only; it never escalates another mode."""
     agy = _agy(tmp_path, _ADC_LOG)
-    _launch(monkeypatch, agy, args=args)
+    _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S, args=args)
     assert agy.keys == []
     assert agy.mode == "default"
 
@@ -390,7 +403,7 @@ def test_a_mode_the_user_picks_after_sign_in_is_kept(
 ) -> None:
     """Only agy's reset to default is undone; a mode the user picked by hand stays."""
     agy = _agy(tmp_path, _ADC_LOG, timeline={2: _user_picks_plan})
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert (effective, notices, agy.keys) == ("plan", [], [])
     assert agy.mode == "plan"
 
@@ -417,7 +430,7 @@ def test_a_menu_opening_mid_cycle_is_waited_out_not_reported_as_a_refusal(
     """A menu that opens during the re-apply pauses it; it is no refusal of auto."""
     agy = _agy(tmp_path, _ADC_LOG)
     agy.run = _menu_opens_on_first_btab(agy)  # type: ignore[method-assign]
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert [key for key, covered in agy.keys if covered] == []
     assert notices == []
     assert (effective, agy.mode) == ("auto", "auto")
@@ -453,7 +466,7 @@ def test_a_turn_starting_mid_cycle_gets_no_keys_and_is_no_refusal(
     """A running turn between Shift+Tab presses stops the cycle; it is waited out, not noticed."""
     agy = _agy(tmp_path, _ADC_LOG)
     agy.run = _turn_starts_on_first_btab(agy)  # type: ignore[method-assign]
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert [key for key, covered in agy.keys if covered] == []
     assert notices == []
     assert (effective, agy.mode) == ("auto", "auto")
@@ -464,7 +477,8 @@ def test_a_narrow_pane_is_no_refusal(
 ) -> None:
     """The footer never shows a mode segment: a cycle that read nothing reports nothing."""
     agy = _agy(tmp_path, _ADC_LOG, narrow=True)
-    effective, notices = _launch(monkeypatch, agy)
+    # The bound is spent blind, so the check runs to its deadline.
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_DEADLINE_S)
     assert notices == []
     assert effective != "default"
 
@@ -486,7 +500,7 @@ def test_a_mode_picked_after_a_menu_blocked_the_reapply_is_kept(
         overlay=_APPROVAL_PANE,
         timed=[(after_first_try, _user_answers_menu_and_picks_plan)],
     )
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert agy.keys == []
     assert (effective, notices, agy.mode) == ("plan", [], "plan")
 
@@ -502,7 +516,7 @@ def test_a_pane_that_stays_narrow_bounds_the_blind_cycles(
     """
     agy = _agy(tmp_path, _ADC_LOG, narrow=True)
     agy.cycle = ("default", "accept-edits", "plan")
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_DEADLINE_S)
     bound = _mod._AGY_AUTO_REAPPLY_MAX * _mod._AGY_PERMISSION_CYCLE_MAX_PRESSES
     assert 0 < len(agy.keys) <= bound
     assert notices == []
@@ -541,7 +555,7 @@ def test_a_turn_before_the_first_press_leaves_a_later_user_pick_alone(
     """Zero keys went out, so plan, picked once the turn ends, is the user's choice."""
     agy = _agy(tmp_path, _ADC_LOG)
     _turn_lands_after_the_idle_check(monkeypatch, agy, then=_user_answers_menu_and_picks_plan)
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert agy.keys == []
     assert (effective, notices, agy.mode) == ("plan", [], "plan")
 
@@ -566,7 +580,7 @@ def _user_switches_to_plan_during_the_checks_cycle(
     result: dict[str, Any] = {}
 
     def _check() -> None:
-        result["check"] = _launch(monkeypatch, agy)
+        result["check"] = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
 
     check = threading.Thread(target=_check, name="launch-check")
     check.start()
@@ -574,7 +588,7 @@ def _user_switches_to_plan_during_the_checks_cycle(
     user_from = len(agy.keys)
     returned = _mod.inject_permission_mode(bridge_dir, mode="plan", timeout_s=3.0)
     user_to = len(agy.keys)
-    check.join(10.0)
+    check.join(_UNTIL_DONE_S + 5.0)
     assert not check.is_alive()
     user_keys = [i for i in range(user_from, user_to) if agy.senders[i] == "MainThread"]
     first = user_keys[0] if user_keys else user_to
@@ -631,7 +645,7 @@ def test_no_press_without_the_idle_footer(
     """Between presses, a frame with no idle footer stops the cycle like a running turn."""
     agy = _agy(tmp_path, _ADC_LOG)
     agy.run = _footer_disappears_on_first_btab(agy)  # type: ignore[method-assign]
-    effective, notices = _launch(monkeypatch, agy)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert [key for key, covered in agy.keys if covered] == []
     assert notices == []
     assert (effective, agy.mode) == ("auto", "auto")
@@ -733,7 +747,9 @@ def test_a_user_switch_that_typed_nothing_does_not_stand_the_check_down(
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
     result: dict[str, Any] = {}
-    check = threading.Thread(target=lambda: result.update(check=_launch(monkeypatch, agy)))
+    check = threading.Thread(
+        target=lambda: result.update(check=_launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S))
+    )
     check.start()
     assert agy.captured.wait(5.0), "the launch check never read the pane"
     undo = refuse(monkeypatch, agy)
@@ -743,7 +759,7 @@ def test_a_user_switch_that_typed_nothing_does_not_stand_the_check_down(
     finally:
         undo()
     assert agy.keys == [], "the refused switch must have typed nothing"
-    check.join(10.0)
+    check.join(_UNTIL_DONE_S + 5.0)
     assert not check.is_alive()
     effective, notices = result["check"]
     assert notices == []
@@ -775,7 +791,7 @@ def test_a_switch_between_launch_and_the_checks_worker_is_kept(
         tmux_socket="/tmp/tmux.sock",
         tmux_target="main",
         log_file=agy.log_file,
-        timeout_s=_CHECK_TIMEOUT_S,
+        timeout_s=_UNTIL_DONE_S,
     )
     assert _mod.inject_permission_mode(bridge_dir, mode="default", timeout_s=1.0) == "default"
     user_keys = len(agy.keys)
@@ -799,7 +815,7 @@ def _scheduled_check(agy: _FakeAgy, server: _RecordingServer) -> Any:
         tmux_socket="/tmp/tmux.sock",
         tmux_target="main",
         log_file=agy.log_file,
-        timeout_s=_CHECK_TIMEOUT_S,
+        timeout_s=_UNTIL_DONE_S,
     )
 
 

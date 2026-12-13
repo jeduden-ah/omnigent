@@ -1247,12 +1247,17 @@ def test_antigravity_native_adc_credentials_path_is_read_unstripped(
 
 
 def _gcloud_default_only_under(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, home: str | None, passwd_home: Path | None
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    home: str | None,
+    passwd_home: str | Path | None,
 ) -> None:
     """agy on ADC with only gcloud's default file, which sits in ``tmp_path``'s home.
 
     :param home: ``HOME``'s value; ``None`` leaves it unset.
-    :param passwd_home: The account's passwd home directory; ``None`` has no entry.
+    :param passwd_home: The account's passwd home directory (``""`` for an
+        entry with an empty home); ``None`` has no entry.
     """
     import pwd
     from types import SimpleNamespace
@@ -1280,6 +1285,8 @@ def test_antigravity_native_gcloud_default_falls_back_to_the_passwd_home(
 
     Go's ``credsfile`` uses ``$HOME`` when it is non-empty and otherwise
     ``user.Current().HomeDir``: an empty ``HOME`` counts as unset, it is not ``/``.
+    ``[home-unset]`` is a guard (``Path.home`` already fell back to the passwd
+    home); ``[home-empty]`` was the red-green proof.
     """
     _gcloud_default_only_under(monkeypatch, tmp_path, home=home, passwd_home=tmp_path)
     assert harness_is_configured("antigravity-native") is True
@@ -1292,7 +1299,10 @@ def test_antigravity_native_gcloud_default_falls_back_to_the_passwd_home(
 def test_antigravity_native_gcloud_default_follows_a_non_empty_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_under_home: bool
 ) -> None:
-    """A non-empty ``HOME`` wins over the passwd home, as in agy's lookup."""
+    """A non-empty ``HOME`` wins over the passwd home, as in agy's lookup.
+
+    A guard: both cases held before the passwd fallback was written.
+    """
     elsewhere = tmp_path / "other-home"
     elsewhere.mkdir()
     home, passwd_home = (tmp_path, elsewhere) if file_under_home else (elsewhere, tmp_path)
@@ -1300,11 +1310,82 @@ def test_antigravity_native_gcloud_default_follows_a_non_empty_home(
     assert harness_is_configured("antigravity-native") is file_under_home
 
 
+@pytest.mark.parametrize("home", [None, ""], ids=["home-unset", "home-empty"])
 def test_antigravity_native_gcloud_default_needs_some_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: str | None
+) -> None:
+    """No ``HOME`` and no passwd entry: agy finds no gcloud default file, so not ready.
+
+    A guard: it held before the passwd fallback was written.
+    """
+    _gcloud_default_only_under(monkeypatch, tmp_path, home=home, passwd_home=None)
+    assert harness_is_configured("antigravity-native") is False
+
+
+def test_antigravity_native_gcloud_default_ignores_an_empty_passwd_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """No ``HOME`` and no passwd entry: agy finds no gcloud default file, so not ready."""
-    _gcloud_default_only_under(monkeypatch, tmp_path, home="", passwd_home=None)
+    """A passwd entry with an empty home names no directory: not ``.`` (the cwd)."""
+    _gcloud_default_only_under(monkeypatch, tmp_path, home="", passwd_home="")
+    monkeypatch.chdir(tmp_path)  # the default file sits at ./.config/gcloud here
+    assert harness_is_configured("antigravity-native") is False
+
+
+@pytest.mark.parametrize("home", ["set", ""], ids=["home-set", "home-empty"])
+def test_antigravity_native_adc_without_a_password_database(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: str
+) -> None:
+    """Where ``pwd`` cannot be imported, the check still answers; it never raises.
+
+    The config status screen calls it with no platform gate.
+    """
+    import sys
+
+    _gcloud_default_only_under(
+        monkeypatch, tmp_path, home=str(tmp_path) if home else "", passwd_home=tmp_path
+    )
+    monkeypatch.setitem(sys.modules, "pwd", None)  # ``import pwd`` raises ImportError
+    from omnigent.harnesses.antigravity_native.credentials import antigravity_credentials_ready
+
+    assert antigravity_credentials_ready() is bool(home)
+    assert harness_is_configured("antigravity-native") is bool(home)
+
+
+def _on_windows(monkeypatch: pytest.MonkeyPatch, appdata: Path | None) -> None:
+    """The agy ADC check as on Windows; ``appdata=None`` leaves ``APPDATA`` empty."""
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.credentials.IS_WINDOWS", True, raising=False
+    )
+    monkeypatch.setenv("APPDATA", "" if appdata is None else str(appdata))
+
+
+def test_antigravity_native_gcloud_default_on_windows_is_under_appdata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On Windows agy reads ``%APPDATA%\\gcloud``, not the home directory."""
+    import json
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    # Only APPDATA holds a file: the home directories hold none.
+    _gcloud_default_only_under(monkeypatch, tmp_path, home=str(empty_home), passwd_home=empty_home)
+    appdata = tmp_path / "AppData"
+    (appdata / "gcloud").mkdir(parents=True)
+    (appdata / "gcloud" / "application_default_credentials.json").write_text(
+        json.dumps(_FAKE_AUTHORIZED_USER), encoding="utf-8"
+    )
+    _on_windows(monkeypatch, appdata)
+    assert harness_is_configured("antigravity-native") is True
+
+
+@pytest.mark.parametrize("appdata", ["empty", "elsewhere"])
+def test_antigravity_native_gcloud_default_on_windows_ignores_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, appdata: str
+) -> None:
+    """A file under ``HOME`` is one agy on Windows never reads."""
+    _gcloud_default_only_under(monkeypatch, tmp_path, home=str(tmp_path), passwd_home=tmp_path)
+    monkeypatch.chdir(tmp_path)
+    _on_windows(monkeypatch, None if appdata == "empty" else tmp_path / "AppData")
     assert harness_is_configured("antigravity-native") is False
 
 

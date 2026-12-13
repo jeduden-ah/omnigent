@@ -7381,6 +7381,16 @@ async def _auto_create_antigravity_terminal(
     tmux_socket, tmux_target = _terminal_tmux_pane(
         resource_registry, session_id, "antigravity", "main"
     )
+    # Claim the pane for the auto-mode check BEFORE advertising it below: a user's
+    # permission-mode control finds the pane through that advertise, so every
+    # switch on it then counts as after launch and wins over the check.
+    from omnigent.harnesses.antigravity_native.bridge import claim_agy_auto_launch
+
+    agy_auto_claim = (
+        claim_agy_auto_launch(str(tmux_socket), tmux_target)
+        if tmux_socket is not None and tmux_target is not None
+        else None
+    )
 
     # Cold-start the conversation over connect-RPC on a FRESH launch so the
     # executor's turn-1 has a real cascade id (no send-keys, no waiting for the
@@ -7480,6 +7490,7 @@ async def _auto_create_antigravity_terminal(
                 tmux_socket=tmux_socket,
                 tmux_target=tmux_target,
                 log_file=_agy_launch_log_file(argv),
+                claim=agy_auto_claim,
             ),
             name=f"antigravity-auto-mode-{session_id}",
         ),
@@ -7542,6 +7553,7 @@ def _notice_if_agy_auto_mode_unavailable(
     tmux_target: str | None,
     log_file: Path | None = None,
     timeout_s: float = _AGY_AUTO_MODE_CHECK_TIMEOUT_S,
+    claim: AgyAutoLaunchClaim | None = None,
 ) -> Coroutine[Any, Any, str | None]:
     """Schedule-time half of the agy auto-mode check: claim the pane NOW.
 
@@ -7550,15 +7562,14 @@ def _notice_if_agy_auto_mode_unavailable(
     ``asyncio.create_task``, not when the task's worker thread later starts. A
     user's mode switch in between is then "after launch" and wins.
 
+    :param claim: The pane claim the launch took before advertising the pane;
+        taken here when omitted.
     :returns: The coroutine to run (see :func:`_run_agy_auto_mode_check`).
     """
     from omnigent.harnesses.antigravity_native.bridge import claim_agy_auto_launch
 
-    claim = (
-        claim_agy_auto_launch(str(tmux_socket), tmux_target)
-        if tmux_socket is not None and tmux_target is not None
-        else None
-    )
+    if claim is None and tmux_socket is not None and tmux_target is not None:
+        claim = claim_agy_auto_launch(str(tmux_socket), tmux_target)
     return _run_agy_auto_mode_check(
         session_id=session_id,
         server_client=server_client,

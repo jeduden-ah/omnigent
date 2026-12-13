@@ -2825,7 +2825,6 @@ def inject_permission_mode(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     pane_keys = _agy_pane_keys(socket_path, tmux_target)
-    asked_at = time.monotonic()
     # Bounded: a wedged holder costs a retryable refusal, never a hung control.
     if not pane_keys.lock.acquire(timeout=timeout_s):
         raise RuntimeError(
@@ -2838,15 +2837,29 @@ def inject_permission_mode(
             settled = _cycle_agy_permission_mode(socket_path, tmux_target, target)
         except AgyPermissionModeRefused as exc:
             if exc.presses != 0:
-                pane_keys.user_switched_at = asked_at  # keys went out: agy moved
+                _stamp_user_switch(pane_keys, target)  # keys went out: agy moved
             raise
         # Only a switch that typed or succeeded stands a launch check down: a
         # refusal with nothing typed (lock timeout, a turn, a menu, press 0)
         # left agy where it was, and the check must still restore auto.
-        pane_keys.user_switched_at = asked_at
+        _stamp_user_switch(pane_keys, target)
         return settled
     finally:
         pane_keys.lock.release()
+
+
+def _stamp_user_switch(pane_keys: _AgyPaneKeys, target: str) -> None:
+    """Record, under the pane's key lock, that the user just moved agy to *target*.
+
+    Stamped with the time agy moved, not the time the switch was asked: a switch
+    asked before the launch claimed the pane but finished after it is the
+    user's latest word. Never moves backwards. A pick of ``auto`` is not
+    stamped: it asks for exactly what the launch check restores, so it must not
+    stand the check down (the lock already keeps their keys apart).
+    """
+    if target == "auto":
+        return
+    pane_keys.user_switched_at = max(pane_keys.user_switched_at, time.monotonic())
 
 
 def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) -> str:

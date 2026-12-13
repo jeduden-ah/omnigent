@@ -2853,11 +2853,18 @@ def _stamp_user_switch(pane_keys: _AgyPaneKeys, target: str) -> None:
 
     Stamped with the time agy moved, not the time the switch was asked: a switch
     asked before the launch claimed the pane but finished after it is the
-    user's latest word. Never moves backwards. A pick of ``auto`` is not
-    stamped: it asks for exactly what the launch check restores, so it must not
-    stand the check down (the lock already keeps their keys apart).
+    user's latest word. A pick of ``auto`` asks for exactly what the launch
+    check restores, so it clears any earlier stamp instead: plan then auto
+    before the ADC reset re-arms a check still running, and the reset is undone.
+    A check that already stood down on the earlier pick has returned and is
+    not re-armed; agy then stays where the reset put it until the user picks
+    again. The lock orders every stamp, so the latest pick is always the one kept.
+
+    :param pane_keys: The pane's shared key lock and user-switch stamp.
+    :param target: The mode the user switched agy to.
     """
     if target == "auto":
+        pane_keys.user_switched_at = float("-inf")
         return
     pane_keys.user_switched_at = max(pane_keys.user_switched_at, time.monotonic())
 

@@ -1,6 +1,7 @@
 """Resolve setup credentials for the native agy process."""
 
 import configparser
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,8 @@ from omnigent.util.env_credentials import getenv_nonempty_with_omnigent_prefix
 
 if TYPE_CHECKING:
     from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
+
+_logger = logging.getLogger(__name__)
 
 
 def databricks_token_source(profile: str) -> "DatabricksProfileTokenProvider":
@@ -137,8 +140,10 @@ def resolve_antigravity_credentials() -> AntigravityCredentials | None:
     )
 
 
-# The values agy's ``AGY_ADC_AUTH`` switch is set to when it should sign in through ADC.
-_AGY_ADC_AUTH_ON = frozenset({"1", "true", "yes"})
+# The ``AGY_ADC_AUTH`` values agy 1.5.26 switches to ADC sign-in on, after
+# trimming whitespace and ignoring case. Probed against the binary: ``yes``,
+# ``t``, ``y`` and ``0`` leave agy on its own sign-in.
+_AGY_ADC_AUTH_ON = frozenset({"1", "true", "on"})
 
 
 def antigravity_credentials_ready() -> bool:
@@ -149,21 +154,26 @@ def antigravity_credentials_ready() -> bool:
         return (
             resolve_antigravity_credentials() is not None
             or gemini_login_detected()
-            or _agy_adc_credential_ready()
+            or agy_adc_credential_ready()
         )
     except (OmnigentError, OSError, ValueError):
         return False
 
 
-def _agy_adc_credential_ready() -> bool:
+def agy_adc_credential_ready() -> bool:
     """Whether agy is switched to ADC sign-in and its ADC file carries credentials.
 
-    ``AGY_ADC_AUTH`` makes agy sign in with Google Application Default
-    Credentials instead of an API key or its own OAuth token. The file is the
-    one Google's ADC lookup reads: ``GOOGLE_APPLICATION_CREDENTIALS`` when set
-    (a missing file there fails the lookup, it never falls back), else gcloud's
-    default file. It counts only when it declares credential material, since
-    this is a hard launch gate. Local file read only; never raises.
+    ``AGY_ADC_AUTH`` (read bare: agy never sees an ``OMNIGENT_`` copy) makes agy
+    sign in with Google Application Default Credentials instead of an API key
+    or its own OAuth token. The file is the one agy's ADC lookup (Go's
+    ``cloud.google.com/go/auth``) reads: ``GOOGLE_APPLICATION_CREDENTIALS`` when
+    set, with no fallback when it names a missing file, else
+    ``$HOME/.config/gcloud/application_default_credentials.json``. That lookup
+    never reads ``CLOUDSDK_CONFIG``, so neither does this. A relative
+    ``GOOGLE_APPLICATION_CREDENTIALS`` resolves against agy's working directory
+    (the session workspace), which this process cannot see, so it does not
+    count. This is a hard launch gate: the file counts only when it declares
+    credential material. Local file read only; never raises.
 
     :returns: ``True`` when the switch is on and the ADC file carries credentials.
     """
@@ -177,6 +187,12 @@ def _agy_adc_credential_ready() -> bool:
         return False
     named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     if named:
+        if not Path(named).is_absolute():
+            _logger.debug(
+                "readiness: relative GOOGLE_APPLICATION_CREDENTIALS resolves in agy's "
+                "workspace, not here; not counted as an agy credential"
+            )
+            return False
         return _adc_file_carries_credentials(Path(named))
     try:
         default = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"

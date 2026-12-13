@@ -125,7 +125,10 @@ def resolve_native_antigravity_launch(
     Configured Gemini providers take precedence over legacy keys and ambient
     credentials. With no API key, agy retains its existing OAuth/ADC behavior.
     """
-    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+    from omnigent.harnesses.antigravity_native.credentials import (
+        agy_adc_credential_ready,
+        resolve_antigravity_credentials,
+    )
 
     try:
         credentials = resolve_antigravity_credentials()
@@ -142,12 +145,12 @@ def resolve_native_antigravity_launch(
             model=model if model is not None else credentials.model,
             extra_env=credentials.environment(),
         )
-    if not gemini_auth_has_credential():
+    if not gemini_auth_has_credential() and not agy_adc_credential_ready():
         _logger.warning(
             "No agy credential found (checked GEMINI_API_KEY, ~/.gemini/oauth_creds.json "
-            "and ~/.gemini/antigravity-cli/antigravity-oauth-token, plus "
-            "`agy models` on macOS for a Keychain-stored login); "
-            "agy will prompt for login on first run."
+            "and ~/.gemini/antigravity-cli/antigravity-oauth-token, "
+            "`agy models` on macOS for a Keychain-stored login, and AGY_ADC_AUTH with "
+            "an ADC credential file); agy will prompt for login on first run."
         )
     return NativeAntigravityLaunch(auth_mode="subscription", model=model)
 

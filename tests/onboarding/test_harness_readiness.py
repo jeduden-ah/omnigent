@@ -1195,6 +1195,10 @@ def test_antigravity_native_ignores_an_adc_file_under_cloudsdk_config(
     Go's ``cloud.google.com/go/auth`` (linked into agy) resolves the well-known
     file from the home directory alone, unlike Python's google-auth. A file
     only under ``CLOUDSDK_CONFIG`` is one agy never reads.
+
+    A guard, not a red-green proof: the readiness check never read
+    ``CLOUDSDK_CONFIG``, so this passed before it was written. It fails if
+    someone adds Python google-auth's lookup.
     """
     import json
 
@@ -1224,6 +1228,84 @@ def test_antigravity_native_adc_relative_credentials_path_is_not_ready(
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "agy-service-account.json")
     assert harness_is_configured("antigravity-native") is False
     assert configured_harness_map()["antigravity-native"] is False
+
+
+@pytest.mark.parametrize("padded", [" {path}", "{path} "], ids=["leading-space", "trailing-space"])
+def test_antigravity_native_adc_credentials_path_is_read_unstripped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, padded: str
+) -> None:
+    """agy opens ``GOOGLE_APPLICATION_CREDENTIALS`` exactly as written.
+
+    Go reads the raw value, so a stray space names a file that is not there and
+    agy's sign-in fails, even though the stripped path holds credentials.
+    """
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, _FAKE_SERVICE_ACCOUNT)
+    adc_file = tmp_path / "agy-service-account.json"
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", padded.format(path=adc_file))
+    assert harness_is_configured("antigravity-native") is False
+    assert configured_harness_map()["antigravity-native"] is False
+
+
+def _gcloud_default_only_under(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, home: str | None, passwd_home: Path | None
+) -> None:
+    """agy on ADC with only gcloud's default file, which sits in ``tmp_path``'s home.
+
+    :param home: ``HOME``'s value; ``None`` leaves it unset.
+    :param passwd_home: The account's passwd home directory; ``None`` has no entry.
+    """
+    import pwd
+    from types import SimpleNamespace
+
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, None, gcloud_default=_FAKE_AUTHORIZED_USER)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS")
+    if home is None:
+        monkeypatch.delenv("HOME")
+    else:
+        monkeypatch.setenv("HOME", home)
+
+    def _getpwuid(uid: int) -> SimpleNamespace:
+        if passwd_home is None:
+            raise KeyError(uid)
+        return SimpleNamespace(pw_dir=str(passwd_home))
+
+    monkeypatch.setattr(pwd, "getpwuid", _getpwuid)
+
+
+@pytest.mark.parametrize("home", [None, ""], ids=["home-unset", "home-empty"])
+def test_antigravity_native_gcloud_default_falls_back_to_the_passwd_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: str | None
+) -> None:
+    """With no usable ``HOME``, agy's lookup takes the account's passwd home.
+
+    Go's ``credsfile`` uses ``$HOME`` when it is non-empty and otherwise
+    ``user.Current().HomeDir``: an empty ``HOME`` counts as unset, it is not ``/``.
+    """
+    _gcloud_default_only_under(monkeypatch, tmp_path, home=home, passwd_home=tmp_path)
+    assert harness_is_configured("antigravity-native") is True
+    assert configured_harness_map()["antigravity-native"] is True
+
+
+@pytest.mark.parametrize(
+    "file_under_home", [True, False], ids=["file-in-home", "file-in-passwd-home"]
+)
+def test_antigravity_native_gcloud_default_follows_a_non_empty_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_under_home: bool
+) -> None:
+    """A non-empty ``HOME`` wins over the passwd home, as in agy's lookup."""
+    elsewhere = tmp_path / "other-home"
+    elsewhere.mkdir()
+    home, passwd_home = (tmp_path, elsewhere) if file_under_home else (elsewhere, tmp_path)
+    _gcloud_default_only_under(monkeypatch, tmp_path, home=str(home), passwd_home=passwd_home)
+    assert harness_is_configured("antigravity-native") is file_under_home
+
+
+def test_antigravity_native_gcloud_default_needs_some_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No ``HOME`` and no passwd entry: agy finds no gcloud default file, so not ready."""
+    _gcloud_default_only_under(monkeypatch, tmp_path, home="", passwd_home=None)
+    assert harness_is_configured("antigravity-native") is False
 
 
 def test_unanswered_version_probe_still_requires_antigravity_credential(

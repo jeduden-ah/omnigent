@@ -475,12 +475,16 @@ def test_a_turn_starting_mid_cycle_gets_no_keys_and_is_no_refusal(
 def test_a_narrow_pane_is_no_refusal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, _fast: None
 ) -> None:
-    """The footer never shows a mode segment: a cycle that read nothing reports nothing."""
+    """The footer never shows a mode segment: a cycle that read nothing reports nothing.
+
+    The blind cycle still moves agy: six presses on the four-mode cycle land on
+    auto, and agy's own log then settles on it, so the check reads auto from the
+    log, well before its deadline.
+    """
     agy = _agy(tmp_path, _ADC_LOG, narrow=True)
-    # The bound is spent blind, so the check runs to its deadline.
-    effective, notices = _launch(monkeypatch, agy, timeout_s=_DEADLINE_S)
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
     assert notices == []
-    assert effective != "default"
+    assert (effective, agy.mode) == ("auto", "auto")
 
 
 def _user_answers_menu_and_picks_plan(agy: _FakeAgy) -> None:
@@ -513,14 +517,38 @@ def test_a_pane_that_stays_narrow_bounds_the_blind_cycles(
     Here the footer never shows a mode and the cycle never lands on auto, so
     every blind cycle ends somewhere else. Uncounted, the check would keep
     pressing Shift+Tab until its deadline.
+
+    The bridge runs on a fake clock, so the long deadline passes at once and
+    room for many more cycles is guaranteed: the count is the bound's, never
+    how many cycles real time let in.
     """
+    _bridge_on_a_fake_clock(monkeypatch)
     agy = _agy(tmp_path, _ADC_LOG, narrow=True)
     agy.cycle = ("default", "accept-edits", "plan")
-    effective, notices = _launch(monkeypatch, agy, timeout_s=_DEADLINE_S)
-    bound = _mod._AGY_AUTO_REAPPLY_MAX * _mod._AGY_PERMISSION_CYCLE_MAX_PRESSES
-    assert 0 < len(agy.keys) <= bound
+    effective, notices = _launch(monkeypatch, agy, timeout_s=_UNTIL_DONE_S)
+    assert len(agy.keys) == _BLIND_CYCLES_ALLOWED * _mod._AGY_PERMISSION_CYCLE_MAX_PRESSES
     assert notices == []
-    assert effective != "default"
+    assert effective is None  # nothing conclusive: the deadline, not a refusal
+
+
+# The blind re-applies the launch check may spend (the bridge's
+# _AGY_AUTO_REAPPLY_MAX), pinned here so raising it is a visible change.
+_BLIND_CYCLES_ALLOWED = 2
+
+
+def _bridge_on_a_fake_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the bridge's clock on sleeps alone: every sleep advances it at least 0.05s.
+
+    Settles and deadlines then cost no real time, so neither host load nor a
+    long deadline changes what a test sees.
+    """
+    clock = {"now": 0.0}
+
+    def _sleep(seconds: float) -> None:
+        clock["now"] += max(seconds, 0.05)
+
+    fake = SimpleNamespace(monotonic=lambda: clock["now"], sleep=_sleep, time=time.time)
+    monkeypatch.setattr(_mod, "time", fake)
 
 
 # --- second review round: a turn before the first press, a user's concurrent ---

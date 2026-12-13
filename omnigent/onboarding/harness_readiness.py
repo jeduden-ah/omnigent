@@ -785,6 +785,9 @@ def _adc_file_carries_credentials(path: Path) -> bool:
 def _google_adc_configured() -> bool:
     """Whether GCP Application Default Credentials are visible.
 
+    For the antigravity SDK harness (Python google-auth); it deliberately
+    differs from native agy's Go lookup in ``agy_adc_credential_ready``.
+
     Antigravity's Vertex AI path authenticates via ADC; whether a spec opts
     into Vertex is invisible here. The file counts only when it actually
     carries credential material (:func:`_adc_file_carries_credentials`) — a

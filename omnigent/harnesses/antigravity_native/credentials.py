@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.antigravity_auth import antigravity_api_key_ref
 from omnigent.onboarding.gemini_gateway import (
@@ -198,12 +199,30 @@ def agy_adc_credential_ready() -> bool:
             )
             return False
         return _adc_file_carries_credentials(Path(named))
-    home = _agy_adc_home()
-    if home is None:
+    gcloud_dir = _agy_adc_gcloud_dir()
+    if gcloud_dir is None:
         return False
-    return _adc_file_carries_credentials(
-        home / ".config" / "gcloud" / "application_default_credentials.json"
-    )
+    return _adc_file_carries_credentials(gcloud_dir / "application_default_credentials.json")
+
+
+def _agy_adc_gcloud_dir() -> "Path | None":
+    """The gcloud directory agy's ADC lookup reads its default file from.
+
+    Go's ``credsfile.GetWellKnownFileName``: ``%APPDATA%\\gcloud`` on Windows,
+    else ``<home>/.config/gcloud`` with the home from :func:`_agy_adc_home`.
+    An empty ``APPDATA`` would make Go's path relative to agy's cwd, which this
+    process cannot see, so it names no directory.
+
+    :returns: The directory, or ``None`` when no source names one.
+    """
+    import os
+    from pathlib import Path
+
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "")
+        return Path(appdata) / "gcloud" if appdata else None
+    home = _agy_adc_home()
+    return home / ".config" / "gcloud" if home is not None else None
 
 
 def _agy_adc_home() -> "Path | None":
@@ -211,18 +230,24 @@ def _agy_adc_home() -> "Path | None":
 
     Go's ``credsfile.guessUnixHomeDir``: ``$HOME`` when non-empty, else the
     account's passwd entry. Unlike :meth:`Path.home`, an empty ``HOME`` counts
-    as unset rather than as ``/``.
+    as unset rather than as ``/``. An entry with an empty home names no
+    directory (``Path("")`` would be the cwd). Caveat: a Go binary built
+    without cgo reads only ``/etc/passwd``, while :mod:`pwd` also asks NSS
+    (LDAP, sssd), so an account known only to NSS can differ.
 
-    :returns: The home directory, or ``None`` when neither source names one.
+    :returns: The home directory, or ``None`` when neither source names one,
+        including where :mod:`pwd` does not exist.
     """
     import os
-    import pwd
     from pathlib import Path
 
     home = os.environ.get("HOME", "")
     if home:
         return Path(home)
     try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except KeyError:  # no passwd entry for this uid
+        import pwd  # noqa: FlagLocalImports - POSIX-only module
+
+        passwd_home = pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError):  # no password database, or no entry for this uid
         return None
+    return Path(passwd_home) if passwd_home else None

@@ -387,3 +387,25 @@ def test_host_setup_hint_falls_back_for_unexpected_credential_error(monkeypatch,
     hint = harness_setup_hint("antigravity-native")
     assert "private-error-marker" not in hint
     assert "install" in hint
+
+
+def test_an_adc_host_launch_does_not_warn_that_no_credential_was_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """agy switched to ADC with a credential file is signed in: no "no credential" warning."""
+    adc_file = tmp_path / "agy-service-account.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "type": "service_account",
+                "client_email": "agy-runner@example-project.iam.gserviceaccount.com",
+                "private_key": "fake-private-key-material",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_ADC_AUTH", "1")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_file))
+    with caplog.at_level("WARNING", logger="omnigent.harnesses.antigravity_native.launch"):
+        build_agy_launch(conversation_id=None, model=None, resume=False)
+    assert "No agy credential found" not in caplog.text

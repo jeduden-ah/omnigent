@@ -1078,7 +1078,7 @@ def _agy_signed_in_by_adc_only(
     # No agy OAuth token anywhere: the module's paths were bound to the real HOME.
     monkeypatch.setattr(_ga, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "no-agy-oauth-token",))
     monkeypatch.delenv("OMNIGENT_GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("OMNIGENT_AGY_ADC_AUTH", raising=False)
+    monkeypatch.delenv("CLOUDSDK_CONFIG", raising=False)
     if adc_auth is None:
         monkeypatch.delenv("AGY_ADC_AUTH", raising=False)
     else:
@@ -1099,9 +1099,20 @@ def _agy_signed_in_by_adc_only(
         (_FAKE_SERVICE_ACCOUNT, "1"),
         (_FAKE_AUTHORIZED_USER, "1"),
         (_FAKE_SERVICE_ACCOUNT, "true"),
-        (_FAKE_SERVICE_ACCOUNT, "YES"),
+        (_FAKE_SERVICE_ACCOUNT, "TrUe"),
+        (_FAKE_SERVICE_ACCOUNT, "on"),
+        (_FAKE_SERVICE_ACCOUNT, "ON"),
+        (_FAKE_SERVICE_ACCOUNT, " 1 "),
     ],
-    ids=["service-account", "authorized-user", "flag-true", "flag-yes-uppercase"],
+    ids=[
+        "service-account",
+        "authorized-user",
+        "flag-true",
+        "flag-true-mixed-case",
+        "flag-on",
+        "flag-on-uppercase",
+        "flag-1-padded",
+    ],
 )
 def test_antigravity_native_is_ready_on_agy_adc_auth(
     monkeypatch: pytest.MonkeyPatch,
@@ -1109,10 +1120,12 @@ def test_antigravity_native_is_ready_on_agy_adc_auth(
     adc_body: dict[str, object],
     adc_auth: str,
 ) -> None:
-    """agy signed in through ADC (``AGY_ADC_AUTH=1`` + a credential file) is configured.
+    """agy signed in through ADC (``AGY_ADC_AUTH`` on + a credential file) is configured.
 
     Such a host runs ``agy`` with no ``GEMINI_API_KEY`` and no OAuth token file,
     and ``agy models`` works there; the launch gate and the picker must agree.
+    The flag values are the ones agy 1.5.26 switches to ADC on, case and
+    surrounding whitespace ignored: ``1``, ``true`` and ``on``.
     """
     _agy_signed_in_by_adc_only(monkeypatch, tmp_path, adc_body, adc_auth=adc_auth)
     assert harness_is_configured("antigravity-native") is True
@@ -1124,9 +1137,7 @@ def test_antigravity_native_is_ready_on_gcloud_default_adc(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """With no ``GOOGLE_APPLICATION_CREDENTIALS``, agy's ADC reads gcloud's default file."""
-    _agy_signed_in_by_adc_only(
-        monkeypatch, tmp_path, None, gcloud_default=_FAKE_AUTHORIZED_USER
-    )
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, None, gcloud_default=_FAKE_AUTHORIZED_USER)
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS")
     assert harness_is_configured("antigravity-native") is True
     assert configured_harness_map()["antigravity-native"] is True
@@ -1137,11 +1148,23 @@ def test_antigravity_native_is_ready_on_gcloud_default_adc(
     [
         (_FAKE_SERVICE_ACCOUNT, None),
         (_FAKE_SERVICE_ACCOUNT, "0"),
+        (_FAKE_SERVICE_ACCOUNT, "yes"),
+        (_FAKE_SERVICE_ACCOUNT, "t"),
+        (_FAKE_SERVICE_ACCOUNT, "y"),
         (None, "1"),
         ({}, "1"),
         ({"type": "service_account"}, "1"),
     ],
-    ids=["adc-auth-unset", "adc-auth-0", "adc-file-missing", "adc-file-empty", "no-key"],
+    ids=[
+        "adc-auth-unset",
+        "adc-auth-0",
+        "adc-auth-yes",
+        "adc-auth-t",
+        "adc-auth-y",
+        "adc-file-missing",
+        "adc-file-empty",
+        "no-key",
+    ],
 )
 def test_antigravity_native_adc_needs_the_flag_and_credential_material(
     monkeypatch: pytest.MonkeyPatch,
@@ -1151,6 +1174,8 @@ def test_antigravity_native_adc_needs_the_flag_and_credential_material(
 ) -> None:
     """ADC counts only when agy is told to use it and the file carries credentials.
 
+    agy 1.5.26 ignores ``yes``, ``t`` and ``y``: it stays on its own sign-in.
+
     A ``GOOGLE_APPLICATION_CREDENTIALS`` naming a missing file is not rescued
     by gcloud's default file: Google's ADC lookup fails on the named file
     rather than falling back, so that host's agy cannot sign in.
@@ -1158,6 +1183,45 @@ def test_antigravity_native_adc_needs_the_flag_and_credential_material(
     _agy_signed_in_by_adc_only(
         monkeypatch, tmp_path, adc_body, adc_auth=adc_auth, gcloud_default=_FAKE_AUTHORIZED_USER
     )
+    assert harness_is_configured("antigravity-native") is False
+    assert configured_harness_map()["antigravity-native"] is False
+
+
+def test_antigravity_native_ignores_an_adc_file_under_cloudsdk_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """agy's ADC lookup reads ``$HOME/.config/gcloud``, never ``$CLOUDSDK_CONFIG``.
+
+    Go's ``cloud.google.com/go/auth`` (linked into agy) resolves the well-known
+    file from the home directory alone, unlike Python's google-auth. A file
+    only under ``CLOUDSDK_CONFIG`` is one agy never reads.
+    """
+    import json
+
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, None)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS")
+    sdk_config = tmp_path / "gcloud-config"
+    sdk_config.mkdir()
+    (sdk_config / "application_default_credentials.json").write_text(
+        json.dumps(_FAKE_AUTHORIZED_USER), encoding="utf-8"
+    )
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(sdk_config))
+    assert harness_is_configured("antigravity-native") is False
+    assert configured_harness_map()["antigravity-native"] is False
+
+
+def test_antigravity_native_adc_relative_credentials_path_is_not_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relative ``GOOGLE_APPLICATION_CREDENTIALS`` is not proof of a credential.
+
+    agy resolves it against its own working directory (the session workspace),
+    not the daemon's, so a file that happens to sit beside the daemon proves
+    nothing about what agy will read.
+    """
+    _agy_signed_in_by_adc_only(monkeypatch, tmp_path, _FAKE_SERVICE_ACCOUNT)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "agy-service-account.json")
     assert harness_is_configured("antigravity-native") is False
     assert configured_harness_map()["antigravity-native"] is False
 

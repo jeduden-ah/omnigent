@@ -2837,8 +2837,10 @@ def inject_permission_mode(
             settled = _cycle_agy_permission_mode(socket_path, tmux_target, target)
         except AgyPermissionModeRefused as exc:
             if exc.presses != 0:
-                # Keys went out, so agy moved, and never into *target*: a real
-                # stamp, even for a refused pick of auto.
+                # Keys went out, so agy may have moved, possibly into *target*:
+                # a menu or turn can hide the footer right after the last press
+                # landed it there. The server pins the reported mode either way,
+                # so a real stamp is the safe choice, even for a refused pick of auto.
                 _stamp_user_switch(pane_keys, target, reached=False)
             raise
         # Only a switch that typed or succeeded stands a launch check down: a

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
 import logging
 import os
+import platform
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +26,15 @@ from omnigent import install_ledger
 from omnigent.cli import _write_uninstall_manifest
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.host import connect as host_connect
-from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
+from omnigent.host import service
+from omnigent.host.daemon_lifecycle import (
+    HostDaemonRecord,
+    daemon_record_path,
+    normalize_daemon_target,
+    read_daemon_record,
+    record_flock_is_held,
+    write_daemon_record,
+)
 from omnigent.host.frames import HostHelloFrame, decode_host_frame
 from omnigent.host.identity import HostIdentity
 from tests import test_git_credential_github as fixtures
@@ -395,7 +406,11 @@ def test_gh_auth_logout_removes_the_brokered_login(
 
 
 def _uninstall(
-    host: fixtures._SelfHostedHost, *args: str, target: str = "cli", standalone: bool = False
+    host: fixtures._SelfHostedHost,
+    *args: str,
+    target: str = "cli",
+    standalone: bool = False,
+    path: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run the uninstaller, *standalone* as a user does when the CLI no longer starts."""
     ledger_env = {}
@@ -417,7 +432,7 @@ def _uninstall(
         text=True,
         env={
             **os.environ,
-            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "PATH": f"{fake_bin}{os.pathsep}{path or os.environ['PATH']}",
             **ledger_env,
         },
     )
@@ -663,14 +678,17 @@ def test_purging_the_state_removes_the_helper_and_the_token_first(
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-@pytest.mark.parametrize("name", ["data", "data//", 'my "d\'ata" \\ \u00e9'])
+@pytest.mark.parametrize(
+    "name", ["data", "data//", "./data", "data/././x/.", 'my "d\'ata" \\ \u00e9']
+)
 def test_purging_the_state_keeps_the_helper_of_another_data_directory(
     opted_in_host: fixtures._SelfHostedHost,
     monkeypatch: pytest.MonkeyPatch,
     standalone: bool,
     name: str,
 ) -> None:
-    other_data_dir = opted_in_host.home / f"{name.rstrip('/')} 2"
+    data_dir = Path(f"{opted_in_host.home}/{name}")
+    other_data_dir = data_dir.with_name(f"{data_dir.name} 2")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", f"{opted_in_host.home}/{name}")
     opted_in_host.sign_in("login-1")
     _install_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, other_data_dir)
@@ -683,51 +701,199 @@ def test_purging_the_state_keeps_the_helper_of_another_data_directory(
     [_, left] = _helpers(opted_in_host)
     assert _OTHER_HOST in left
 
-    (opted_in_host.home / name).mkdir()
+    data_dir.mkdir()
     _uninstall(opted_in_host, "--yes", standalone=True)
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
+
+
+@pytest.mark.parametrize("spelling", ["data", "./data", "~/data"])
+def test_purging_a_data_directory_that_is_not_an_absolute_path(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    monkeypatch.chdir(opted_in_host.home)
+    monkeypatch.setenv("HOME", str(opted_in_host.home))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", spelling)
+    opted_in_host.start()
+    assert len(_helpers(opted_in_host)) == 2
+    _standalone_install(opted_in_host)
+    _uninstall(opted_in_host, "--purge", "--no-backup", "--yes", target="state", standalone=True)
+    assert _helpers(opted_in_host) == []
+    assert not (opted_in_host.home / "data").exists()
+
+
+@contextlib.contextmanager
+def _started(command: list[str]) -> Iterator[subprocess.Popen[bytes]]:
+    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        yield process
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _record_host(data_dir: Path, target: str, pid: int) -> Path:
+    record = HostDaemonRecord(
+        pid=pid, target=target, mode="server", server_url=target, log_path=None, started_at=0
+    )
+    write_daemon_record(record, base_dir=data_dir, update_legacy_pidfile=True)
+    return daemon_record_path(target, base_dir=data_dir)
+
+
+_CLI = [str(Path(sys.executable).with_name("omnigent"))]
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        ["-m", "omnigent.host._daemon_entry", "--server", "http://srv"],
-        ["/opt/bin/omnigent", "host", "--server", "http://srv"],
-        ["/opt/bin/omni", "host"],
-        ["/opt/bin/omnigent", "--debug", "--log-to-stderr", "host"],
-        ["-m", "omnigent", "host"],
+        [sys.executable, "-P", "-m", "omnigent.host._daemon_entry", "--server"],
+        [sys.executable, "-P", "-m", "omnigent.host.service_entry", "--server"],
+        [*_CLI, "host-service-entry", "--server"],
+        [*_CLI, "--debug", "host", "--non-interactive", "--server"],
+        [sys.executable, "-m", "omnigent", "host", "--non-interactive", "--server="],
     ],
+    ids=["daemon", "service", "service-by-wrapper", "foreground", "module"],
 )
-def test_uninstall_stops_the_registered_hosts_first(
-    opted_in_host: fixtures._SelfHostedHost, command: list[str]
+def test_uninstall_stops_a_host_however_it_was_started(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    monkeypatch.setenv("HOME", str(opted_in_host.home))
+    server = opted_in_host.url
+    if command[-1].endswith("="):
+        command = [*command[:-1], command[-1] + server]
+    else:
+        command = [*command, server]
+    record = daemon_record_path(normalize_daemon_target(server))
+    _standalone_install(opted_in_host)
+    with _started(command) as host:
+        poll_until(
+            lambda: read_daemon_record(record) is not None and record_flock_is_held(record),
+            timeout_s=60,
+            interval_s=0.1,
+        )
+        _uninstall(opted_in_host, "--dry-run", standalone=True)
+        assert host.poll() is None
+        actions = _uninstall(opted_in_host, "--yes", standalone=True)
+        assert host.wait(timeout=10) is not None
+    [stopped] = [a for a in actions if a["artifact"] == "process" and a["path"] == str(record)]
+    assert (stopped["status"], stopped["detail"]) == ("done", f"stopped pid {host.pid}")
+
+
+_HOLD_LOCK = """
+import sys, time
+from pathlib import Path
+from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+assert DaemonLifecycleLock.for_target("http://srv", base_dir=Path(sys.argv[1])).acquire()
+print("held", flush=True)
+time.sleep(120)
+"""
+
+
+@pytest.mark.parametrize("tool", ["flock", "perl", None])
+def test_uninstall_stops_only_a_process_it_can_identify(
+    opted_in_host: fixtures._SelfHostedHost, tool: str | None
 ) -> None:
     opted_in_host.start()
     data_dir = opted_in_host.home / "data"
-    sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
-    host = subprocess.Popen([*sleeper, *command])
-    unrelated = subprocess.Popen([*sleeper, "omnigent", "hostname"])
+    tools = opted_in_host.home / "tools"
+    tools.mkdir()
+    for folder in ("/bin", "/usr/bin"):
+        for program in Path(folder).iterdir():
+            link = tools / program.name
+            if program.name not in {"ps", "flock", "perl"} - {tool} and not link.exists():
+                link.symlink_to(program)
+    if tool and not (tools / tool).exists():
+        pytest.skip(f"{tool} is not installed")
+    host = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_LOCK, str(data_dir)], stdout=subprocess.PIPE
+    )
     try:
-        for process, target in ((host, "http://srv"), (unrelated, "http://gone")):
-            record = HostDaemonRecord(
-                pid=process.pid,
-                target=target,
-                mode="server",
-                server_url=target,
-                log_path=None,
-                started_at=0,
-            )
-            write_daemon_record(record, base_dir=data_dir)
-        _uninstall(opted_in_host, "--dry-run")
-        assert host.poll() is None
-        actions = _uninstall(opted_in_host, "--yes")
-        assert host.wait(timeout=10) == -signal.SIGTERM
-        assert unrelated.poll() is None  # its record outlived the host that had this pid
+        assert host.stdout is not None
+        assert host.stdout.readline() == b"held\n"
+        host_record = _record_host(data_dir, "http://srv", host.pid)
+        # Its record outlived the host, and the pid now belongs to something else.
+        with _started(["sleep", "120"]) as unrelated:
+            stale_record = _record_host(data_dir, "http://gone", unrelated.pid)
+            actions = _uninstall(opted_in_host, "--yes", path=str(tools))
+            assert unrelated.poll() is None
+        if tool:
+            assert host.wait(timeout=10) == -signal.SIGTERM
+        else:
+            assert host.poll() is None
     finally:
-        for process in (host, unrelated):
-            process.kill()
-            process.wait()
+        host.kill()
+        host.communicate()
+    reports = {a["path"]: a for a in actions if a["artifact"] == "process"}
+    assert reports[str(stale_record)]["status"] == "skipped"
+    if tool:
+        assert reports[str(host_record)]["status"] == "done"
+    else:
+        assert reports[str(host_record)]["status"] == "skipped"
+        assert "could not be checked and is still running" in reports[str(host_record)]["detail"]
     artifacts = [action["artifact"] for action in actions]
     assert artifacts.index("process") < artifacts.index("gh_token")
+
+
+def test_foreground_host_holds_its_lock_before_it_writes_credentials(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held: list[bool | None] = []
+    record = _record_host(opted_in_host.home / "data", "http://srv", os.getpid())
+    monkeypatch.setattr(
+        h, "configure_host_git", lambda *args: held.append(record_flock_is_held(record))
+    )
+    host_connect.run_host_process(
+        opted_in_host.url,
+        opted_in_host.home / "config" / "config.yaml",
+        daemon_target="http://srv",
+    )
+    assert held == [True]
+
+
+@pytest.mark.parametrize("kind", ["systemd", "launchd"])
+@pytest.mark.parametrize("target", ["cli", "state"])
+@pytest.mark.parametrize("owner", ["this", "default", "another"])
+def test_uninstall_unloads_the_host_service_without_a_record_of_it(
+    opted_in_host: fixtures._SelfHostedHost,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    target: str,
+    owner: str,
+) -> None:
+    home = opted_in_host.home
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
+    environment = {
+        "this": {"OMNIGENT_DATA_DIR": str(home / "data")},
+        "default": {},
+        "another": {"OMNIGENT_DATA_DIR": str(home / "data 2")},
+    }[owner]
+    if owner == "default":
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(home / ".omnigent"))
+        opted_in_host.sign_in("login-1")
+    opted_in_host.start()
+    monkeypatch.setattr(
+        platform, "system", lambda: {"systemd": "Linux", "launchd": "Darwin"}[kind]
+    )
+    unit = service._service_for_current_platform()
+    command = service._service_command("http://srv", environment)
+    unit.path.parent.mkdir(parents=True)
+    unit.path.write_bytes(
+        service._systemd_unit(command=command, environment=environment)
+        if kind == "systemd"
+        else service._launchd_payload(unit, command=command, environment=environment)
+    )
+    _standalone_install(opted_in_host)
+    calls = home / "calls"
+    for name in ("systemctl", "launchctl"):
+        (home / "bin" / name).write_text(f'#!/bin/sh\necho "{name} $*" >>"{calls}"\n')
+        (home / "bin" / name).chmod(0o755)
+    _uninstall(opted_in_host, "--purge", "--no-backup", "--yes", target=target, standalone=True)
+    unloaded = target == "cli" or owner != "another"
+    assert unit.path.exists() is not unloaded
+    assert calls.exists() is unloaded
+    if unloaded:
+        program = {"systemd": "systemctl", "launchd": "launchctl"}[kind]
+        assert calls.read_text().startswith(program)
 
 
 def test_profile_that_is_not_utf8_does_not_stop_the_host(
@@ -947,6 +1113,65 @@ def test_hosts_with_different_github_accounts_keep_each_others_login(
     for host_id in (_HOST, _OTHER_HOST, _HOST, _OTHER_HOST):
         assert h.configure_host_gh("http://srv", host_id)
     assert set(_hosts_yml(opted_in_host)["github.com"]["users"]) == {"alice", "bob"}
+
+
+def _sign_in_from_a_host_that_has_stopped(server: str, host_id: str, data_dir: Path) -> None:
+    script = (
+        "import sys, omnigent.git_credential_github as h\n"
+        f"h._fetch = lambda *args: { ({**_CONNECTED, 'token': 'ghu_alice'})!r}\n"
+        "assert h.configure_host_gh(*sys.argv[1:])\n"
+    )
+    env = {**os.environ, "OMNIGENT_DATA_DIR": str(data_dir)}
+    subprocess.run([sys.executable, "-c", script, server, host_id], env=env, check=True)
+
+
+@pytest.mark.parametrize("earlier", [("http://srv", _OTHER_HOST), ("http://old-server", _HOST)])
+@pytest.mark.parametrize("kept_by", [None, "running host", "other installation", "user"])
+def test_account_of_this_installations_earlier_identity_is_signed_out(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    earlier: tuple[str, str],
+    kept_by: str | None,
+) -> None:
+    data_dir = opted_in_host.home / "data"
+    if kept_by == "running host":
+        answers["5" * 32] = {**_CONNECTED, "token": "ghu_alice"}
+        assert h.configure_host_gh("http://srv", "5" * 32)
+    elif kept_by == "other installation":
+        data_dir = opted_in_host.home / "data 2"
+    _sign_in_from_a_host_that_has_stopped(*earlier, data_dir)
+    notes = data_dir / "run" / "git-credentials"
+    before = set(notes.glob("*.gh-logins"))
+    if kept_by == "user":
+        hosts = _hosts_yml(opted_in_host)
+        hosts["github.com"]["users"]["alice"]["oauth_token"] = "gho_own"
+        opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
+    answers[_HOST] = _BOB
+    assert h.configure_host_gh("http://srv", _HOST)
+    users = _hosts_yml(opted_in_host)["github.com"]["users"]
+    assert set(users) == ({"alice", "bob"} if kept_by else {"bob"})
+    gone = before - set(notes.glob("*.gh-logins"))
+    assert len(gone) == (0 if kept_by == "other installation" else 1)
+
+
+def test_gh_login_made_while_waiting_for_the_ledger_is_kept(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def user_signs_in(entry: install_ledger.ExternalConfigEntry) -> None:
+        if entry.format != install_ledger.GH_TOKEN_FORMAT:
+            return
+        opted_in_host.gh_hosts.parent.mkdir(exist_ok=True)
+        opted_in_host.gh_hosts.write_text(
+            "github.com:\n    users:\n        me:\n            oauth_token: gho_own\n"
+            "ghe.example.com:\n    oauth_token: work\n"
+        )
+
+    monkeypatch.setattr(h, "record_external_config", user_signs_in)
+    opted_in_host.start()
+    hosts = _hosts_yml(opted_in_host)
+    assert hosts["ghe.example.com"] == {"oauth_token": "work"}
+    assert hosts["github.com"]["users"]["me"] == {"oauth_token": "gho_own"}
+    assert hosts["github.com"]["oauth_token"] == "ghu_first"
 
 
 _KILLED_AFTER_SIGN_IN = """

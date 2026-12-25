@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from omnigent import cli as cli_module
@@ -122,3 +123,28 @@ def test_uninstall_cli_uses_exclusive_manifest_and_cleans_temp_script(
     assert result.exit_code == 0, result.output
     assert manifest_paths and not manifest_paths[0].exists()
     assert not temp_script_dir.exists()
+
+
+@pytest.mark.parametrize("spelling", [None, "rel/./data", "~/data"])
+def test_uninstall_cli_passes_the_resolved_data_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spelling: str | None
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    if spelling is None:
+        monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", spelling)
+    ledger = new_ledger(source="installer", strategy="install", deep=False)
+    monkeypatch.setattr("omnigent.install_ledger.resolve_uninstall_ledger", lambda: ledger)
+    passed: list[str | None] = []
+
+    def _run(args, *, env, check):
+        passed.append(env.get("OMNIGENT_DATA_DIR"))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(cli_module.subprocess, "run", _run)
+    result = CliRunner().invoke(cli_module.cli, ["uninstall", "state", "--purge", "--yes"])
+    assert result.exit_code == 0, result.output
+    expected = {None: ".omnigent", "rel/./data": "rel/data", "~/data": "data"}[spelling]
+    assert passed == [str(tmp_path / expected)]

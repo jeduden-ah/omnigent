@@ -8,6 +8,7 @@ set -u
 MARKER_BEGIN="# >>> Omnigent installer >>>"
 MARKER_END="# <<< Omnigent installer <<<"
 TAB=$(printf '\t')
+GIT_HELPER_MODULE="omnigent.git_credential_github"
 TARGETS=""
 DRY_RUN=false
 YES=false
@@ -585,13 +586,83 @@ remove_gh_token() {
   fi
 }
 
+# The file `git config --global` writes, as Omnigent resolves it.
+global_git_config() {
+  if [ "${GIT_CONFIG_GLOBAL+set}" = set ]; then
+    printf '%s\n' "$GIT_CONFIG_GLOBAL"
+  elif [ ! -e "$HOME/.gitconfig" ] && [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" ]; then
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/git/config"
+  else
+    printf '%s\n' "$HOME/.gitconfig"
+  fi
+}
+
+resolve_link() {
+  if [ -L "$1" ]; then readlink -f "$1"; else printf '%s\n' "$1"; fi
+}
+
+# Print format, path and hash of each recorded GitHub credential, tab separated.
+recorded_github_credentials() {
+  if [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ]; then
+    awk -F "$TAB" -v OFS="$TAB" '
+      $1 == "external_config" && ($4 == "git_credential_helper" || $4 == "gh_token") { print $4, $2, $5 }
+    ' "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST"
+    return 0
+  fi
+  # Run without the CLI: read the ledgers, which hold one sorted JSON key per line.
+  for ledger in "$(state_home)/install_ledger.json" "$(state_home)/install_ledger.backfill.json"; do
+    [ -f "$ledger" ] || continue
+    awk -v OFS="$TAB" '
+      function value(line) {
+        sub(/^[^:]*:[ ]*"?/, "", line); sub(/"?,?$/, "", line)
+        gsub(/\\"/, "\"", line); gsub(/\\\\/, "\\", line)
+        return line
+      }
+      /^ *"block_sha256":/ { sha = value($0) }
+      /^ *"format":/ { format = value($0) }
+      /^ *"path":/ {
+        if (format == "git_credential_helper" || format == "gh_token") print format, value($0), sha
+        format = ""
+      }
+    ' "$ledger"
+  done
+}
+
+# Remove what gives git and gh the owner's GitHub token. No gate: without Omnigent the
+# helper only breaks git, and the token would stay usable.
+cleanup_github_credentials() {
+  credentials_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  recorded_github_credentials >"$credentials_file"
+  git_config="$(resolve_link "$(global_git_config)")"
+  if grep -F -- " -m $GIT_HELPER_MODULE " "$git_config" >/dev/null 2>&1 \
+    && ! grep -F "git_credential_helper$TAB$git_config$TAB" "$credentials_file" >/dev/null; then
+    printf 'git_credential_helper\t%s\t\n' "$git_config" >>"$credentials_file"
+  fi
+  token_recorded=false
+  while IFS="$TAB" read -r format path expected_sha; do
+    case "$format" in
+      git_credential_helper) remove_git_credential_helper "$path" "$GIT_HELPER_MODULE" ;;
+      gh_token) token_recorded=true; remove_gh_token "$path" "$expected_sha" ;;
+    esac
+  done <"$credentials_file"
+  rm -f "$credentials_file"
+  gh_hosts="$(resolve_link "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml")"
+  # Only GitHub Apps issue ghu_ tokens, but the App need not be Omnigent's.
+  if [ "$token_recorded" = false ] && grep 'oauth_token: *ghu_' "$gh_hosts" >/dev/null 2>&1; then
+    login="$(awk '
+      /^[^ ]/ { in_github = ($1 == "github.com:") }
+      in_github && $1 == "user:" { print $2; exit }
+    ' "$gh_hosts")"
+    record_action gh_token "$gh_hosts" remove reported "" "a GitHub App token is still there and may come from Omnigent; to remove it, run: gh auth logout --hostname github.com${login:+ --user $login}"
+  fi
+}
+
 cleanup_external_configs() {
   [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ] || return 0
   while IFS="$TAB" read -r artifact path marker format expected_sha source confidence rest; do
     [ "$artifact" = external_config ] || continue
     case "$format" in
-      git_credential_helper) remove_git_credential_helper "$path" "$marker"; continue ;;
-      gh_token) remove_gh_token "$path" "$expected_sha"; continue ;;
+      git_credential_helper | gh_token) continue ;; # see cleanup_github_credentials
     esac
     if [ "$MODIFY_EXTERNAL_CONFIG" != true ]; then
       record_action external_config "$path" remove skipped "--modify-external-config" "gate not provided"
@@ -817,6 +888,10 @@ if has_target cli; then
     exit "$EXIT_CODE"
   fi
   cleanup_external_configs
+fi
+if has_target cli || { has_target state && [ "$PURGE" = true ]; }; then
+  # Before the state goes, because the ledger in it tells our token from the user's.
+  cleanup_github_credentials
 fi
 if has_target state; then
   if [ "$PURGE" = true ]; then

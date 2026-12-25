@@ -450,8 +450,11 @@ def test_uninstall_removes_the_helper_and_the_brokered_token(
     assert opted_in_host.git_password() == "personal"
     assert "ghu_second" not in opted_in_host.gh_hosts.read_text()
     assert _hosts_yml(opted_in_host)["ghe.example.com"] == {"oauth_token": "work"}
-    leftovers = [*opted_in_host.home.rglob("*.lock"), *opted_in_host.home.rglob("*.omnigent.*")]
-    assert not [path for path in leftovers if "ghu_" in path.read_text() or path.suffix == ".lock"]
+    leftovers = [
+        *opted_in_host.home.rglob("gitconfig.lock"),
+        *opted_in_host.home.rglob("*.omnigent.*"),
+    ]
+    assert not [path for path in leftovers if "ghu_" in path.read_text()]
 
     actions = _uninstall(opted_in_host, "--yes")
     assert not [action for action in actions if action["status"] == "failed"]
@@ -524,7 +527,7 @@ def test_uninstall_keeps_the_files_when_the_edit_fails_halfway(
         _uninstall(opted_in_host, "--yes")
     assert opted_in_host.gitconfig.read_text() == config
     assert opted_in_host.gh_hosts.read_text() == hosts
-    assert not list(opted_in_host.home.rglob("*.lock"))
+    assert not list(opted_in_host.home.rglob("gitconfig.lock"))
 
 
 def _standalone_install(host: fixtures._SelfHostedHost) -> None:
@@ -569,7 +572,7 @@ def test_standalone_uninstall_without_a_ledger_says_how_to_remove_the_token(
     assert opted_in_host.gh_token() == "ghu_first"  # it may be the user's own
     [report] = [action for action in actions if action["artifact"] == "gh_token"]
     assert report["path"] == str(opted_in_host.gh_hosts)
-    assert "gh auth logout --hostname github.com --user alice --no-revoke" in report["detail"]
+    assert "gh auth logout --hostname github.com --user alice" in report["detail"]
 
     opted_in_host.gh_hosts.write_text("github.com:\n    oauth_token: gho_own\n    user: me\n")
     actions = _uninstall(opted_in_host, "--yes", standalone=True)
@@ -736,7 +739,7 @@ def test_host_that_exits_finishes_a_running_git_config_edit(
     before = _add_personal_helper(opted_in_host)
     started = time.monotonic()
     done = subprocess.run(
-        [sys.executable, "-c", _EXIT_DURING_EDIT, how, "120" if stuck else "1"], timeout=90
+        [sys.executable, "-c", _EXIT_DURING_EDIT, how, "120" if stuck else "0.5"], timeout=90
     )
     assert done.returncode == (-signal.SIGTERM if how == "signal" else 0)
     lock = opted_in_host.gitconfig.with_name("gitconfig.lock")

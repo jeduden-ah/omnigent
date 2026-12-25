@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import platform
 import shutil
 import subprocess
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
+
+from filelock import FileLock
 
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -26,6 +30,7 @@ CONSOLE_SCRIPTS = ["omnigent", "omni"]
 # only ours, and stops working (or stays a live credential) without Omnigent.
 GIT_CREDENTIAL_HELPER_FORMAT = "git_credential_helper"
 GH_TOKEN_FORMAT = "gh_token"
+_LOCK_TIMEOUT_S = 30.0
 
 
 def utc_now() -> str:
@@ -57,7 +62,7 @@ def platform_name() -> str:
 
 
 def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
+    return hashlib.sha256(text.encode(errors="surrogateescape")).hexdigest()
 
 
 @dataclass
@@ -269,10 +274,9 @@ class InstallLedger:
 
 def atomic_write_json(path: Path, payload: _JsonObject) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
     data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(tmp, flags, 0o600)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(data)
@@ -285,12 +289,21 @@ def atomic_write_json(path: Path, payload: _JsonObject) -> None:
             tmp.unlink()
 
 
+@contextlib.contextmanager
+def _ledger_lock() -> Iterator[None]:
+    """Serialize read-change-write of the ledgers between threads and processes."""
+    lock = state_dir() / "install_ledger.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(lock), timeout=_LOCK_TIMEOUT_S, mode=0o600):
+        yield
+
+
 def load_ledger(path: Path) -> InstallLedger | None:
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
         return None
-    except json.JSONDecodeError:
+    except ValueError:  # not JSON, or not even text
         return None
     if not isinstance(data, dict):
         return None
@@ -355,7 +368,8 @@ def profile_candidates() -> list[Path]:
 
 def find_profile_block(path: Path) -> tuple[int, int, str] | None:
     try:
-        lines = path.read_text().splitlines(keepends=True)
+        # A profile can hold bytes in any encoding; the hash must still match them.
+        lines = path.read_text(errors="surrogateescape").splitlines(keepends=True)
     except OSError:
         return None
     begin: int | None = None
@@ -454,7 +468,7 @@ def _json_has_key_path(path: Path, key_path: str) -> bool:
 def _toml_has_table(path: Path, table: str) -> bool:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, ValueError):
         return False
     return any(line.strip() == f"[{table}]" for line in lines)
 
@@ -587,17 +601,22 @@ def backfill_install_ledger(*, deep: bool, apply: bool = True) -> InstallLedger 
     ledger = new_ledger(source="backfill", strategy=strategy, deep=deep)
     if not has_install_signal(ledger):
         return None
-    if apply:
-        existing = load_ledger(backfill_ledger_path())
-        if existing:
-            ledger.entries.injected_external_config = _merge_external_configs(
-                ledger.entries.injected_external_config,
-                existing.entries.injected_external_config,
-            )
-            if _backfill_content_key(existing) == _backfill_content_key(ledger):
-                return existing
-            ledger.created_at = existing.created_at
-        write_ledger(ledger, path=backfill_ledger_path())
+    return _write_backfill(ledger) if apply else ledger
+
+
+@_ledger_lock()
+def _write_backfill(ledger: InstallLedger) -> InstallLedger:
+    """Write *ledger* over the last backfill, keeping the external configs recorded there."""
+    existing = load_ledger(backfill_ledger_path())
+    if existing:
+        ledger.entries.injected_external_config = _merge_external_configs(
+            ledger.entries.injected_external_config,
+            existing.entries.injected_external_config,
+        )
+        if _backfill_content_key(existing) == _backfill_content_key(ledger):
+            return existing
+        ledger.created_at = existing.created_at
+    write_ledger(ledger, path=backfill_ledger_path())
     return ledger
 
 
@@ -611,13 +630,10 @@ def resolve_uninstall_ledger() -> InstallLedger | None:
     return backfill_install_ledger(deep=True, apply=True)
 
 
+@_ledger_lock()
 def write_install_ledger_from_env() -> InstallLedger:
     existing = load_ledger(ledger_path())
     ledger = new_ledger(source="installer", strategy="install", deep=True)
-    if backfill := load_ledger(backfill_ledger_path()):
-        ledger.entries.injected_external_config = _merge_external_configs(
-            ledger.entries.injected_external_config, backfill.entries.injected_external_config
-        )
     if existing and existing.ledger_source == "installer":
         ledger.created_at = existing.created_at
         ledger.entries.injected_external_config = _merge_external_configs(
@@ -630,6 +646,11 @@ def write_install_ledger_from_env() -> InstallLedger:
                 if current.installed_by == "unknown" or dep.installed_by == "omnigent":
                     current.installed_by = dep.installed_by
                     current.confidence = dep.confidence
+    # Last, because nothing is recorded in the backfill once an installer ledger exists.
+    if backfill := load_ledger(backfill_ledger_path()):
+        ledger.entries.injected_external_config = _merge_external_configs(
+            ledger.entries.injected_external_config, backfill.entries.injected_external_config
+        )
     for name in list(ledger.entries.deps):
         env_name = f"OMNIGENT_LEDGER_DEP_{name.upper()}"
         installed_by = os.environ.get(env_name)
@@ -666,6 +687,17 @@ def _touch_ledger(ledger: InstallLedger) -> None:
     ledger.generator["wrote_at"] = now
 
 
+def recorded_external_config(path: str, config_format: str) -> ExternalConfigEntry | None:
+    """The last recorded edit of *path* in this format, if any."""
+    real = load_ledger(ledger_path())
+    if real is None or real.ledger_source != "installer":
+        real = load_ledger(backfill_ledger_path())
+    for entry in real.entries.injected_external_config if real else []:
+        if (entry.path, entry.format) == (path, config_format):
+            return entry
+    return None
+
+
 def _ledger_to_record_in(*, strategy: str) -> tuple[InstallLedger, Path]:
     """The ledger the uninstaller will read, and where to write it."""
     real = load_ledger(ledger_path())
@@ -678,6 +710,7 @@ def _ledger_to_record_in(*, strategy: str) -> tuple[InstallLedger, Path]:
     return ledger, destination
 
 
+@_ledger_lock()
 def record_external_config(entry: ExternalConfigEntry) -> None:
     """Record one edit of a third-party file, replacing the last one of its format there."""
     ledger, destination = _ledger_to_record_in(strategy="external-config")
@@ -694,6 +727,7 @@ def record_external_config(entry: ExternalConfigEntry) -> None:
     write_ledger(ledger, path=destination)
 
 
+@_ledger_lock()
 def record_launch_agent(entry: LaunchAgentEntry) -> None:
     """Record or replace one service-manager artifact for uninstall."""
     ledger, destination = _ledger_to_record_in(strategy="service-enable")
@@ -707,6 +741,7 @@ def record_launch_agent(entry: LaunchAgentEntry) -> None:
     write_ledger(ledger, path=destination)
 
 
+@_ledger_lock()
 def remove_launch_agent(*, kind: str, label: str) -> None:
     """Remove a service-manager artifact from all valid install ledgers."""
     for path in (ledger_path(), backfill_ledger_path()):

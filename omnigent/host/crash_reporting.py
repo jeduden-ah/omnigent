@@ -12,6 +12,7 @@ before becoming a host and reports no exit event.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import faulthandler
 import logging
@@ -90,6 +91,9 @@ _disposition_lock = threading.RLock()
 # Serializes the exit drain: a signal arriving during the normal-exit drain
 # waits for it, then drains whatever was logged since.
 _drain_lock = threading.Lock()
+# Held for a short file edit that the host's exit must not cut off halfway.
+exit_blocking_edit = threading.Lock()
+_EDIT_WAIT_TIMEOUT_S = 1.5
 
 
 def install_host_crash_hooks(*, enable_faulthandler: bool = False) -> None:
@@ -356,6 +360,15 @@ def drain_debug_sink() -> None:
         _drain_lock.release()
 
 
+def _hold_off_edits() -> None:
+    """Let a running edit finish, for a bounded time, and keep new ones from starting."""
+    exit_blocking_edit.acquire(timeout=_EDIT_WAIT_TIMEOUT_S)
+
+
+# Runs while daemon threads still do, which the interpreter then stops anywhere.
+atexit.register(_hold_off_edits)
+
+
 def await_signal_exit() -> None:
     """If a stop signal is being handled, block until it ends the process.
 
@@ -410,6 +423,7 @@ def _exit_on_signal(signum: int) -> None:
         _die_by_signal(signum)
     try:
         _run_hangup_callback(signum)
+        _hold_off_edits()
         report_host_exit("signal", exit_code=exit_code, signal=signal.Signals(signum).name)
         drain_debug_sink()
         for handler in logging.getLogger().handlers:

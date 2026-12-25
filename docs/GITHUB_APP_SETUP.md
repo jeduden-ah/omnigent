@@ -208,7 +208,8 @@ with an older host or server the feature stays off.
 The server must sign users in itself, with `OMNIGENT_AUTH_PROVIDER` set to `oidc`
 or `accounts`. With proxy header sign-in the server cannot verify the login the
 host sends, so it refuses the request. It also refuses the tokens it gives to
-runners.
+runners, and a runner cannot use its token to get a login: magic links, invites,
+password changes and device approvals all need a user who signed in.
 
 ### What it writes on the host
 
@@ -225,6 +226,16 @@ access cannot be renewed at the moment, everything stays as it is. A running hos
 checks again every 30 minutes, so connecting or disconnecting GitHub takes effect
 within that time, or at once if you restart the host. After you disconnect, your
 own git credential helpers work again.
+
+If the host gets a new host id or connects to another server, the entry of the
+earlier one is removed, unless a host of the same installation is still running
+with it. If you connect a different GitHub account, the token of the earlier one
+is removed from `hosts.yml`.
+
+`omnigent uninstall` and `omnigent uninstall state --purge` remove the helper and
+the token. If you run the uninstall script without the CLI and it finds a GitHub
+App token but no record of it, it leaves the token and prints the `gh auth logout`
+command that removes it.
 
 ### Limits
 
@@ -246,9 +257,10 @@ own git credential helpers work again.
 - A name or email that Omnigent filled in stays after you disconnect.
 - Two hosts under the same account each keep their own helper, but git uses the
   one that was added last for both.
-- The helper is not installed when `OMNIGENT_WRAPPER_COMMAND` is set, or when the
-  host's Python cannot load Omnigent in isolated mode, for example after
-  `pip install --user`. The host logs a warning, and gh is still signed in.
+- The helper is not installed, and an earlier one is removed, when
+  `OMNIGENT_WRAPPER_COMMAND` is set, or when the host's Python cannot load
+  Omnigent in isolated mode, for example after `pip install --user`. The host logs
+  a warning, and gh is still signed in.
 - Agents that run in the bubblewrap sandbox have no access to your Omnigent
   login, so the credential helper gives them nothing. Agents that run without the
   sandbox can use the token as you, with everything the App is allowed to do.

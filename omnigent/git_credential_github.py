@@ -59,11 +59,12 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
 import yaml
+from filelock import FileLock
 
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
@@ -74,6 +75,7 @@ from omnigent.install_ledger import (
     GIT_CREDENTIAL_HELPER_FORMAT,
     ExternalConfigEntry,
     record_external_config,
+    recorded_external_config,
     sha256_text,
 )
 from omnigent.process_logging import DATA_DIR_ENV_VAR, data_dir
@@ -283,15 +285,93 @@ def _with_helper(config: str, helper: str, host_arguments: list[str]) -> str:
     return f"{config}{separator}{entry}"
 
 
+# Each host holds the lock of its own entry for as long as it runs.
+_entry_locks: dict[Path, FileLock] = {}
+
+
+def _entry_lock(host_arguments: list[str]) -> FileLock:
+    name = sha256_text(shlex.join(host_arguments))[:32]
+    path = data_dir() / "run" / "git-credentials" / f"{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _entry_locks.setdefault(
+        path, FileLock(str(path), timeout=0, mode=0o600, thread_local=False)
+    )
+
+
+def _claim_entry(host_arguments: list[str]) -> None:
+    """Show other hosts of this installation that this one is running."""
+    with contextlib.suppress(OSError):
+        lock = _entry_lock(host_arguments)
+        if not lock.is_locked:
+            lock.acquire()
+
+
+def _is_running(host_arguments: list[str]) -> bool:
+    """Whether a host holds this entry, or that cannot be told."""
+    try:
+        lock = _entry_lock(host_arguments)
+        if lock.is_locked:
+            return True
+        lock.acquire()
+        lock.release()
+    except OSError:
+        return True
+    return False
+
+
+def _without_leftovers(config: str, host_arguments: list[str]) -> str:
+    """*config* minus entries of this installation's hosts that no longer run.
+
+    A new host id or server leaves the earlier identity's entry behind. The data
+    directory tells it from an entry of another installation, which stays.
+    """
+    helper_re = re.compile(
+        rf'^[ \t]*helper[ \t]*=[ \t]*"!(.* -m {re.escape(_HELPER_MODULE)} .*)"[ \t]*$',
+        re.MULTILINE,
+    )
+    own_data_dir = ["--data-dir", str(data_dir().absolute())]
+    for quoted in helper_re.findall(config):
+        try:
+            words = shlex.split(re.sub(r"\\(.)", r"\1", quoted))
+        except ValueError:
+            continue
+        arguments = words[words.index(_HELPER_MODULE) + 1 :]
+        other, rest = arguments[:4], arguments[4:]
+        if rest == own_data_dir and other != host_arguments and not _is_running(other):
+            config = _without_helper(config, other)
+    return config
+
+
 def _edit_global_git_config(edit: Callable[[str], str]) -> None:
-    """Apply *edit* to the operator's global git config.
+    """Apply *edit* to the operator's global git config, if that changes it.
 
     Several ``git config`` calls could be interrupted with the user's helper
     missing, so this makes one atomic replacement under git's own lock.
     """
+    from omnigent.host.crash_reporting import exit_blocking_edit
+
     path = _global_git_config_path()
     if path.exists() and not path.is_file():
         return  # e.g. GIT_CONFIG_GLOBAL=/dev/null
+    try:
+        current, updated = _edited(path, edit)
+    except OSError as exc:
+        _logger.warning("Left %s unchanged: %s", path, exc)
+        return
+    if updated != current:
+        with exit_blocking_edit:
+            _replace_git_config(path, edit)
+
+
+def _edited(path: Path, edit: Callable[[str], str]) -> tuple[bytes, bytes]:
+    """The content of *path* before and after *edit*."""
+    current = path.read_bytes() if path.exists() else b""
+    updated = edit(current.decode("utf-8", "surrogateescape"))
+    return current, updated.encode("utf-8", "surrogateescape")
+
+
+def _replace_git_config(path: Path, edit: Callable[[str], str]) -> None:
+    """Write the edited *path* under git's lock, from what it contains by then."""
     lock = path.with_name(f"{path.name}.lock")
     try:
         lock_fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -301,10 +381,7 @@ def _edit_global_git_config(edit: Callable[[str], str]) -> None:
     holds_lock = True
     try:
         with os.fdopen(lock_fd, "wb") as handle:
-            current = path.read_bytes() if path.exists() else b""
-            updated = edit(current.decode("utf-8", "surrogateescape")).encode(
-                "utf-8", "surrogateescape"
-            )
+            current, updated = _edited(path, edit)
             handle.write(updated)
             handle.flush()
             os.fsync(handle.fileno())
@@ -322,7 +399,10 @@ def _edit_global_git_config(edit: Callable[[str], str]) -> None:
 
 
 def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
-    """The helper's command line, or ``None`` when it would not keep working."""
+    """The helper's command line, or ``None`` when it would not keep working.
+
+    :raises subprocess.TimeoutExpired: When the check took too long to tell.
+    """
     wrapper = (os.environ.get(WRAPPER_COMMAND_ENV) or "").strip()
     if wrapper:
         _logger.warning(
@@ -346,7 +426,7 @@ def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
             timeout=_HELPER_CHECK_TIMEOUT_S,
         )
         problem = done.stderr.strip()[-500:] if done.returncode else None
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         problem = str(exc)
     if problem is not None:
         _logger.warning(
@@ -362,8 +442,8 @@ def _record_for_uninstall(entry: ExternalConfigEntry) -> None:
     """Let ``omnigent uninstall`` find what we wrote into the operator's config."""
     try:
         record_external_config(entry)
-    except OSError as exc:
-        _logger.warning("Could not record %s for uninstall: %s", entry.path, exc)
+    except Exception:  # the setup is worth more than its record
+        _logger.warning("Could not record %s for uninstall", entry.path, exc_info=True)
 
 
 def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
@@ -373,13 +453,19 @@ def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
     them only while ours is there.
     """
     host_arguments = _host_arguments(server_url, host_id)
-    if data.get("connected") is False:
-        _edit_global_git_config(lambda config: _without_helper(config, host_arguments))
+    if not isinstance(data.get("connected"), bool):
         return
-    if data.get("connected") is not True:
+    try:
+        command = _self_hosted_helper_command(host_arguments) if data["connected"] else None
+    except subprocess.TimeoutExpired as exc:
+        _logger.warning("Left the git credential helper as it is: %s", exc)
         return
-    command = _self_hosted_helper_command(host_arguments)
     if command is None:
+        _edit_global_git_config(
+            lambda config: _without_helper(
+                _without_leftovers(config, host_arguments), host_arguments
+            )
+        )
         return
     helper = f"!{shlex.join(command)}"
     _record_for_uninstall(
@@ -389,7 +475,11 @@ def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
             format=GIT_CREDENTIAL_HELPER_FORMAT,
         )
     )
-    _edit_global_git_config(lambda config: _with_helper(config, helper, host_arguments))
+    _edit_global_git_config(
+        lambda config: _with_helper(
+            _without_leftovers(config, host_arguments), helper, host_arguments
+        )
+    )
     for key, value in _commit_identity(data).items():
         if _may_fill_in_identity(key):
             _git_config(key, value)
@@ -452,12 +542,13 @@ def configure_host_git(server_url: str, host_id: str) -> None:
 
     A self-hosted host follows other rules, because its git config is the
     operator's. Without the opt-in (:func:`self_hosted_opt_in`) nothing happens.
-    With it, only a confirmed answer changes anything, only this host's own entry
-    is added or removed, and the author is filled in only where none is set.
+    With it, only a confirmed answer changes anything, only this installation's
+    entries are added or removed, and the author is filled in only where none is set.
     """
     if not _in_sandbox():
         if self_hosted_opt_in():
-            _sync_self_hosted(server_url, host_id, gh=False)
+            with _never_raises():
+                _sync_self_hosted(server_url, host_id, gh=False)
         return
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
@@ -485,12 +576,22 @@ _self_hosted_setup_running = threading.Lock()
 _SETUP_RETRY_DELAYS_S: tuple[float, ...] = (0.0, 1.0, 2.0, 5.0, 10.0, 30.0)
 
 
+@contextlib.contextmanager
+def _never_raises() -> Iterator[None]:
+    """Log a failure of the setup, which must not take the host down."""
+    try:
+        yield
+    except Exception:
+        _logger.warning("GitHub credential setup failed", exc_info=True)
+
+
 def _sync_self_hosted(server_url: str, host_id: str, *, git: bool = True, gh: bool = True) -> bool:
     """Bring a self-hosted host's git and gh config in line with the server's answer.
 
     :returns: ``False`` when the answer was inconclusive and nothing changed.
     """
     with _self_hosted_sync_lock:
+        _claim_entry(_host_arguments(server_url, host_id))
         data = _fetch(server_url, host_id, None)
         if data is None:
             return False
@@ -513,12 +614,11 @@ def start_self_hosted_setup(server_url: str, host_id: str) -> None:
 
     def _setup() -> None:
         try:
-            for delay in _SETUP_RETRY_DELAYS_S:
-                threading.Event().wait(delay)
-                if _sync_self_hosted(server_url, host_id):
-                    return
-        except Exception:  # setup must never take the host down
-            _logger.warning("GitHub credential setup failed", exc_info=True)
+            with _never_raises():
+                for delay in _SETUP_RETRY_DELAYS_S:
+                    threading.Event().wait(delay)
+                    if _sync_self_hosted(server_url, host_id):
+                        return
         finally:
             _self_hosted_setup_running.release()
 
@@ -564,6 +664,8 @@ def _write_gh_hosts(login: str, token: str) -> bool:
     :returns: ``True`` when written; ``False`` on any filesystem error, or when a
         self-hosted host's file was left alone.
     """
+    from omnigent.host.crash_reporting import exit_blocking_edit
+
     # Replace the file a symlink points at, not the link.
     hosts_path = Path(os.path.realpath(_gh_config_dir() / "hosts.yml"))
     self_hosted = self_hosted_opt_in()
@@ -591,6 +693,12 @@ def _write_gh_hosts(login: str, token: str) -> bool:
         # gh auth logout and switch only know the accounts listed under "users".
         users = entry.get("users")
         users = dict(users) if isinstance(users, dict) else {}
+        # The account linked before must not stay signed in with the token we wrote.
+        recorded = recorded_external_config(str(hosts_path), GH_TOKEN_FORMAT)
+        for name, other in list(users.items()):
+            other_token = other.get("oauth_token") if isinstance(other, dict) else None
+            if recorded and sha256_text(str(other_token)) == recorded.block_sha256:
+                del users[name]
         account = users.get(login)
         users[login] = {**(account if isinstance(account, dict) else {}), "oauth_token": token}
         entry["users"] = users
@@ -602,10 +710,11 @@ def _write_gh_hosts(login: str, token: str) -> bool:
         # mkstemp creates the file 0600 (owner-only, umask-independent), so the
         # credential never has a world-readable window; os.replace swaps it in
         # atomically, so a concurrent gh read never sees a partial file.
-        fd, tmp = tempfile.mkstemp(dir=hosts_path.parent, prefix=".hosts.", suffix=".yml")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            yaml.safe_dump(hosts, handle, default_flow_style=False, sort_keys=True)
-        os.replace(tmp, hosts_path)
+        with exit_blocking_edit:  # an exit in between would leave the token behind
+            fd, tmp = tempfile.mkstemp(dir=hosts_path.parent, prefix=".hosts.", suffix=".yml")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                yaml.safe_dump(hosts, handle, default_flow_style=False, sort_keys=True)
+            os.replace(tmp, hosts_path)
     except (OSError, yaml.YAMLError):
         if tmp is not None:
             with contextlib.suppress(OSError):
@@ -647,7 +756,9 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
         if token is None:
             return False
     elif self_hosted_opt_in():
-        token = None  # the owner's login authenticates
+        with _never_raises():
+            return _write_gh_login(_fetch(server_url, host_id, None))
+        return False
     else:
         return False
     return _write_gh_login(_fetch(server_url, host_id, token))

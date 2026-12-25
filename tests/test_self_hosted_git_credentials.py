@@ -41,6 +41,14 @@ _HELPER_KEY = fixtures._HELPER_KEY
 _PERSONAL = fixtures._PERSONAL_HELPER
 _CONNECTED = {"connected": True, "owner": "alice@example.com", "login": "alice", "token": "T"}
 _BOB = {**_CONNECTED, "login": "bob", "token": "ghu_bob"}
+# As gh writes it when the tokens are in the system keyring.
+_KEYRING_LOGIN = """github.com:
+    git_protocol: https
+    users:
+        alice:
+        me: {}
+    user: alice
+"""
 
 
 @pytest.fixture
@@ -403,6 +411,7 @@ def _uninstall(
     *args: str,
     target: str = "cli",
     standalone: bool = False,
+    returncode: int = 0,
 ) -> list[dict[str, Any]]:
     """Run the uninstaller, *standalone* as a user does when the CLI no longer starts."""
     ledger_env = {}
@@ -432,7 +441,7 @@ def _uninstall(
     )
     if ledger_env:
         os.unlink(ledger_env["OMNIGENT_UNINSTALL_LEDGER_MANIFEST"])
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == returncode, done.stdout + done.stderr
     return json.loads(done.stdout)["actions"]
 
 
@@ -763,6 +772,77 @@ def test_uninstall_warns_about_a_host_that_may_still_run(
         "run the uninstall again",
     ):
         assert part in warning["detail"]
+
+
+@pytest.mark.parametrize("sign", ["failed removal", "note", "ledger"])
+def test_uninstall_warns_when_this_run_removed_nothing(
+    opted_in_host: fixtures._SelfHostedHost, sign: str
+) -> None:
+    opted_in_host.start()
+    data_dir = opted_in_host.home / "data"
+    if sign != "note":
+        for note in data_dir.rglob("*.gh-logins"):
+            note.unlink()
+    if sign != "ledger":
+        for ledger in data_dir.glob("install_ledger*.json"):
+            ledger.unlink()
+    opted_in_host.gh_hosts.unlink()
+    if sign == "failed removal":
+        opted_in_host.gitconfig.with_name("gitconfig.lock").write_text("another git process")
+    else:
+        opted_in_host.gitconfig.unlink()
+    record = HostDaemonRecord(
+        pid=os.getpid(),
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=None,
+        started_at=0,
+    )
+    write_daemon_record(record, base_dir=data_dir)
+    _standalone_install(opted_in_host)
+    failed = sign == "failed removal"
+    actions = _uninstall(opted_in_host, "--yes", standalone=True, returncode=int(failed))
+    assert [a["status"] for a in actions if a["artifact"] == "git_credential_helper"] == (
+        ["failed"] if failed else []
+    )
+    assert len(_host_warnings(actions)) == 1
+
+
+@pytest.mark.parametrize(
+    ("unit", "command"),
+    [
+        ("xdg/systemd/user/omnigent-host.service", "systemctl --user disable --now"),
+        ("Library/LaunchAgents/ai.omnigent.host.plist", "launchctl bootout"),
+    ],
+)
+def test_uninstall_reports_a_host_service_it_leaves_behind(
+    opted_in_host: fixtures._SelfHostedHost, unit: str, command: str
+) -> None:
+    _standalone_install(opted_in_host)
+    path = opted_in_host.home / unit
+    path.parent.mkdir(parents=True)
+    path.write_text("unit")
+    actions = _uninstall(opted_in_host, "--yes", standalone=True)
+    [report] = [a for a in actions if a["artifact"] == "launch_agent"]
+    assert (report["path"], report["status"]) == (str(path), "reported")
+    assert command in report["detail"]
+    assert f"rm '{path}'" in report["detail"]
+    assert path.read_text() == "unit"
+    actions = _uninstall(opted_in_host, "--yes", "--purge", target="state", standalone=True)
+    assert not [a for a in actions if a["artifact"] == "launch_agent"]
+
+
+def test_uninstall_keeps_accounts_whose_token_is_in_the_keyring(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_text(_KEYRING_LOGIN)
+    opted_in_host.start()
+    _uninstall(opted_in_host, "--yes")
+    github = _hosts_yml(opted_in_host)["github.com"]
+    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
+    assert set(github["users"]) == {"alice", "me"}
 
 
 def test_uninstall_does_not_warn_when_there_is_nothing_of_ours_to_remove(
@@ -1101,6 +1181,128 @@ def test_disconnecting_leaves_gh_signed_in_as_another_account(
     assert left["ghe.example.com"] == {"oauth_token": "work"}
     assert (left["github.com"]["user"], left["github.com"]["oauth_token"]) == (login, token)
     assert left["github.com"]["users"] == {login: {"oauth_token": token}}
+
+
+@pytest.mark.parametrize("entry", [None, {}])
+@pytest.mark.parametrize("active", ["me", "alice"])
+def test_signing_out_keeps_an_account_whose_token_is_in_the_keyring(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    entry: dict[str, Any] | None,
+    active: str,
+) -> None:
+    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
+    hosts = _hosts_yml(opted_in_host)
+    github = hosts["github.com"]
+    github["users"]["me"] = entry
+    github["git_protocol"] = "ssh"
+    if active == "me":  # as after gh auth switch
+        github["user"] = "me"
+        del github["oauth_token"]
+    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
+    answers[_HOST] = {"connected": False}
+    h.configure_host_gh("http://srv", _HOST)
+    assert _hosts_yml(opted_in_host) == {
+        "github.com": {"user": "me", "git_protocol": "ssh", "users": {"me": entry}}
+    }
+
+
+@pytest.mark.parametrize("disconnects", [False, True])
+def test_signing_out_keeps_the_users_own_keyring_login_to_the_same_account(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    disconnects: bool,
+) -> None:
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_text(_KEYRING_LOGIN)
+    for _ in range(2):  # the refresher finds the token of the first run there
+        _sign_in_from_a_host_that_has_stopped(
+            "http://srv", _OTHER_HOST, opted_in_host.home / "data"
+        )
+    assert opted_in_host.gh_token() == "ghu_alice"
+    answers[_HOST] = {"connected": False} if disconnects else _BOB
+    h.configure_host_gh("http://srv", _HOST)
+    github = _hosts_yml(opted_in_host)["github.com"]
+    assert not github["users"]["alice"]
+    assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
+    assert set(github["users"]) == {"alice", "me"} | (set() if disconnects else {"bob"})
+    assert github["user"] == ("alice" if disconnects else "bob")
+    assert github.get("oauth_token") == (None if disconnects else "ghu_bob")
+
+
+def test_signing_in_keeps_a_keyring_login_that_is_not_listed_under_users(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_text("github.com:\n    user: me\n    git_protocol: https\n")
+    opted_in_host.start()
+    assert set(_hosts_yml(opted_in_host)["github.com"]["users"]) == {"alice", "me"}
+
+
+_TRY_LOCK = """
+import sys
+from filelock import FileLock
+try:
+    FileLock(sys.argv[1], timeout=0).acquire()
+except OSError:
+    print("held")
+"""
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_host_that_starts_during_a_sign_out_waits_for_it(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+    connected: bool,
+) -> None:
+    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
+    lock = h._entry_lock_path(h._host_arguments("http://srv", _OTHER_HOST))
+
+    def tried_by_another_process() -> str:
+        command = [sys.executable, "-c", _TRY_LOCK, str(lock)]
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+
+    seen = []
+    edit, delete = h._edit_gh_hosts, h._delete_notes
+
+    def edit_gh_hosts(*args: Any, **kwargs: Any) -> bool:
+        seen.append(tried_by_another_process())
+        return edit(*args, **kwargs)
+
+    def delete_notes(notes: Any) -> None:
+        seen.append(tried_by_another_process())
+        delete(notes)
+
+    monkeypatch.setattr(h, "_edit_gh_hosts", edit_gh_hosts)
+    monkeypatch.setattr(h, "_delete_notes", delete_notes)
+    answers[_HOST] = _BOB if connected else {"connected": False}
+    h.configure_host_gh("http://srv", _HOST)
+    assert seen == ["held", "held"]
+    assert tried_by_another_process() == ""
+
+
+_HOLD_LOCK_BRIEFLY = """
+import sys, time
+from filelock import FileLock
+with FileLock(sys.argv[1]):
+    print("held", flush=True)
+    time.sleep(0.5)
+"""
+
+
+def test_starting_host_claims_an_entry_that_is_briefly_locked(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    arguments = h._host_arguments("http://srv", _HOST)
+    path = h._entry_lock_path(arguments)
+    path.parent.mkdir(parents=True)
+    command = [sys.executable, "-c", _HOLD_LOCK_BRIEFLY, str(path)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as other:
+        assert other.stdout is not None
+        assert other.stdout.readline() == b"held\n"
+        h._claim_entry(arguments)
+    assert h._entry_lock(path).is_locked
 
 
 def test_disconnecting_does_not_touch_a_gh_file_without_our_tokens(

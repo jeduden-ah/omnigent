@@ -140,9 +140,73 @@ def _crash_clipboard(recorder: Recorder, _tmp_path: Path) -> None:
     assert _pipe([recorder.path], "traceback")
 
 
+def _crash_browser(recorder: Recorder, _tmp_path: Path) -> None:
+    """``webbrowser`` starts the browser with this process's environment."""
+    from omnigent import crash_handler
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(crash_handler.webbrowser, "open", lambda *_, **__: recorder.run() or True)
+        assert crash_handler._open_browser("https://example.com")
+
+
+def _cli_version(recorder: Recorder, _tmp_path: Path) -> None:
+    from omnigent.onboarding.harness_install import (
+        _harness_cli_version_string,
+        harness_install_spec,
+    )
+
+    spec = harness_install_spec("openai")
+    assert spec is not None
+    _harness_cli_version_string(spec, recorder.path)
+
+
+def _installer(recorder: Recorder, _tmp_path: Path) -> None:
+    from omnigent.onboarding.harness_install import _run_installer
+
+    assert _run_installer([recorder.path], timeout=20)[0] == 0
+
+
+def _logout(recorder: Recorder, _tmp_path: Path) -> None:
+    from omnigent.onboarding import harness_install
+
+    recorder.install("codex")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(harness_install, "harness_cli_logged_in", lambda _: False)
+        assert harness_install.harness_logout("openai")
+
+
+def _login(*, piped: bool) -> Callable[[Recorder, Path], None]:
+    """A login with piped input opens the terminal itself, in a second code path."""
+
+    def login(recorder: Recorder, _tmp_path: Path) -> None:
+        from omnigent.onboarding import harness_install
+
+        recorder.install("codex")
+        real_open = os.open
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(harness_install, "harness_cli_logged_in", lambda _: False)
+            patch.setattr(sys, "stdin", Mock(isatty=lambda: not piped))
+            patch.setattr(
+                os,
+                "open",
+                lambda path, *rest, **kw: real_open(
+                    os.devnull if path == "/dev/tty" else path, *rest, **kw
+                ),
+            )
+            harness_install.harness_login("openai")
+
+    return login
+
+
 @pytest.mark.parametrize(
     "child",
     [
+        pytest.param(_crash_browser, id="crash-browser"),
+        pytest.param(_cli_version, id="cli-version"),
+        pytest.param(_installer, id="installer"),
+        pytest.param(_login(piped=False), id="login"),
+        pytest.param(_login(piped=True), id="login-piped"),
+        pytest.param(_logout, id="logout"),
         pytest.param(_login_status, id="login-status"),
         pytest.param(_upgrade_with("uv tool upgrade omnigent"), id="upgrade-uv-tool"),
         pytest.param(_upgrade_with("pip install -U omnigent"), id="upgrade-pip"),
@@ -281,14 +345,20 @@ def test_only_a_local_host_daemon_receives_the_key(
 
 def test_sibling_pane_starts_with_the_key(key_name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The new pane becomes a whole ``omnigent`` command, which may start the local server."""
-    started: list[str | None] = []
+    started: list[tuple[str | None, str | None]] = []
     monkeypatch.setattr(
         "omnigent.repl._tmux_pane.read_pane_option", lambda *_: '["omnigent", "run"]'
     )
-    monkeypatch.setattr(os, "execvp", lambda *_: started.append(os.environ.get(key_name)))
+    monkeypatch.setattr(
+        os,
+        "execvpe",
+        lambda _file, _args, env: started.append((env.get(key_name), os.environ.get(key_name))),
+    )
+    # Guard: never replace the test process, whichever variant the code calls.
+    monkeypatch.setattr(os, "execvp", lambda *_: pytest.fail("the key is in os.environ"))
     result = CliRunner().invoke(cli_module.cli, ["pane-picker", "--parent-pane", "%0"])
     assert result.exit_code == 0, result.output
-    assert started == [KEY]
+    assert started == [(KEY, None)]
 
 
 def test_foreground_server_reads_the_key_and_its_children_do_not_get_it(

@@ -29,7 +29,7 @@ from urllib.parse import quote, unquote, urlsplit
 import click
 import httpx
 
-from omnigent.onboarding.sandboxes.base import SandboxHostLauncher
+from omnigent.onboarding.sandboxes.base import SandboxHostLauncher, without_server_secrets
 from omnigent.onboarding.sandboxes.types import RepoWorkspace, SandboxCapabilities
 
 API_TOKEN_ENV_VAR: str = "GENSEE_CONTROLLER_API_TOKEN"
@@ -187,13 +187,14 @@ class GenseeSandboxLauncher(SandboxHostLauncher):
 
         allocation_id = _allocation_id(sandbox_id)
         secret_id = f"secret-{secrets.token_hex(16)}"
-        missing_env = [name for name in self.env if name not in os.environ]
+        env_names = without_server_secrets(self.env)
+        missing_env = [name for name in env_names if name not in os.environ]
         if missing_env:
             names = ", ".join(missing_env)
             raise GenseeControlError(
                 f"configured Gensee environment variables are not set: {names}"
             )
-        environment = {name: os.environ[name] for name in self.env}
+        environment = {name: os.environ[name] for name in env_names}
         self._secret_values.update((token, *environment.values()))
         self._request(
             "POST",

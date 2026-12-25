@@ -82,10 +82,22 @@ Vault stops the server at startup until you remove it or set
 
 **What the key protects.** A stolen database or database backup does not reveal the
 logins. Someone who controls the server can read the key and decrypt them. Omnigent
-does not pass the key on to runners, agents or their tools. On a machine that runs
-both the server and agents, an agent without a sandbox runs as the same user and can
-still read the server's environment from the operating system, so run the server
-separately if you do not trust the agents.
+does not put the key in the environment of runners, agents or their tools, and it
+ignores or refuses the key when a sandbox's `env` setting names it.
+
+An agent without a sandbox can still find it. It runs as the same user as Omnigent, and
+the operating system shows that user the environment each process was started with (on
+Linux, in `/proc/<pid>/environ`). This applies to every Omnigent process that was
+started with the key: the server, and also a host or an `omnigent` command started from
+a shell that exports it, on any machine. So give the key only to the server process, do
+not export it in a shell profile or on host machines, and run the server on a separate
+machine if you do not trust the agents.
+
+`omnigent host enable` without a remote server also runs the server, so it saves the
+key in plain text in the service file: `~/.config/systemd/user/omnigent-host.service`
+on Linux, `~/Library/LaunchAgents/ai.omnigent.host.plist` on macOS. Only your user can
+read the file, but keep it out of backups that also hold the database. Run the command
+again after you change the key.
 
 **If the key is wrong or changed**, GitHub access stops working for every user at
 once, as if they had all disconnected, and the server log shows

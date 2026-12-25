@@ -34,6 +34,7 @@ from omnigent.onboarding.sandboxes.base import (
     RemoteProcess,
     host_image_wheel_install_command,
     supervise_host_command,
+    without_server_secrets,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
@@ -711,7 +712,7 @@ class BlaxelSandboxLauncher(ExecModelHostLauncher):
                 if name.strip()
             ]
         resolved: list[dict[str, str]] = []
-        for name in names:
+        for name in without_server_secrets(names):
             if name in _CONTROL_CREDENTIAL_ENV_VARS:
                 raise click.ClickException(
                     f"sandbox env passthrough must not inject Blaxel control credential {name}; "

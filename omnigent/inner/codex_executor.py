@@ -72,6 +72,7 @@ from omnigent.models.codex_model_vocabulary import (
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
 from omnigent.native import _native_forwarder_health as native_forwarder_health
+from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
@@ -2127,7 +2128,7 @@ def _probe_codex_model_catalog(
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "CODEX_HOME": str(source_home)},
+            env={**strip_runner_auth_secrets(os.environ), "CODEX_HOME": str(source_home)},
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:

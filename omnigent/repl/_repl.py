@@ -81,6 +81,7 @@ from omnigent.remote_launch import (
     no_online_runner_message,
     resolve_remote_launch_host,
 )
+from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.session_host import set_session_host
 from omnigent.spec.types import SkillSpec
 
@@ -9147,6 +9148,8 @@ async def _run_bang_command(
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.DEVNULL,
             cwd=cwd or os.getcwd(),
+            # The output goes to the model.
+            env=strip_runner_auth_secrets(os.environ),
         )
     except OSError as exc:
         host.output(

@@ -67,6 +67,7 @@ from omnigent.host.identity import (
 from omnigent.onboarding.sandboxes.base import (
     SandboxGoneError,
     SandboxHostLauncher,
+    without_server_secrets,
 )
 from omnigent.onboarding.sandboxes.types import RepoWorkspace, SandboxCapabilities
 
@@ -658,7 +659,7 @@ class LambdaMicroVMSandboxLauncher(SandboxHostLauncher):
                 if name.strip()
             ]
         resolved: dict[str, str] = {}
-        for name in names:
+        for name in without_server_secrets(names):
             if name in _RESERVED_ENV_NAMES:
                 raise click.ClickException(
                     f"sandbox env passthrough names '{name}', which is reserved for "

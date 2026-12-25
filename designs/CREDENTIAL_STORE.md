@@ -145,12 +145,15 @@ and elsewhere, from any copy of the database. There is no log of decrypts and no
 to revoke the key short of changing it. With KMS or Vault, such an attacker can only
 call `Decrypt` while the server's access lasts.
 
-**Only the server gets it.** `SERVER_SECRET_ENV_VARS` in `omnigent/runner/identity.py`
+**Only the server needs it.** `SERVER_SECRET_ENV_VARS` in `omnigent/runner/identity.py`
 names the variable. Whoever starts a runner removes it, a host removes it from its own
-environment once the local server is running, and no passthrough setting can admit it
-to an agent. This does not stop an unsandboxed agent on the server's own machine: it
-runs as the same user and can read the server's environment through the operating
-system (`/proc/<pid>/environ` on Linux).
+environment once the local server is running, sandbox launchers do not inject it, and no
+passthrough setting can admit it to an agent. These steps clean the environment that
+children inherit. They do not hide the key from an unsandboxed agent that runs as the
+same user: `/proc/<pid>/environ` on Linux keeps showing the environment a process was
+started with, also after the process removed the variable. That applies to the server,
+and to any host or CLI process started with the key, including a host on a separate
+machine. For a local host installed as a service, the key is also in the service file.
 
 What it still protects against:
 

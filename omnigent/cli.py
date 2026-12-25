@@ -11331,6 +11331,15 @@ def host_enable(
 
     click.echo(f"Enabled the Omnigent host user service for {_host_display_url(target)}.")
     click.echo(f"Service definition: {_display_path(service.path)}")
+    from omnigent.runner.identity import SERVER_SECRET_ENV_VARS
+
+    for name in sorted(SERVER_SECRET_ENV_VARS & environment.keys()):
+        click.echo(
+            f"Warning: {name} is saved in plain text in {_display_path(service.path)}, "
+            "because the local server needs it. Only your user account can read the file, "
+            "but so can anyone who gets a backup of it.",
+            err=True,
+        )
     if service.log_path is not None:
         click.echo(f"Service output: {_display_path(service.log_path)}")
 
@@ -12269,7 +12278,9 @@ def slack(ctx: click.Context, background: bool) -> None:
     # comes from the inherited environment only (no .env loading — matches
     # `omni server`), so the child inherits our cwd; nothing to special-case.
     click.echo("Starting the Omnigent Slack bot (foreground). Press Ctrl-C to stop.")
-    result = subprocess.run(_slack_argv(), env=os.environ.copy(), check=False)
+    from omnigent.runner.identity import strip_server_secrets
+
+    result = subprocess.run(_slack_argv(), env=strip_server_secrets(os.environ), check=False)
     raise SystemExit(result.returncode)
 
 
@@ -12286,7 +12297,9 @@ def _start_slack_background() -> None:
         click.echo(f"Slack bot already running (pid {existing.pid}).")
         click.echo(f"Logs: {_display_path(Path(existing.log_path))}")
         return
-    record = daemon.start(_slack_argv(), os.environ.copy())
+    from omnigent.runner.identity import strip_server_secrets
+
+    record = daemon.start(_slack_argv(), strip_server_secrets(os.environ))
     # A detached daemon that dies on startup (missing tokens, bad server URL)
     # leaves nothing on the terminal — confirm it survives a short grace and
     # surface the log tail if it didn't, instead of falsely reporting success.

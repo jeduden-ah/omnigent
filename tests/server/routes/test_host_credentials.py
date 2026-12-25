@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.github_app_fixtures import make_config
+from tests.server.test_accounts import _build_accounts_app
 
 
 class SecretBox:  # test double for the KMS SecretCipher: key- and context-bound
@@ -358,3 +360,45 @@ def test_scoped_token_is_refused_like_an_unknown_host(
         signed_in_server.credential(_SELF_HOSTED, scoped),
         signed_in_server.credential(_UNKNOWN, owner),
     )
+
+
+@pytest.fixture
+def accounts_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    """The accounts-mode app, whose middleware resolves the user before any route runs."""
+    app = _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
+    client = next(app)
+    try:
+        db_url = f"sqlite:///{tmp_path}/test.db"
+        HostStore(db_url).upsert_on_connect(_SELF_HOSTED, "workstation", "admin")
+        connections = GithubConnectionStore(db_url, SecretBox("enc-secret"))
+        connections.upsert(
+            "admin",
+            github_login="octocat",
+            github_user_id=1,
+            tokens=GitHubTokenSet("ghu_admin", "ghr_x", None, None, "repo"),
+        )
+        client.app.state.github_store = connections  # type: ignore[attr-defined]
+        yield client
+    finally:
+        app.close()
+
+
+def test_accounts_mode_takes_the_bearer_login_and_not_the_cookie(
+    accounts_client: TestClient,
+) -> None:
+    path = f"/v1/hosts/{_SELF_HOSTED}/credentials/github"
+    login = accounts_client.post(
+        "/auth/login", json={"username": "admin", "password": "admin-pw-12345"}
+    )
+    cookies = dict(accounts_client.cookies)
+    accounts_client.cookies.clear()
+    bearer = {"Authorization": f"Bearer {login.json()['token']}"}
+    resp = accounts_client.get(path, headers=bearer)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["token"] == "ghu_admin"
+
+    accounts_client.cookies.update(cookies)
+    assert accounts_client.get("/v1/hosts").status_code == 200
+    assert accounts_client.get(path).status_code == 401
+    bad_bearer = {"Authorization": "Bearer not-a-login"}
+    assert accounts_client.get(path, headers=bad_bearer).status_code == 401

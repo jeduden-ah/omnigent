@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -807,3 +808,124 @@ def test_managed_sandbox_git_config_is_taken_over_and_cleared_whole(
     answer["connected"] = False
     h.configure_host_git("http://srv", "host1")
     assert self_hosted_host.global_config() == identity
+
+
+def test_self_hosted_startup_never_leaves_the_users_helper_out_of_git_config(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    """A host killed after any one git command still leaves the user's helper in place."""
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, _PERSONAL_HELPER)
+    wrapper_dir = self_hosted_host.home / "wrapper"
+    snapshots = self_hosted_host.home / "snapshots"
+    wrapper_dir.mkdir()
+    snapshots.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        f'#!/bin/sh\n"{shutil.which("git")}" "$@"\nstatus=$?\n'
+        f"cp '{self_hosted_host.gitconfig}' \"$(mktemp '{snapshots}/XXXXXX')\"\nexit $status\n"
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(wrapper_dir), prepend=os.pathsep)
+
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "personal"
+
+    taken = list(snapshots.iterdir())
+    assert taken
+    for snapshot in taken:
+        helpers = self_hosted_host.git(
+            "config", "--file", str(snapshot), "--get-all", _HELPER_KEY
+        ).stdout.splitlines()
+        assert _PERSONAL_HELPER in helpers
+
+
+@pytest.mark.parametrize("obstacle", ["replace-fails", "locked"])
+def test_self_hosted_startup_survives_a_git_config_it_cannot_write(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost, obstacle: str
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    gitconfig = self_hosted_host.gitconfig
+    lock = gitconfig.with_name("gitconfig.lock")  # the lock file git itself uses
+    original = (
+        "[user]\n\tname = Someone\n\temail = someone@example.com\n"
+        '[credential "https://github.com"]\n\thelper = store\n'
+    )
+    gitconfig.write_text(original)
+    real_replace = os.replace
+
+    def replace(source: str | Path, target: str | Path) -> None:
+        if Path(target) == gitconfig:
+            raise OSError("disk full")
+        real_replace(source, target)
+
+    with monkeypatch.context() as patched:
+        if obstacle == "locked":
+            lock.write_text("someone else's edit")
+        else:
+            patched.setattr(os, "replace", replace)
+        self_hosted_host.start()
+    assert gitconfig.read_text() == original
+    assert lock.exists() == (obstacle == "locked")
+
+    lock.unlink(missing_ok=True)
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+
+
+def test_self_hosted_edits_leave_the_rest_of_the_git_config_byte_for_byte(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    # A dotfiles checkout, with a later section that clears every earlier helper.
+    dotfile = self_hosted_host.home / "dotfiles" / "gitconfig"
+    dotfile.parent.mkdir()
+    original = (
+        "# mine\n[user]\n\tname = Someone ; me\n\temail = someone@example.com\n"
+        '[credential "https://github.com"]\n\thelper = store # keep\n'
+        "[credential]\n\thelper =\n\thelper = cache\n"
+    )
+    dotfile.write_text(original)
+    dotfile.chmod(0o600)
+    self_hosted_host.gitconfig.symlink_to(dotfile)
+
+    self_hosted_host.start()
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    assert self_hosted_host.gitconfig.is_symlink()
+    assert dotfile.stat().st_mode & 0o777 == 0o600
+    assert dotfile.read_text().count("omnigent.git_credential_github") == 1
+
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    assert self_hosted_host.gitconfig.is_symlink()
+    assert dotfile.read_text() == original
+
+
+def test_self_hosted_disconnect_keeps_a_helper_added_while_connected(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, _PERSONAL_HELPER)
+
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    helpers = self_hosted_host.git("config", "--global", "--get-all", _HELPER_KEY).stdout
+    assert helpers.splitlines() == [_PERSONAL_HELPER]
+
+
+def test_self_hosted_startup_sees_a_git_identity_set_in_an_included_file(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    included = self_hosted_host.home / "identity"
+    included.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n")
+    self_hosted_host.git("config", "--global", "include.path", str(included))
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    assert not [line for line in self_hosted_host.global_config() if line.startswith("user.")]

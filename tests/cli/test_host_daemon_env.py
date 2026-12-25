@@ -532,6 +532,17 @@ def test_runner_env_preserves_idle_timeout_knobs() -> None:
     assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
 
 
+@pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
+def test_git_credential_opt_in_reaches_the_daemon_that_acts_on_it(
+    monkeypatch: pytest.MonkeyPatch,
+    server_url: str | None,
+) -> None:
+    """A background or service host sees the opt-in its operator set for the CLI."""
+    monkeypatch.setenv("OMNIGENT_HOST_GIT_CREDENTIALS", "1")
+    env = _build_host_daemon_env(server_url=server_url)
+    assert env.get("OMNIGENT_HOST_GIT_CREDENTIALS") == "1"
+
+
 _TELEMETRY_OPTOUTS = [
     ("CI", "true"),
     ("CI", ""),

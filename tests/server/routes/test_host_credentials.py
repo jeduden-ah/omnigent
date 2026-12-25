@@ -16,14 +16,21 @@ from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.github_app import GitHubTokenSet
 from omnigent.server.oidc import OIDCConfig
+from omnigent.server.routes.device_auth import (
+    LOGIN_GRANT_CLIENT_ID,
+    hash_secret,
+    mint_delegated_token,
+)
 from omnigent.server.routes.host_credentials import create_host_credentials_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.github_app_fixtures import make_config
 
 
@@ -153,6 +160,7 @@ _OTHER_USER = "bob@example.com"
 _SELF_HOSTED = "11111111111111111111111111111111"
 _MANAGED = "22222222222222222222222222222222"
 _UNKNOWN = "33333333333333333333333333333333"
+_COOKIE_SECRET = b"s" * 32
 
 
 @dataclass
@@ -162,6 +170,23 @@ class _SignedInServer:
     client: TestClient
     auth: UnifiedAuthProvider
     hosts: HostStore
+    grants: DeviceGrantStore
+
+    def redeem_grant(self, client_id: str) -> str:
+        """Exchange a stored grant of _OWNER for an access token, as its client does."""
+        refresh_token = f"refresh-{client_id}"
+        self.grants.create_redeemed_grant(
+            f"grant-{client_id}",
+            user_id=_OWNER,
+            client_id=client_id,
+            refresh_token_hash=hash_secret(refresh_token, _COOKIE_SECRET),
+            created_at=now_epoch(),
+        )
+        response = self.client.post(
+            "/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh_token}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["access_token"]
 
     def login(self, user_id: str) -> str:
         token = self.auth.mint_runner_token(user_id, 3600)
@@ -187,7 +212,7 @@ def signed_in_server(db_uri: str, tmp_path: Path) -> _SignedInServer:
             client_id="cid",
             client_secret="",
             redirect_uri="https://omnigent.example.com/auth/callback",
-            cookie_secret=b"s" * 32,
+            cookie_secret=_COOKIE_SECRET,
             scopes="openid email",
             session_ttl_hours=8,
             logout_redirect_uri=None,
@@ -227,11 +252,12 @@ def signed_in_server(db_uri: str, tmp_path: Path) -> _SignedInServer:
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         host_store=hosts,
+        permission_store=SqlAlchemyPermissionStore(db_uri),
         auth_provider=auth,
         github_config=make_config(),
         github_store=connections,
     )
-    return _SignedInServer(TestClient(app), auth, hosts)
+    return _SignedInServer(TestClient(app), auth, hosts, DeviceGrantStore(db_uri))
 
 
 def _assert_same_refusal(actual: httpx.Response, expected: httpx.Response) -> None:
@@ -301,3 +327,34 @@ def test_browser_session_cookie_does_not_get_a_credential(
     assert signed_in_server.credential(_SELF_HOSTED, cookie).status_code == 401
     bad_bearer = {**cookie, "Authorization": "Bearer not-a-login"}
     assert signed_in_server.credential(_SELF_HOSTED, bad_bearer).status_code == 401
+
+
+def test_renewed_omnigent_login_gets_the_owner_credential(
+    signed_in_server: _SignedInServer,
+) -> None:
+    # An unattended host renews its login from the grant `omnigent login` stored.
+    renewed = signed_in_server.redeem_grant(LOGIN_GRANT_CLIENT_ID)
+    resp = signed_in_server.credential(_SELF_HOSTED, {"Authorization": f"Bearer {renewed}"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["token"] == "ghu_owner"
+
+
+@pytest.mark.parametrize("grant", ["device", "client-credentials"])
+def test_scoped_token_is_refused_like_an_unknown_host(
+    signed_in_server: _SignedInServer, grant: str
+) -> None:
+    owner = signed_in_server.bearer(_OWNER)
+    assert signed_in_server.credential(_SELF_HOSTED, owner).status_code == 200
+    if grant == "device":
+        token = signed_in_server.redeem_grant("third-party")
+    else:
+        token = mint_delegated_token(
+            _OWNER, _COOKIE_SECRET, 600, "oidc", grant_id=None, client_id="machine", jti="jti-1"
+        )
+    scoped = {"Authorization": f"Bearer {token}"}
+    # The token is good for the other host routes, so only this route's rule refuses it.
+    assert signed_in_server.client.get("/v1/hosts", headers=scoped).status_code == 200
+    _assert_same_refusal(
+        signed_in_server.credential(_SELF_HOSTED, scoped),
+        signed_in_server.credential(_UNKNOWN, owner),
+    )

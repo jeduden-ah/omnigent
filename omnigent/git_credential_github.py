@@ -288,48 +288,30 @@ def _with_helper(config: str, helper: str, host_arguments: list[str]) -> str:
 _entry_locks: dict[Path, FileLock] = {}
 
 
-def _entry_lock(host_arguments: list[str]) -> FileLock:
+def _entry_lock_path(host_arguments: list[str]) -> Path:
     name = sha256_text(shlex.join(host_arguments))[:32]
-    path = data_dir() / "run" / "git-credentials" / f"{name}.lock"
+    return data_dir() / "run" / "git-credentials" / f"{name}.lock"
+
+
+def _entry_lock(path: Path) -> FileLock:
     path.parent.mkdir(parents=True, exist_ok=True)
     return _entry_locks.setdefault(
         path, FileLock(str(path), timeout=0, mode=0o600, thread_local=False)
     )
 
 
-def _gh_logins_file(host_arguments: list[str]) -> Path:
-    """Where a host notes the GitHub accounts it signs gh in to. Tokens do not go there."""
-    return Path(_entry_lock(host_arguments).lock_file).with_suffix(".gh-logins")
-
-
-def _noted_gh_logins(host_arguments: list[str]) -> set[str]:
-    try:
-        return set(_gh_logins_file(host_arguments).read_text(encoding="utf-8").splitlines())
-    except (OSError, ValueError):
-        return set()
-
-
-def _note_gh_logins(host_arguments: list[str], logins: set[str]) -> None:
-    if logins == _noted_gh_logins(host_arguments):
-        return
-    try:
-        _gh_logins_file(host_arguments).write_text("\n".join(sorted(logins)), encoding="utf-8")
-    except OSError as exc:
-        _logger.warning("Could not note which GitHub account gh is signed in to: %s", exc)
-
-
 def _claim_entry(host_arguments: list[str]) -> None:
     """Show other hosts of this installation that this one is running."""
     with contextlib.suppress(OSError):
-        lock = _entry_lock(host_arguments)
+        lock = _entry_lock(_entry_lock_path(host_arguments))
         if not lock.is_locked:
             lock.acquire()
 
 
-def _is_running(host_arguments: list[str]) -> bool:
-    """Whether a host holds this entry, or that cannot be told."""
+def _is_running(lock_path: Path) -> bool:
+    """Whether a host holds the lock of its entry, or that cannot be told."""
     try:
-        lock = _entry_lock(host_arguments)
+        lock = _entry_lock(lock_path)
         if lock.is_locked:
             return True
         lock.acquire()
@@ -337,6 +319,52 @@ def _is_running(host_arguments: list[str]) -> bool:
     except OSError:
         return True
     return False
+
+
+def _gh_logins_note(host_arguments: list[str]) -> Path:
+    """Where a host notes the GitHub accounts it signs gh in to. Tokens do not go there."""
+    return _entry_lock_path(host_arguments).with_suffix(".gh-logins")
+
+
+def _noted_gh_logins(note: Path) -> set[str]:
+    try:
+        return set(note.read_text(encoding="utf-8").splitlines())
+    except (OSError, ValueError):
+        return set()
+
+
+def _note_gh_logins(note: Path, logins: set[str]) -> bool:
+    """Write *logins* to *note*; ``False`` when that failed."""
+    if logins == _noted_gh_logins(note):
+        return True
+    try:
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text("\n".join(sorted(logins)), encoding="utf-8")
+    except OSError as exc:
+        _logger.warning("Could not note which GitHub account gh is signed in to: %s", exc)
+        return False
+    return True
+
+
+def _start_gh_login(host_arguments: list[str], login: str) -> set[str]:
+    """Note *login* for this host, and take over the notes of hosts that no longer run.
+
+    :returns: The accounts to sign out: noted there, and used by no running host.
+    """
+    own = _gh_logins_note(host_arguments)
+    earlier, in_use = _noted_gh_logins(own), {login}
+    stopped = []
+    for note in set(own.parent.glob("*.gh-logins")) - {own}:
+        if _is_running(note.with_suffix(".lock")):
+            in_use |= _noted_gh_logins(note)
+        else:
+            earlier |= _noted_gh_logins(note)
+            stopped.append(note)
+    if _note_gh_logins(own, earlier | {login}):
+        for note in stopped:
+            with contextlib.suppress(OSError):
+                note.unlink()
+    return earlier - in_use
 
 
 def _without_leftovers(config: str, host_arguments: list[str]) -> str:
@@ -357,7 +385,11 @@ def _without_leftovers(config: str, host_arguments: list[str]) -> str:
             continue
         arguments = words[words.index(_HELPER_MODULE) + 1 :]
         other, rest = arguments[:4], arguments[4:]
-        if rest == own_data_dir and other != host_arguments and not _is_running(other):
+        if (
+            rest == own_data_dir
+            and other != host_arguments
+            and not _is_running(_entry_lock_path(other))
+        ):
             config = _without_helper(config, other)
     return config
 
@@ -696,6 +728,28 @@ def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = N
 
     # Replace the file a symlink points at, not the link.
     hosts_path = Path(os.path.realpath(_gh_config_dir() / "hosts.yml"))
+    earlier_logins = None
+    if host_arguments is not None:
+        # Before the file is read, because this can wait for another process, and before
+        # the token is written, so that a stop in between leaves nothing unrecorded.
+        _record_for_uninstall(
+            ExternalConfigEntry(path=str(hosts_path), marker="github.com", format=GH_TOKEN_FORMAT)
+        )
+        earlier_logins = _start_gh_login(host_arguments, login)
+    with exit_blocking_edit:  # an exit halfway would leave a copy of the token behind
+        written = _merge_gh_login(hosts_path, login, token, earlier_logins)
+    if written and host_arguments is not None:
+        _note_gh_logins(_gh_logins_note(host_arguments), {login})
+    return written
+
+
+def _merge_gh_login(
+    hosts_path: Path, login: str, token: str, earlier_logins: set[str] | None
+) -> bool:
+    """Read *hosts_path*, sign in *login*, sign out *earlier_logins*, and write it back.
+
+    :param earlier_logins: ``None`` in a sandbox, whose file has no other accounts.
+    """
     # Merge into the existing document so other hosts / accounts are preserved.
     # In a sandbox a missing, unreadable, or non-mapping file is treated as empty
     # (never a failure) — the worst case is starting a fresh map.
@@ -709,20 +763,18 @@ def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = N
     except FileNotFoundError:
         pass
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        if host_arguments is not None:
+        if earlier_logins is not None:
             _logger.warning("Left %s unchanged, gh is not signed in: %s", hosts_path, exc)
             return False
     entry = hosts.get("github.com")
     if not isinstance(entry, dict):
         entry = {}
     entry.update({"oauth_token": token, "user": login, "git_protocol": "https"})
-    if host_arguments is not None:
+    if earlier_logins is not None:
         # gh auth logout and switch only know the accounts listed under "users".
         users = entry.get("users")
         users = dict(users) if isinstance(users, dict) else {}
-        # The account linked before must not stay signed in. Other hosts' accounts do.
-        noted = _noted_gh_logins(host_arguments)
-        for name in noted - {login}:
+        for name in earlier_logins:
             other = users.get(name)
             other_token = other.get("oauth_token") if isinstance(other, dict) else None
             if str(other_token).startswith(_APP_USER_TOKEN_PREFIX):
@@ -730,11 +782,6 @@ def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = N
         account = users.get(login)
         users[login] = {**(account if isinstance(account, dict) else {}), "oauth_token": token}
         entry["users"] = users
-        # Both before the token is written, so that a stop in between loses nothing.
-        _note_gh_logins(host_arguments, noted | {login})
-        _record_for_uninstall(
-            ExternalConfigEntry(path=str(hosts_path), marker="github.com", format=GH_TOKEN_FORMAT)
-        )
     hosts["github.com"] = entry
 
     tmp: str | None = None
@@ -743,18 +790,15 @@ def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = N
         # mkstemp creates the file 0600 (owner-only, umask-independent), so the
         # credential never has a world-readable window; os.replace swaps it in
         # atomically, so a concurrent gh read never sees a partial file.
-        with exit_blocking_edit:  # an exit in between would leave the token behind
-            fd, tmp = tempfile.mkstemp(dir=hosts_path.parent, prefix=".hosts.", suffix=".yml")
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                yaml.safe_dump(hosts, handle, default_flow_style=False, sort_keys=True)
-            os.replace(tmp, hosts_path)
+        fd, tmp = tempfile.mkstemp(dir=hosts_path.parent, prefix=".hosts.", suffix=".yml")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            yaml.safe_dump(hosts, handle, default_flow_style=False, sort_keys=True)
+        os.replace(tmp, hosts_path)
     except (OSError, yaml.YAMLError):
         if tmp is not None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
         return False
-    if host_arguments is not None:
-        _note_gh_logins(host_arguments, {login})
     return True
 
 
@@ -782,8 +826,9 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
             return False
     elif self_hosted_opt_in():
         with _never_raises():
-            data = _fetch(server_url, host_id, None)
-            return _write_gh_login(data, _host_arguments(server_url, host_id))
+            host_arguments = _host_arguments(server_url, host_id)
+            _claim_entry(host_arguments)
+            return _write_gh_login(_fetch(server_url, host_id, None), host_arguments)
         return False
     else:
         return False

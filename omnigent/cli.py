@@ -5859,7 +5859,7 @@ def uninstall(
     assume_inferred: bool,
 ) -> None:
     """Uninstall Omnigent from this machine."""
-    from omnigent.install_ledger import resolve_uninstall_ledger
+    from omnigent.install_ledger import resolve_uninstall_ledger, state_dir
 
     ledger = resolve_uninstall_ledger()
     destructive_flag = any(
@@ -5912,6 +5912,7 @@ def uninstall(
         if enabled:
             args.append(flag)
     env = os.environ.copy()
+    env["OMNIGENT_DATA_DIR"] = str(state_dir().absolute())
     env["OMNIGENT_UNINSTALL_LEDGER_SOURCE"] = ledger.ledger_source
     manifest = _write_uninstall_manifest(ledger)
     env["OMNIGENT_UNINSTALL_LEDGER_MANIFEST"] = str(manifest)

@@ -132,12 +132,15 @@ if [ "$DESTRUCTIVE_FLAG" != true ]; then
   DRY_RUN=true
 fi
 
+# The data directory as Omnigent spells it: absolute, without empty and "." parts.
 state_home() {
-  if [ -n "${OMNIGENT_DATA_DIR:-}" ]; then
-    printf '%s\n' "$OMNIGENT_DATA_DIR"
-  else
-    printf '%s/.omnigent\n' "$HOME"
-  fi
+  case "${OMNIGENT_DATA_DIR:-}" in
+    "") dir="$HOME/.omnigent" ;;
+    "~" | "~/"*) dir="$HOME${OMNIGENT_DATA_DIR#"~"}" ;;
+    /*) dir="$OMNIGENT_DATA_DIR" ;;
+    *) dir="$(pwd -P)/$OMNIGENT_DATA_DIR" ;;
+  esac
+  printf '%s/\n' "$dir" | sed -e 's#//*#/#g' -e ':dot' -e 's#/\./#/#' -e 't dot' -e 's#\(.\)/$#\1#'
 }
 
 is_pid_alive() {
@@ -182,28 +185,44 @@ stop_pid() {
   return 1
 }
 
-# Whether process $1 is a host, because its record can outlive it and its pid be reused.
-is_omnigent_host() {
-  # Without the flags, which can stand before the command as in omnigent --debug host.
-  case "$(ps -ww -o args= -p "$1" 2>/dev/null | sed 's/ --[a-z-]*//g') " in
-    *" -m omnigent.host._daemon_entry "*) return 0 ;;
-    *" -m omnigent host "* | *" -m omnigent.cli host "*) return 0 ;;
-    *"/omnigent host "* | *"/omni host "*) return 0 ;;
-  esac
-  return 1
+# Print whether a host holds the lock of its record $1: held, free or unknown. The host
+# takes it before it writes a token, and it is free once the host is gone. A process
+# that was given the same pid later does not hold it.
+host_lock_state() {
+  if [ ! -r "$1" ]; then
+    echo unknown
+  elif command -v flock >/dev/null 2>&1; then
+    flock -s -n "$1" true 2>/dev/null
+    case "$?" in 0) echo free ;; 1) echo held ;; *) echo unknown ;; esac
+  elif command -v perl >/dev/null 2>&1; then # macOS has no flock command
+    perl -e '
+      use Fcntl ":flock";
+      open(my $record, "<", $ARGV[0]) or do { print "unknown\n"; exit };
+      print flock($record, LOCK_SH | LOCK_NB) ? "free\n" : $!{EWOULDBLOCK} ? "held\n" : "unknown\n";
+    ' "$1"
+  else
+    echo unknown
+  fi
 }
 
-# A host that keeps running would write the GitHub token back.
+# A host that keeps running would write the GitHub token back. Leaves the pids of all
+# records in HOST_PIDS.
 stop_registered_hosts() {
+  HOST_PIDS=" "
   for record in "$1"/daemons/*.json; do
     [ -f "$record" ] || continue
     pid="$(awk -F '[:,]' '/^ *"pid":/ { print $2 + 0; exit }' "$record" 2>/dev/null)"
     [ "${pid:-0}" -gt 0 ] || continue
-    if is_pid_alive "$pid" && ! is_omnigent_host "$pid"; then
-      record_action process "$record" stop skipped "" "pid $pid is not an Omnigent host"
-    else
-      stop_pid "$pid" "$record" || true
+    HOST_PIDS="$HOST_PIDS$pid "
+    if ! is_pid_alive "$pid"; then
+      record_action process "$record" stop done "" "already stopped"
+      continue
     fi
+    case "$(host_lock_state "$record")" in
+      held) stop_pid "$pid" "$record" || true ;;
+      free) record_action process "$record" stop skipped "" "pid $pid does not hold the lock of this host, so it is another process or a host that is still starting" ;;
+      *) record_action process "$record" stop skipped "" "pid $pid could not be checked and is still running; if it is an Omnigent host, stop it and uninstall again" ;;
+    esac
   done
 }
 
@@ -223,6 +242,8 @@ stop_processes() {
     while IFS= read -r pidfile; do
       [ -n "$pidfile" ] || continue
       pid="$(awk 'NR == 1 { sub(/[^0-9].*$/, ""); print; exit }' "$pidfile" 2>/dev/null || true)"
+      # host.pid repeats the pid of a record, which has been dealt with.
+      case "$pidfile:$HOST_PIDS" in "$home_dir/host.pid:"*" $pid "*) continue ;; esac
       [ -n "$pid" ] && stop_pid "$pid" "$pidfile" || true
     done <"$pidfiles"
   fi
@@ -250,8 +271,35 @@ stop_processes() {
   fi
 }
 
+# Whether the service file $1 runs a host of the data directory that is uninstalled.
+is_own_service() {
+  has_target cli && return 0 # which removes Omnigent for every data directory
+  if grep -F OMNIGENT_DATA_DIR "$1" >/dev/null 2>&1; then
+    grep -F -e "OMNIGENT_DATA_DIR=$(state_home)\"" -e "<string>$(state_home)</string>" "$1" >/dev/null 2>&1
+  else
+    [ "$(state_home)" = "$HOME/.omnigent" ]
+  fi
+}
+
+# Print the recorded services, then the one `omnigent host enable` installs if it has no
+# record. Its service manager would restart a host that is only stopped.
+launch_agents() {
+  manifest="${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-/dev/null}"
+  [ -f "$manifest" ] && awk -F "$TAB" '$1 == "launch_agent"' "$manifest"
+  while IFS="$TAB" read -r kind label unit_path; do
+    [ -f "$unit_path" ] || continue
+    grep -F "$TAB$unit_path$TAB" "$manifest" >/dev/null 2>&1 && continue
+    is_own_service "$unit_path" || continue
+    printf 'launch_agent\t%s\t%s\t%s\tobserved\thigh\n' "$kind" "$unit_path" "$label"
+  done <<EOF
+launchd${TAB}ai.omnigent.host${TAB}$HOME/Library/LaunchAgents/ai.omnigent.host.plist
+systemd_user${TAB}omnigent-host.service${TAB}${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omnigent-host.service
+EOF
+}
+
 unload_launch_agents() {
-  [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ] || return 0
+  agents_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-agents.XXXXXX")" || return 1
+  launch_agents >"$agents_file"
   while IFS="$TAB" read -r artifact kind unit_path label source confidence rest; do
     [ "$artifact" = launch_agent ] || continue
     if [ "$DRY_RUN" = true ]; then
@@ -288,7 +336,8 @@ unload_launch_agents() {
     else
       record_action launch_agent "$unit_path" remove skipped "" "unit file already absent"
     fi
-  done <"$OMNIGENT_UNINSTALL_LEDGER_MANIFEST"
+  done <"$agents_file"
+  rm -f "$agents_file"
 }
 
 profile_candidates() {
@@ -652,8 +701,7 @@ cleanup_github_credentials() {
   data_dir="$(state_home)"
   helper_end=""
   if ! has_target cli; then # only this data directory goes, so other hosts keep their helper
-    case "$data_dir" in /*) ;; *) data_dir="$PWD/$data_dir" ;; esac
-    helper_end="$(helper_end_for "$(printf '%s' "$data_dir" | sed 's#//*#/#g; s#/$##')")"
+    helper_end="$(helper_end_for "$data_dir")"
   fi
   credentials_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
   {

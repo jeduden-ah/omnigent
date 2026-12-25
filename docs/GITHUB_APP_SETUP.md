@@ -229,14 +229,18 @@ own git credential helpers work again.
 
 If the host gets a new host id or connects to another server, the entry of the
 earlier one is removed, unless a host of the same installation is still running
-with it. If you connect a different GitHub account, the host removes the login of
-the earlier one from `hosts.yml`. Hosts with different GitHub accounts keep each
+with it. The same goes for its GitHub login in `hosts.yml`. If you connect a
+different GitHub account, the host removes the login of the earlier one, unless
+another running host uses it. Hosts with different GitHub accounts keep each
 other's login there, and gh uses the account of the host that wrote last.
 
-`omnigent uninstall` stops the hosts, then removes the helpers and every GitHub App
+`omnigent uninstall` stops the host service and the running hosts, then removes the helpers and every GitHub App
 token (`ghu_...`) that gh has for `github.com`. That includes one from another
 GitHub App, if you gave it to gh yourself. Logins made with `gh auth login` and
-personal access tokens stay. `omnigent uninstall state --purge` removes only the
+personal access tokens stay. The uninstaller recognises a running host by the lock
+it holds, which it checks with `flock` or `perl`. It reports a process that it could
+not check and leaves it running. If that is a host, stop it and uninstall again,
+because it would write the token back. `omnigent uninstall state --purge` removes only the
 helpers that belong to the data directory it deletes. If another installation
 shares the same `hosts.yml`, its running host signs gh in again within 30 minutes.
 

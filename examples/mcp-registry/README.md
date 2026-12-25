@@ -308,8 +308,9 @@ port or base path changes, start the provider with `--redirect-uri <callback>`.
 Disconnected Databricks services ask for a workspace URL in the launch picker
 before opening the existing Databricks OAuth flow.
 
-Personal bearer/OAuth connections require the existing KMS or Vault cipher;
-there is no plaintext fallback. Connections are scoped to workspace and user.
+Personal bearer/OAuth connections require the existing KMS or Vault cipher,
+or a local key (`OMNIGENT_CREDENTIAL_ENC_KEY`); there is no plaintext fallback.
+Connections are scoped to workspace and user.
 
 KMS-backed connections must fit within 4096 bytes after JSON serialization and
 UTF-8 encoding, including both access and refresh tokens. Oversized credentials

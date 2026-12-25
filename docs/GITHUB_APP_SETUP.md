@@ -50,6 +50,41 @@ short-lived token minted from that user's authorization — never a shared PAT.
 
 ---
 
+## Encryption key for stored logins
+
+Omnigent stores users' GitHub logins encrypted, and **Connect GitHub** stays off
+until an encryption backend is configured. If you run AWS KMS or HashiCorp Vault,
+use that (see [`designs/CREDENTIAL_STORE.md`](../designs/CREDENTIAL_STORE.md)).
+Otherwise, give the server its own key.
+
+1. Generate a key of 32 random bytes in standard base64:
+
+   ```bash
+   openssl rand -base64 32
+   ```
+
+2. Set the output as `OMNIGENT_CREDENTIAL_ENC_KEY` in the server's environment
+   (not on hosts or runners), from your secret manager, and restart the server. URL-safe base64, hex and
+   other lengths are refused: with the GitHub App configured, the server then
+   stops at startup.
+3. Back up the key, apart from the database and its backups. Someone who has both
+   can read every stored login. Without the key, no stored login can be recovered.
+
+If you also configure KMS or Vault, set `OMNIGENT_CREDENTIAL_CIPHER` to `local`,
+`kms` or `vault` to choose one. Otherwise the server refuses to start.
+
+**What the key protects.** A stolen database or database backup does not reveal the
+logins. Someone who controls the server can read the key and decrypt them.
+
+**If the key is wrong or changed**, GitHub access stops working for every user at
+once, as if they had all disconnected, and the server log shows
+`local cipher: could not decrypt`. Restore the old key before anyone reconnects: a
+reconnect overwrites that user's old login. The server accepts one key at a time, so
+you cannot rotate it gradually. After a deliberate change, every user has to
+reconnect.
+
+---
+
 ## Step 1 — Register the App
 
 Go to **Settings → Developer settings → GitHub Apps → New GitHub App**

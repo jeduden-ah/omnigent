@@ -452,7 +452,8 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         if dbx_cipher is None:
             logger.error(
                 "Databricks Connect is configured but disabled: set the credential "
-                "store's KMS key (OMNIGENT_CREDENTIAL_KMS_KEY_ID) to enable it."
+                "store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID, OMNIGENT_CREDENTIAL_VAULT_KEY "
+                "or OMNIGENT_CREDENTIAL_ENC_KEY) to enable it."
             )
         else:
             from omnigent.connections.databricks import DatabricksConnectionStore

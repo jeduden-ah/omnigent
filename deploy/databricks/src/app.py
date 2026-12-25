@@ -320,8 +320,8 @@ try:
         if dbx_cipher is None:
             logger.error(
                 "Databricks account connection is configured but disabled: set the "
-                "credential store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID or "
-                "OMNIGENT_CREDENTIAL_VAULT_KEY) to enable it."
+                "credential store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID, "
+                "OMNIGENT_CREDENTIAL_VAULT_KEY or OMNIGENT_CREDENTIAL_ENC_KEY) to enable it."
             )
         else:
             from omnigent.connections.databricks import DatabricksConnectionStore

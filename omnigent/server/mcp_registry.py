@@ -183,7 +183,10 @@ class McpRegistry:
             WeakValueDictionary()
         )
         if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
-            raise ValueError("MCP account connections require the existing KMS or Vault cipher")
+            raise ValueError(
+                "MCP account connections require the existing KMS or Vault cipher, "
+                "or a local key (OMNIGENT_CREDENTIAL_ENC_KEY)"
+            )
         self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
         if any(s.oauth for s in config.services) and len(self.state_secret) < 32:
             raise ValueError(

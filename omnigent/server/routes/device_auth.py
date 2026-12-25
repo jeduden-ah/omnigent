@@ -64,6 +64,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.device_grant_store import DeviceGrantStore, hash_secret
+from omnigent.server.oidc import RUNNER_TOKEN_CLAIM
 from omnigent.server.routes._oauth import (
     NO_STORE_HEADERS,
     RATE_LIMITER_MAX_KEYS,
@@ -800,7 +801,8 @@ def create_device_auth_router(
 
         Read from the session cookie (accounts mode mints a fresh ``iat``
         on every ``/auth/login``, so this is effectively the last-login
-        time). ``None`` when absent/invalid. Used to enforce that consent
+        time). ``None`` when absent/invalid, or when it is a runner's token,
+        which no one signed in to get. Used to enforce that consent
         follows a login started FOR this device flow.
         """
         token = request.cookies.get(session_cookie_name)
@@ -809,6 +811,8 @@ def create_device_auth_router(
         try:
             payload = jwt.decode(token, cookie_secret, algorithms=["HS256"])
         except jwt.InvalidTokenError:
+            return None
+        if RUNNER_TOKEN_CLAIM in payload:
             return None
         iat = payload.get("iat")
         return iat if isinstance(iat, int) else None

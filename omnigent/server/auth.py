@@ -445,6 +445,10 @@ class AuthProvider(ABC):
         """
         return None
 
+    def presents_runner_token(self, request: HTTPConnection) -> bool:  # noqa: ARG002
+        """Whether *request* is authenticated by a token from :meth:`mint_runner_token`."""
+        return False
+
 
 _CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
 
@@ -658,6 +662,34 @@ class UnifiedAuthProvider(AuthProvider):
             for_runner=True,
         )
 
+    def presents_runner_token(self, request: HTTPConnection) -> bool:
+        """Whether the credential that identifies *request* was minted for a runner."""
+        import jwt
+
+        from omnigent.server.oidc import RUNNER_TOKEN_CLAIM
+
+        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        token = self._session_token(request)
+        if cookie_config is None or token is None:
+            return False
+        try:
+            payload = jwt.decode(token, cookie_config.cookie_secret, algorithms=["HS256"])
+        except jwt.InvalidTokenError:
+            return False
+        return RUNNER_TOKEN_CLAIM in payload
+
+    def _session_token(self, request: HTTPConnection) -> str | None:
+        """The session JWT *request* carries: the cookie, else the CLI's bearer."""
+        cookie_name = self.session_cookie_name
+        if cookie_name is None:
+            return None
+        token = request.cookies.get(cookie_name)
+        if not token:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header[7:]
+        return token or None
+
     def _check_cookie(self, request: HTTPConnection) -> str | None:
         """Validate the session cookie or Bearer token and return the
         user ID.
@@ -686,14 +718,8 @@ class UnifiedAuthProvider(AuthProvider):
         cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
         if cookie_config is None:
             return None
-        cookie_name = cookie_config.session_cookie_name
-        token = request.cookies.get(cookie_name)
-        if not token:
-            # Fall back to Bearer token for CLI clients.
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]
-        if not token:
+        token = self._session_token(request)
+        if token is None:
             return None
 
         cache_key = hmac_digest(token, cookie_config.cookie_secret)

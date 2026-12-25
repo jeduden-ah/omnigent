@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Callable
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 
 from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation
@@ -64,6 +65,24 @@ def get_user_id(
     if auth_provider is None:
         return None
     return auth_provider.get_user_id(request)
+
+
+def refuse_runner_token(auth_provider: AuthProvider) -> Callable[[Request], None]:
+    """Build a dependency for routes that issue a login, a token or a password.
+
+    A runner acts for its owner for as long as its short-lived token lasts. Through
+    these routes it could otherwise obtain a login that outlives the token and no
+    longer shows that a runner holds it.
+
+    :param auth_provider: The provider that authenticates the route's caller.
+    :returns: A dependency that raises 403 for a runner's token.
+    """
+
+    def _refuse(request: Request) -> None:
+        if auth_provider.presents_runner_token(request):
+            raise HTTPException(status_code=403, detail="not available to a runner")
+
+    return _refuse
 
 
 def attribution_user(user_id: str | None) -> str | None:

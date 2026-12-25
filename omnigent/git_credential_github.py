@@ -69,6 +69,13 @@ from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import HOST_GIT_CREDENTIALS_ENV_VAR, in_managed_sandbox
+from omnigent.install_ledger import (
+    GH_TOKEN_FORMAT,
+    GIT_CREDENTIAL_HELPER_FORMAT,
+    ExternalConfigEntry,
+    record_external_config,
+    sha256_text,
+)
 from omnigent.process_logging import DATA_DIR_ENV_VAR, data_dir
 from omnigent.telemetry.request_headers import client_identity_headers
 
@@ -351,6 +358,14 @@ def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
     return command
 
 
+def _record_for_uninstall(entry: ExternalConfigEntry) -> None:
+    """Let ``omnigent uninstall`` find what we wrote into the operator's config."""
+    try:
+        record_external_config(entry)
+    except OSError as exc:
+        _logger.warning("Could not record %s for uninstall: %s", entry.path, exc)
+
+
 def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
     """Install or remove this host's helper, whichever the server confirmed.
 
@@ -367,6 +382,13 @@ def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
     if command is None:
         return
     helper = f"!{shlex.join(command)}"
+    _record_for_uninstall(
+        ExternalConfigEntry(
+            path=str(_global_git_config_path()),
+            marker=_HELPER_MODULE,
+            format=GIT_CREDENTIAL_HELPER_FORMAT,
+        )
+    )
     _edit_global_git_config(lambda config: _with_helper(config, helper, host_arguments))
     for key, value in _commit_identity(data).items():
         if _may_fill_in_identity(key):
@@ -536,21 +558,42 @@ def _write_gh_hosts(login: str, token: str) -> bool:
     credential helper and compete with the per-user broker, which must stay
     authoritative for github.com so git ops fetch the token fresh per op.
 
-    :returns: ``True`` when written; ``False`` on any filesystem error.
+    On a self-hosted host a file that exists but cannot be read or parsed is left
+    alone, because writing it would drop the operator's other logins.
+
+    :returns: ``True`` when written; ``False`` on any filesystem error, or when a
+        self-hosted host's file was left alone.
     """
-    hosts_path = _gh_config_dir() / "hosts.yml"
-    # Merge into the existing document so other hosts / accounts are preserved. A
-    # missing, unreadable, or non-mapping file is treated as empty (never a
-    # failure) — the worst case is starting a fresh map.
+    # Replace the file a symlink points at, not the link.
+    hosts_path = Path(os.path.realpath(_gh_config_dir() / "hosts.yml"))
+    self_hosted = self_hosted_opt_in()
+    # Merge into the existing document so other hosts / accounts are preserved.
+    # In a sandbox a missing, unreadable, or non-mapping file is treated as empty
+    # (never a failure) — the worst case is starting a fresh map.
     hosts: dict = {}
-    with contextlib.suppress(OSError, yaml.YAMLError):
+    try:
         loaded = yaml.safe_load(hosts_path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             hosts = loaded
+        elif loaded is not None:
+            raise ValueError("not a mapping of hosts")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        if self_hosted:
+            _logger.warning("Left %s unchanged, gh is not signed in: %s", hosts_path, exc)
+            return False
     entry = hosts.get("github.com")
     if not isinstance(entry, dict):
         entry = {}
     entry.update({"oauth_token": token, "user": login, "git_protocol": "https"})
+    if self_hosted:
+        # gh auth logout and switch only know the accounts listed under "users".
+        users = entry.get("users")
+        users = dict(users) if isinstance(users, dict) else {}
+        account = users.get(login)
+        users[login] = {**(account if isinstance(account, dict) else {}), "oauth_token": token}
+        entry["users"] = users
     hosts["github.com"] = entry
 
     tmp: str | None = None
@@ -568,6 +611,16 @@ def _write_gh_hosts(login: str, token: str) -> bool:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
         return False
+    if self_hosted:
+        _record_for_uninstall(
+            ExternalConfigEntry(
+                path=str(hosts_path),
+                marker="github.com",
+                format=GH_TOKEN_FORMAT,
+                # Tells our token from one the user signs in with later.
+                block_sha256=sha256_text(token),
+            )
+        )
     return True
 
 

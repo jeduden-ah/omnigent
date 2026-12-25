@@ -490,6 +490,9 @@ def test_ledger_entries_survive_later_cli_runs_and_a_reinstall(
     opted_in_host.github_token = "ghu_second"
     opted_in_host.start()
     assert paths() == recorded
+    ledger = install_ledger.resolve_uninstall_ledger()
+    assert ledger is not None
+    assert len(ledger.entries.injected_external_config) == 2  # the old token's entry is gone
 
 
 def test_uninstall_keeps_the_files_when_the_edit_fails_halfway(

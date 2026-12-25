@@ -22,6 +22,10 @@ BACKFILL_LEDGER_NAME = "install_ledger.backfill.json"
 PROFILE_MARKER_BEGIN = "# >>> Omnigent installer >>>"
 PROFILE_MARKER_END = "# <<< Omnigent installer <<<"
 CONSOLE_SCRIPTS = ["omnigent", "omni"]
+# External config the uninstaller removes without --modify-external-config: it is
+# only ours, and stops working (or stays a live credential) without Omnigent.
+GIT_CREDENTIAL_HELPER_FORMAT = "git_credential_helper"
+GH_TOKEN_FORMAT = "gh_token"
 
 
 def utc_now() -> str:
@@ -586,6 +590,10 @@ def backfill_install_ledger(*, deep: bool, apply: bool = True) -> InstallLedger 
     if apply:
         existing = load_ledger(backfill_ledger_path())
         if existing:
+            ledger.entries.injected_external_config = _merge_external_configs(
+                ledger.entries.injected_external_config,
+                existing.entries.injected_external_config,
+            )
             if _backfill_content_key(existing) == _backfill_content_key(ledger):
                 return existing
             ledger.created_at = existing.created_at
@@ -606,6 +614,10 @@ def resolve_uninstall_ledger() -> InstallLedger | None:
 def write_install_ledger_from_env() -> InstallLedger:
     existing = load_ledger(ledger_path())
     ledger = new_ledger(source="installer", strategy="install", deep=True)
+    if backfill := load_ledger(backfill_ledger_path()):
+        ledger.entries.injected_external_config = _merge_external_configs(
+            ledger.entries.injected_external_config, backfill.entries.injected_external_config
+        )
     if existing and existing.ledger_source == "installer":
         ledger.created_at = existing.created_at
         ledger.entries.injected_external_config = _merge_external_configs(
@@ -654,19 +666,37 @@ def _touch_ledger(ledger: InstallLedger) -> None:
     ledger.generator["wrote_at"] = now
 
 
+def _ledger_to_record_in(*, strategy: str) -> tuple[InstallLedger, Path]:
+    """The ledger the uninstaller will read, and where to write it."""
+    real = load_ledger(ledger_path())
+    if real is not None and real.ledger_source == "installer":
+        return real, ledger_path()
+    destination = backfill_ledger_path()
+    ledger = load_ledger(destination)
+    if ledger is None:
+        ledger = new_ledger(source="backfill", strategy=strategy, deep=True)
+    return ledger, destination
+
+
+def record_external_config(entry: ExternalConfigEntry) -> None:
+    """Record one edit of a third-party file, replacing the last one of its format there."""
+    ledger, destination = _ledger_to_record_in(strategy="external-config")
+    configs = ledger.entries.injected_external_config
+    if entry in configs:
+        return
+    ledger.entries.injected_external_config = [
+        current
+        for current in configs
+        if (current.path, current.format) != (entry.path, entry.format)
+    ]
+    ledger.entries.injected_external_config.append(entry)
+    _touch_ledger(ledger)
+    write_ledger(ledger, path=destination)
+
+
 def record_launch_agent(entry: LaunchAgentEntry) -> None:
     """Record or replace one service-manager artifact for uninstall."""
-    real_path = ledger_path()
-    real = load_ledger(real_path)
-    if real is not None and real.ledger_source == "installer":
-        ledger = real
-        destination = real_path
-    else:
-        destination = backfill_ledger_path()
-        ledger = load_ledger(destination)
-        if ledger is None:
-            ledger = new_ledger(source="backfill", strategy="service-enable", deep=True)
-
+    ledger, destination = _ledger_to_record_in(strategy="service-enable")
     ledger.entries.launch_agents = [
         current
         for current in ledger.entries.launch_agents

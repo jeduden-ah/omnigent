@@ -489,10 +489,110 @@ PY
   fi
 }
 
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 | awk '{print $NF}'
+  else
+    return 1
+  fi
+}
+
+# Replace file $1, in one step, with what the function $3 prints for it and $4. It is
+# staged in $2, which must not exist yet, privately until it has the file's mode.
+replace_file() {
+  (umask 077 && set -C && : >"$2") 2>/dev/null || return 1
+  mode="$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null)"
+  if "$3" "$1" "$4" >"$2" && [ -n "$mode" ] && chmod "$mode" "$2" && mv -f "$2" "$1"; then
+    return 0
+  fi
+  rm -f "$2"
+  return 1
+}
+
+print_without_helper() {
+  awk -v marker=" -m $2 " '
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (line[i] !~ /^[ \t]*helper[ \t]*=/ || !index(line[i], marker)) continue
+        drop[i] = 1
+        first = i
+        if (line[i - 1] ~ /^[ \t]*helper[ \t]*=[ \t]*$/) { first = i - 1; drop[first] = 1 }
+        next_line = i + 1
+        while (next_line <= NR && line[next_line] ~ /^[ \t]*$/) next_line++
+        if (line[first - 1] == "[credential \"https://github.com\"]" \
+            && (next_line > NR || line[next_line] ~ /^[ \t]*\[/)) drop[first - 1] = 1
+      }
+      for (i = 1; i <= NR; i++) if (!drop[i]) print line[i]
+    }
+  ' "$1"
+}
+
+# BROKERED_TOKEN comes through the environment, because other users can read arguments.
+print_without_token() {
+  BROKERED_TOKEN="$2" awk '
+    !($1 == "oauth_token:" && $2 == ENVIRON["BROKERED_TOKEN"]) { print }
+  ' "$1"
+}
+
+# Remove every credential helper entry Omnigent wrote, and nothing the user added.
+remove_git_credential_helper() {
+  path="$1"
+  marker="$2"
+  if ! grep -F -- " -m $marker " "$path" >/dev/null 2>&1; then
+    record_action git_credential_helper "$path" remove skipped "" "already absent"
+    return 0
+  fi
+  if [ "$DRY_RUN" = true ]; then
+    record_action git_credential_helper "$path" remove reported "" "would remove the git credential helper"
+    return 0
+  fi
+  # git takes the same lock before it edits this file.
+  if replace_file "$path" "$path.lock" print_without_helper "$marker"; then
+    record_action git_credential_helper "$path" remove done "" "removed the git credential helper"
+  else
+    record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $marker by hand"
+  fi
+}
+
+# Remove the GitHub token Omnigent gave gh, unless the user signed in with another.
+remove_gh_token() {
+  path="$1"
+  expected_sha="$2"
+  token=""
+  for candidate in $(awk '/^[ \t]*oauth_token:/ {print $2}' "$path" 2>/dev/null); do
+    if [ "$(printf '%s' "$candidate" | sha256_stdin)" = "$expected_sha" ]; then
+      token="$candidate"
+      break
+    fi
+  done
+  if [ -z "$token" ]; then
+    record_action gh_token "$path" remove skipped "" "already absent"
+    return 0
+  fi
+  if [ "$DRY_RUN" = true ]; then
+    record_action gh_token "$path" remove reported "" "would remove the brokered GitHub token"
+    return 0
+  fi
+  if replace_file "$path" "$path.omnigent.tmp.$$" print_without_token "$token"; then
+    record_action gh_token "$path" remove done "" "removed the brokered GitHub token; run gh auth login to use gh again"
+  else
+    record_action gh_token "$path" remove failed "" "could not write the file; run gh auth logout"
+  fi
+}
+
 cleanup_external_configs() {
   [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ] || return 0
   while IFS="$TAB" read -r artifact path marker format expected_sha source confidence rest; do
     [ "$artifact" = external_config ] || continue
+    case "$format" in
+      git_credential_helper) remove_git_credential_helper "$path" "$marker"; continue ;;
+      gh_token) remove_gh_token "$path" "$expected_sha"; continue ;;
+    esac
     if [ "$MODIFY_EXTERNAL_CONFIG" != true ]; then
       record_action external_config "$path" remove skipped "--modify-external-config" "gate not provided"
       continue

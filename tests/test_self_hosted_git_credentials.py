@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 import omnigent.git_credential_github as h
 from omnigent import install_ledger
@@ -40,15 +39,6 @@ _OTHER_HOST = "44444444444444444444444444444444"
 _HELPER_KEY = fixtures._HELPER_KEY
 _PERSONAL = fixtures._PERSONAL_HELPER
 _CONNECTED = {"connected": True, "owner": "alice@example.com", "login": "alice", "token": "T"}
-_BOB = {**_CONNECTED, "login": "bob", "token": "ghu_bob"}
-# As gh writes it when the tokens are in the system keyring.
-_KEYRING_LOGIN = """github.com:
-    git_protocol: https
-    users:
-        aaron: {}
-        alice:
-    user: alice
-"""
 
 
 @pytest.fixture
@@ -333,79 +323,6 @@ def test_identity_is_left_alone_when_git_cannot_say_whether_it_is_set(
     assert identity == ["user.email=someone@example.com"]
 
 
-def _hosts_yml(host: fixtures._SelfHostedHost) -> dict[str, Any]:
-    return yaml.safe_load(host.gh_hosts.read_text())
-
-
-def test_gh_login_is_written_through_a_symlink(opted_in_host: fixtures._SelfHostedHost) -> None:
-    dotfile = opted_in_host.home / "dotfiles" / "hosts.yml"
-    dotfile.parent.mkdir()
-    dotfile.write_text("ghe.example.com:\n    oauth_token: work\n    user: someone\n")
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.symlink_to(dotfile)
-    opted_in_host.start()
-    assert opted_in_host.gh_hosts.is_symlink()
-    written = yaml.safe_load(dotfile.read_text())
-    assert written["github.com"]["oauth_token"] == "ghu_first"
-    assert written["ghe.example.com"]["oauth_token"] == "work"
-
-
-@pytest.mark.parametrize("content", [b"github.com: [unclosed\n", b"- a list\n", b"\xff\xfe\x00"])
-def test_gh_file_that_cannot_be_parsed_is_left_alone(
-    opted_in_host: fixtures._SelfHostedHost, content: bytes
-) -> None:
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_bytes(content)
-    opted_in_host.start()
-    assert opted_in_host.git_password() == "ghu_first"
-    assert opted_in_host.gh_hosts.read_bytes() == content
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
-def test_gh_file_that_cannot_be_read_is_left_alone(
-    opted_in_host: fixtures._SelfHostedHost,
-) -> None:
-    content = "ghe.example.com:\n    oauth_token: work\n"
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_text(content)
-    opted_in_host.gh_hosts.chmod(0)
-    opted_in_host.start()
-    opted_in_host.gh_hosts.chmod(0o600)
-    assert opted_in_host.gh_hosts.read_text() == content
-
-
-def test_gh_knows_the_account_it_is_signed_in_as(opted_in_host: fixtures._SelfHostedHost) -> None:
-    """`gh auth logout` and `gh auth switch` look accounts up under ``users``."""
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_text(
-        "github.com:\n    oauth_token: gho_me\n    user: me\n"
-        "    users:\n        me:\n            oauth_token: gho_me\n"
-    )
-    opted_in_host.start()
-    github = _hosts_yml(opted_in_host)["github.com"]
-    assert github["user"] == "alice"
-    assert github["users"] == {
-        "alice": {"oauth_token": "ghu_first"},
-        "me": {"oauth_token": "gho_me"},
-    }
-
-
-@pytest.mark.skipif(shutil.which("gh") is None, reason="needs the gh CLI")
-def test_gh_auth_logout_removes_the_brokered_login(
-    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    opted_in_host.start()
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")  # nothing may leave this machine
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
-    done = subprocess.run(
-        ["gh", "auth", "logout", "--hostname", "github.com"], capture_output=True, text=True
-    )
-    assert done.returncode == 0, done.stderr
-    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
-
-
 def _uninstall(
     host: fixtures._SelfHostedHost,
     *args: str,
@@ -436,6 +353,7 @@ def _uninstall(
             **os.environ,
             "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
             "XDG_CONFIG_HOME": str(host.home / "xdg"),
+            "XDG_STATE_HOME": str(host.home / "state"),
             **ledger_env,
         },
     )
@@ -443,6 +361,11 @@ def _uninstall(
         os.unlink(ledger_env["OMNIGENT_UNINSTALL_LEDGER_MANIFEST"])
     assert done.returncode == returncode, done.stdout + done.stderr
     return json.loads(done.stdout)["actions"]
+
+
+def _files_with(host: fixtures._SelfHostedHost, text: str) -> list[Path]:
+    files = [path for path in host.home.rglob("*") if path.is_file()]
+    return [path for path in files if text.encode() in path.read_bytes()]
 
 
 def test_uninstall_removes_the_helper_and_the_brokered_token(
@@ -453,8 +376,9 @@ def test_uninstall_removes_the_helper_and_the_brokered_token(
     )
     opted_in_host.gitconfig.write_text(before)
     opted_in_host.gitconfig.chmod(0o640)
+    own_gh_logins = "github.com:\n    oauth_token: ghu_own\n    user: me\n"
     opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_text("ghe.example.com:\n    oauth_token: work\n")
+    opted_in_host.gh_hosts.write_text(own_gh_logins)
     opted_in_host.start()
     installed = opted_in_host.gitconfig.read_text()
     opted_in_host.github_token = "ghu_second"  # the refresher replaced the first token
@@ -471,11 +395,9 @@ def test_uninstall_removes_the_helper_and_the_brokered_token(
     assert opted_in_host.gitconfig.read_text() == before
     assert opted_in_host.gitconfig.stat().st_mode & 0o777 == 0o640
     assert opted_in_host.git_password() == "personal"
-    assert "ghu_second" not in opted_in_host.gh_hosts.read_text()
-    assert _hosts_yml(opted_in_host)["ghe.example.com"] == {"oauth_token": "work"}
+    assert opted_in_host.gh_hosts.read_text() == own_gh_logins
+    assert _files_with(opted_in_host, "ghu_second") == []
     assert not list(opted_in_host.home.rglob("gitconfig.lock"))
-    leftovers = opted_in_host.home.rglob("*.omnigent.*")
-    assert not [path for path in leftovers if "ghu_" in path.read_text()]
 
     actions = _uninstall(opted_in_host, "--yes")
     assert not [action for action in actions if action["status"] == "failed"]
@@ -487,10 +409,8 @@ def test_uninstall_keeps_what_the_user_put_there_since(
 ) -> None:
     opted_in_host.start()
     _add_personal_helper(opted_in_host)  # git adds it to our section
-    opted_in_host.gh_hosts.write_text("github.com:\n    oauth_token: gho_own\n    user: me\n")
     _uninstall(opted_in_host, "--yes")
     assert _helpers(opted_in_host) == [_PERSONAL]
-    assert opted_in_host.gh_token() == "gho_own"
 
 
 def test_uninstall_leaves_a_locked_git_config(opted_in_host: fixtures._SelfHostedHost) -> None:
@@ -510,7 +430,7 @@ def test_ledger_entries_survive_later_cli_runs_and_a_reinstall(
     data = opted_in_host.home / "data"
     (data / "installation_id").write_text("install-1\n")
     opted_in_host.start()
-    recorded = {str(opted_in_host.gitconfig), str(opted_in_host.gh_hosts)}
+    recorded = {str(opted_in_host.gitconfig)}
 
     def paths() -> set[str]:
         ledger = install_ledger.resolve_uninstall_ledger()
@@ -522,32 +442,28 @@ def test_ledger_entries_survive_later_cli_runs_and_a_reinstall(
     assert paths() == recorded
     install_ledger.write_install_ledger_from_env()
     assert paths() == recorded
-    opted_in_host.github_token = "ghu_second"
     opted_in_host.start()
-    assert paths() == recorded
     ledger = install_ledger.resolve_uninstall_ledger()
     assert ledger is not None
-    assert len(ledger.entries.injected_external_config) == 2  # the old token's entry is gone
+    assert len(ledger.entries.injected_external_config) == 1
 
 
-def test_uninstall_keeps_the_files_when_the_edit_fails_halfway(
+def test_uninstall_keeps_the_git_config_when_the_edit_fails_halfway(
     opted_in_host: fixtures._SelfHostedHost,
 ) -> None:
     opted_in_host.start()
     config = opted_in_host.gitconfig.read_text()
-    hosts = opted_in_host.gh_hosts.read_text()
     fake_awk = opted_in_host.home / "bin" / "awk"
     fake_awk.parent.mkdir()
-    # Fails only on the two edits, the only programs that print whole files.
+    # Fails only on the edit, the only program that prints a whole file.
     fake_awk.write_text(
-        '#!/bin/sh\ncase "$*" in *"print line[i]"* | *ghu_*) exit 2 ;; esac\n'
+        '#!/bin/sh\ncase "$*" in *"print line[i]"*) exit 2 ;; esac\n'
         f'exec "{shutil.which("awk")}" "$@"\n'
     )
     fake_awk.chmod(0o755)
     with pytest.raises(AssertionError, match="failed"):
         _uninstall(opted_in_host, "--yes")
     assert opted_in_host.gitconfig.read_text() == config
-    assert opted_in_host.gh_hosts.read_text() == hosts
     assert not list(opted_in_host.home.rglob("gitconfig.lock"))
 
 
@@ -564,21 +480,19 @@ def test_standalone_uninstall_removes_the_helper_and_the_token(
 ) -> None:
     before = _add_personal_helper(opted_in_host)
     before += "[user]\n\tname = Me\n\temail = me@example.com\n"
-    config, gh_hosts = opted_in_host.gitconfig, opted_in_host.gh_hosts
+    config = opted_in_host.gitconfig
     if default_paths:
         monkeypatch.delenv("GIT_CONFIG_GLOBAL")
-        monkeypatch.delenv("GH_CONFIG_DIR")
         config = opted_in_host.home / "xdg" / "git" / "config"
-        gh_hosts = opted_in_host.home / "xdg" / "gh" / "hosts.yml"
         config.parent.mkdir(parents=True)
     config.write_text(before)
     opted_in_host.start()
     assert "omnigent" in config.read_text()
-    assert "ghu_first" in gh_hosts.read_text()
+    assert opted_in_host.gh_token() == "ghu_first"
     _standalone_install(opted_in_host)
     _uninstall(opted_in_host, "--yes", standalone=True)
     assert config.read_text() == before
-    assert "ghu_first" not in gh_hosts.read_text()
+    assert _files_with(opted_in_host, "ghu_first") == []
 
 
 def test_standalone_uninstall_without_a_ledger_removes_the_token(
@@ -590,45 +504,7 @@ def test_standalone_uninstall_without_a_ledger_removes_the_token(
     _standalone_install(opted_in_host)
     _uninstall(opted_in_host, "--yes", standalone=True)
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
-    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
-
-    own_login = "github.com:\n    oauth_token: gho_own\n    user: me\n"
-    opted_in_host.gh_hosts.write_text(own_login)
-    _uninstall(opted_in_host, "--yes", standalone=True)
-    assert opted_in_host.gh_hosts.read_text() == own_login
-
-
-@pytest.mark.parametrize("standalone", [False, True])
-def test_uninstall_removes_every_app_token_for_github_and_no_other(
-    opted_in_host: fixtures._SelfHostedHost, standalone: bool
-) -> None:
-    opted_in_host.start()
-    _standalone_install(opted_in_host)
-    hosts = {
-        "ghe.example.com": {"oauth_token": "ghu_work", "user": "me"},
-        "github.com": {
-            "oauth_token": "ghu_unrecorded",
-            "user": "alice",
-            "users": {
-                "alice": {"oauth_token": "ghu_unrecorded"},
-                "bob": {"oauth_token": "ghu_earlier"},
-                "me": {"oauth_token": "gho_own"},
-                "work": {"oauth_token": "github_pat_own"},
-            },
-        },
-    }
-    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    actions = _uninstall(opted_in_host, "--yes", standalone=standalone)
-    left = _hosts_yml(opted_in_host)
-    assert left["ghe.example.com"] == hosts["ghe.example.com"]
-    assert "oauth_token" not in left["github.com"]
-    assert left["github.com"]["users"] == {
-        "alice": None,
-        "bob": None,
-        "me": {"oauth_token": "gho_own"},
-        "work": {"oauth_token": "github_pat_own"},
-    }
-    assert [a["status"] for a in actions if a["artifact"] == "gh_token"] == ["done"]
+    assert _files_with(opted_in_host, "ghu_first") == []
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
@@ -636,33 +512,32 @@ def test_uninstall_says_which_file_it_could_not_read(
     opted_in_host: fixtures._SelfHostedHost,
 ) -> None:
     opted_in_host.start()
-    opted_in_host.gh_hosts.chmod(0)
+    opted_in_host.gitconfig.chmod(0)
     actions = _uninstall(opted_in_host, "--yes")
-    [report] = [action for action in actions if action["artifact"] == "gh_token"]
-    assert report["path"] == str(opted_in_host.gh_hosts)
+    [report] = [action for action in actions if action["artifact"] == "git_credential_helper"]
+    assert report["path"] == str(opted_in_host.gitconfig)
     assert (report["status"], report["detail"]) == ("skipped", "cannot read the file")
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-def test_uninstall_finds_recorded_files_with_a_non_ascii_path(
+def test_uninstall_finds_a_recorded_git_config_with_a_non_ascii_path(
     opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, standalone: bool
 ) -> None:
     folder = opted_in_host.home / "caf\u00e9 \u6771"
     folder.mkdir()
     with monkeypatch.context() as while_installing:
         while_installing.setenv("GIT_CONFIG_GLOBAL", str(folder / "gitconfig"))
-        while_installing.setenv("GH_CONFIG_DIR", str(folder))
         opted_in_host.start()
-    assert "ghu_first" in (folder / "hosts.yml").read_text()
+    assert "omnigent" in (folder / "gitconfig").read_text()
     _standalone_install(opted_in_host)
     _uninstall(opted_in_host, "--yes", standalone=standalone)
     assert "omnigent" not in (folder / "gitconfig").read_text()
-    assert "ghu_first" not in (folder / "hosts.yml").read_text()
 
 
+@pytest.mark.parametrize("no_backup", [(), ("--no-backup",)])
 @pytest.mark.parametrize("standalone", [False, True])
 def test_purging_the_state_removes_the_helper_and_the_token_first(
-    opted_in_host: fixtures._SelfHostedHost, standalone: bool
+    opted_in_host: fixtures._SelfHostedHost, standalone: bool, no_backup: tuple[str, ...]
 ) -> None:
     before = _add_personal_helper(opted_in_host)
     opted_in_host.start()
@@ -671,12 +546,15 @@ def test_purging_the_state_removes_the_helper_and_the_token_first(
     _uninstall(opted_in_host, "--yes", target="state", standalone=standalone)
     assert opted_in_host.gitconfig.read_text() == installed  # nothing is purged
     actions = _uninstall(
-        opted_in_host, "--purge", "--no-backup", "--yes", target="state", standalone=standalone
+        opted_in_host, "--purge", *no_backup, "--yes", target="state", standalone=standalone
     )
     assert not (opted_in_host.home / "data").exists()
     assert opted_in_host.gitconfig.read_text().startswith(before)
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
-    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
+    for archive in (opted_in_host.home / "state").rglob("*.tar.*"):
+        subprocess.run(["tar", "-xf", str(archive), "-C", str(opted_in_host.home)], check=True)
+    assert (opted_in_host.home / "data").exists() is (not no_backup)
+    assert _files_with(opted_in_host, "ghu_first") == []  # nor in the backup
     assert not [action for action in actions if action["artifact"] == "wheel"]
 
 
@@ -738,7 +616,7 @@ def test_uninstall_warns_about_a_host_that_may_still_run(
 ) -> None:
     opted_in_host.start()
     if left == "helper":
-        opted_in_host.gh_hosts.unlink()
+        shutil.rmtree(opted_in_host.home / "data" / "run" / "gh")
     else:
         opted_in_host.gitconfig.unlink()
     _standalone_install(opted_in_host)
@@ -774,19 +652,16 @@ def test_uninstall_warns_about_a_host_that_may_still_run(
         assert part in warning["detail"]
 
 
-@pytest.mark.parametrize("sign", ["failed removal", "note", "ledger"])
+@pytest.mark.parametrize("sign", ["failed removal", "ledger"])
 def test_uninstall_warns_when_this_run_removed_nothing(
     opted_in_host: fixtures._SelfHostedHost, sign: str
 ) -> None:
     opted_in_host.start()
     data_dir = opted_in_host.home / "data"
-    if sign != "note":
-        for note in data_dir.rglob("*.gh-logins"):
-            note.unlink()
     if sign != "ledger":
         for ledger in data_dir.glob("install_ledger*.json"):
             ledger.unlink()
-    opted_in_host.gh_hosts.unlink()
+    shutil.rmtree(data_dir / "run" / "gh")
     if sign == "failed removal":
         opted_in_host.gitconfig.with_name("gitconfig.lock").write_text("another git process")
     else:
@@ -833,18 +708,6 @@ def test_uninstall_reports_a_host_service_it_leaves_behind(
     assert not [a for a in actions if a["artifact"] == "launch_agent"]
 
 
-def test_uninstall_keeps_accounts_whose_token_is_in_the_keyring(
-    opted_in_host: fixtures._SelfHostedHost,
-) -> None:
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_text(_KEYRING_LOGIN)
-    opted_in_host.start()
-    _uninstall(opted_in_host, "--yes")
-    github = _hosts_yml(opted_in_host)["github.com"]
-    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
-    assert set(github["users"]) == {"aaron", "alice"}
-
-
 def test_uninstall_does_not_warn_when_there_is_nothing_of_ours_to_remove(
     self_hosted_host: fixtures._SelfHostedHost,
 ) -> None:
@@ -877,7 +740,7 @@ def test_profile_that_is_not_utf8_does_not_stop_the_host(
     [entry] = [e for e in ledger.entries.profiles if e.path == str(profile)]
     assert entry.line_range == [2, 4]
     assert entry.block_sha256 == hashlib.sha256(block.encode("latin-1")).hexdigest()
-    assert len(ledger.entries.injected_external_config) == 2
+    assert len(ledger.entries.injected_external_config) == 1
 
 
 @pytest.mark.parametrize("broken", ["_fetch", "record_external_config", "_edit_global_git_config"])
@@ -1043,259 +906,6 @@ def test_host_that_exits_finishes_a_running_git_config_edit(
         assert not lock.exists()
 
 
-@pytest.mark.parametrize("own_login", [False, True])
-def test_linking_another_github_account_drops_the_earlier_token(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    own_login: bool,
-) -> None:
-    answers[_HOST] = {**_CONNECTED, "token": "ghu_alice"}
-    assert h.configure_host_gh("http://srv", _HOST)
-    if own_login:  # the user signed in to that account again, with a token of their own
-        hosts = _hosts_yml(opted_in_host)
-        hosts["github.com"]["users"]["alice"]["oauth_token"] = "gho_own"
-        opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    answers[_HOST] = _BOB
-    assert h.configure_host_gh("http://srv", _HOST)
-    github = _hosts_yml(opted_in_host)["github.com"]
-    assert (github["user"], github["oauth_token"]) == ("bob", "ghu_bob")
-    kept = {"alice": {"oauth_token": "gho_own"}} if own_login else {}
-    assert github["users"] == {"bob": {"oauth_token": "ghu_bob"}, **kept}
-
-
-def test_hosts_with_different_github_accounts_keep_each_others_login(
-    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
-) -> None:
-    answers.update({_HOST: {**_CONNECTED, "token": "ghu_alice"}, _OTHER_HOST: _BOB})
-    for host_id in (_HOST, _OTHER_HOST, _HOST):
-        assert h.configure_host_gh("http://srv", host_id)
-        github = _hosts_yml(opted_in_host)["github.com"]
-        assert github["user"] == ("alice" if host_id == _HOST else "bob")
-    assert github["users"] == {
-        "alice": {"oauth_token": "ghu_alice"},
-        "bob": {"oauth_token": "ghu_bob"},
-    }
-    # The two swap accounts: what a host used before is no longer its own to remove.
-    answers.update({_HOST: _BOB, _OTHER_HOST: {**_CONNECTED, "token": "ghu_alice"}})
-    for host_id in (_HOST, _OTHER_HOST, _HOST, _OTHER_HOST):
-        assert h.configure_host_gh("http://srv", host_id)
-    assert set(_hosts_yml(opted_in_host)["github.com"]["users"]) == {"alice", "bob"}
-
-
-def _sign_in_from_a_host_that_has_stopped(server: str, host_id: str, data_dir: Path) -> None:
-    script = (
-        "import sys, omnigent.git_credential_github as h\n"
-        f"h._fetch = lambda *args: { ({**_CONNECTED, 'token': 'ghu_alice'})!r}\n"
-        "assert h.configure_host_gh(*sys.argv[1:])\n"
-    )
-    env = {**os.environ, "OMNIGENT_DATA_DIR": str(data_dir)}
-    subprocess.run([sys.executable, "-c", script, server, host_id], env=env, check=True)
-
-
-@pytest.mark.parametrize("earlier", [("http://srv", _OTHER_HOST), ("http://old-server", _HOST)])
-@pytest.mark.parametrize("kept_by", [None, "running host", "other installation", "user"])
-def test_account_of_this_installations_earlier_identity_is_signed_out(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    earlier: tuple[str, str],
-    kept_by: str | None,
-) -> None:
-    data_dir = opted_in_host.home / "data"
-    if kept_by == "running host":
-        answers["5" * 32] = {**_CONNECTED, "token": "ghu_alice"}
-        assert h.configure_host_gh("http://srv", "5" * 32)
-    elif kept_by == "other installation":
-        data_dir = opted_in_host.home / "data 2"
-    _sign_in_from_a_host_that_has_stopped(*earlier, data_dir)
-    notes = data_dir / "run" / "git-credentials"
-    before = set(notes.glob("*.gh-logins"))
-    if kept_by == "user":
-        hosts = _hosts_yml(opted_in_host)
-        hosts["github.com"]["users"]["alice"]["oauth_token"] = "gho_own"
-        opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    answers[_HOST] = _BOB
-    assert h.configure_host_gh("http://srv", _HOST)
-    users = _hosts_yml(opted_in_host)["github.com"]["users"]
-    assert set(users) == ({"alice", "bob"} if kept_by else {"bob"})
-    gone = before - set(notes.glob("*.gh-logins"))
-    assert len(gone) == (0 if kept_by == "other installation" else 1)
-
-
-@pytest.mark.parametrize("at_startup", [True, False])
-@pytest.mark.parametrize("kept_by", [None, "running host", "this host", "other installation"])
-def test_disconnecting_signs_out_the_accounts_of_stopped_hosts(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    at_startup: bool,
-    kept_by: str | None,
-) -> None:
-    data_dir = opted_in_host.home / ("data 2" if kept_by == "other installation" else "data")
-    account = {**_CONNECTED, "token": "ghu_alice"}
-    if kept_by in ("running host", "this host"):
-        host_id = _HOST if kept_by == "this host" else "5" * 32
-        answers[host_id] = account
-        assert h.configure_host_gh("http://srv", host_id)
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, data_dir)
-    before = opted_in_host.gh_hosts.read_text()
-
-    def ask() -> None:
-        if at_startup:
-            h.configure_host_gh("http://srv", _HOST)
-        else:
-            h._sync_self_hosted("http://srv", _HOST)
-
-    answers[_HOST] = None
-    ask()
-    assert opted_in_host.gh_hosts.read_text() == before
-    answers[_HOST] = {"connected": False}
-    ask()
-    if kept_by:
-        assert opted_in_host.gh_hosts.read_text() == before
-    else:
-        assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
-        assert _hosts_yml(opted_in_host) == {}
-    notes = {path.stem for path in data_dir.rglob("*.gh-logins")}
-    stopped = h._gh_logins_note(h._host_arguments("http://srv", _OTHER_HOST)).stem
-    assert (stopped in notes) is (kept_by == "other installation")
-
-
-@pytest.mark.parametrize("own_token", [False, True])
-def test_disconnecting_leaves_gh_signed_in_as_another_account(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    own_token: bool,
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    hosts = _hosts_yml(opted_in_host)
-    hosts["ghe.example.com"] = {"oauth_token": "work"}
-    github = hosts["github.com"]
-    if own_token:  # the user signed in to the same account
-        github["oauth_token"] = github["users"]["alice"]["oauth_token"] = "gho_own"
-    else:
-        github["users"]["me"] = {"oauth_token": "gho_me"}
-    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    answers[_HOST] = {"connected": False}
-    h.configure_host_gh("http://srv", _HOST)
-    login, token = ("alice", "gho_own") if own_token else ("me", "gho_me")
-    left = _hosts_yml(opted_in_host)
-    assert left["ghe.example.com"] == {"oauth_token": "work"}
-    assert (left["github.com"]["user"], left["github.com"]["oauth_token"]) == (login, token)
-    assert left["github.com"]["users"] == {login: {"oauth_token": token}}
-
-
-@pytest.mark.parametrize("entry", [None, {}])
-@pytest.mark.parametrize("active", ["me", "alice"])
-def test_signing_out_keeps_an_account_whose_token_is_in_the_keyring(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    entry: dict[str, Any] | None,
-    active: str,
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    hosts = _hosts_yml(opted_in_host)
-    github = hosts["github.com"]
-    github["users"]["me"] = entry
-    github["git_protocol"] = "ssh"
-    if active == "me":  # as after gh auth switch
-        github["user"] = "me"
-        del github["oauth_token"]
-    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    answers[_HOST] = {"connected": False}
-    h.configure_host_gh("http://srv", _HOST)
-    assert _hosts_yml(opted_in_host) == {
-        "github.com": {"user": "me", "git_protocol": "ssh", "users": {"me": entry}}
-    }
-
-
-@pytest.mark.parametrize("disconnects", [False, True])
-def test_signing_out_keeps_the_users_own_keyring_login_to_the_same_account(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    disconnects: bool,
-) -> None:
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_text(_KEYRING_LOGIN)
-    for _ in range(2):  # the refresher finds the token of the first run there
-        _sign_in_from_a_host_that_has_stopped(
-            "http://srv", _OTHER_HOST, opted_in_host.home / "data"
-        )
-    assert opted_in_host.gh_token() == "ghu_alice"
-    answers[_HOST] = {"connected": False} if disconnects else _BOB
-    h.configure_host_gh("http://srv", _HOST)
-    github = _hosts_yml(opted_in_host)["github.com"]
-    assert not github["users"]["alice"]
-    assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
-    assert set(github["users"]) == {"aaron", "alice"} | (set() if disconnects else {"bob"})
-    assert github["user"] == ("alice" if disconnects else "bob")
-    assert github.get("oauth_token") == (None if disconnects else "ghu_bob")
-
-
-def test_signing_out_keeps_a_token_of_the_user_that_names_no_account(
-    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    hosts = _hosts_yml(opted_in_host)
-    del hosts["github.com"]["user"]
-    hosts["github.com"]["oauth_token"] = "gho_own"
-    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    answers[_HOST] = {"connected": False}
-    h.configure_host_gh("http://srv", _HOST)
-    assert opted_in_host.gh_token() == "gho_own"
-    assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
-
-
-def test_signing_in_keeps_a_keyring_login_that_is_not_listed_under_users(
-    opted_in_host: fixtures._SelfHostedHost,
-) -> None:
-    opted_in_host.gh_hosts.parent.mkdir()
-    opted_in_host.gh_hosts.write_text("github.com:\n    user: me\n    git_protocol: https\n")
-    opted_in_host.start()
-    assert set(_hosts_yml(opted_in_host)["github.com"]["users"]) == {"alice", "me"}
-
-
-_TRY_LOCK = """
-import sys
-from filelock import FileLock
-try:
-    FileLock(sys.argv[1], timeout=0).acquire()
-except OSError:
-    print("held")
-"""
-
-
-@pytest.mark.parametrize("connected", [False, True])
-def test_host_that_starts_during_a_sign_out_waits_for_it(
-    opted_in_host: fixtures._SelfHostedHost,
-    answers: dict[str, dict[str, Any] | None],
-    monkeypatch: pytest.MonkeyPatch,
-    connected: bool,
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    lock = h._entry_lock_path(h._host_arguments("http://srv", _OTHER_HOST))
-
-    def tried_by_another_process() -> str:
-        command = [sys.executable, "-c", _TRY_LOCK, str(lock)]
-        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
-
-    seen = []
-    edit, delete = h._edit_gh_hosts, h._delete_notes
-
-    def edit_gh_hosts(*args: Any, **kwargs: Any) -> bool:
-        seen.append(tried_by_another_process())
-        return edit(*args, **kwargs)
-
-    def delete_notes(notes: Any) -> None:
-        seen.append(tried_by_another_process())
-        delete(notes)
-
-    monkeypatch.setattr(h, "_edit_gh_hosts", edit_gh_hosts)
-    monkeypatch.setattr(h, "_delete_notes", delete_notes)
-    answers[_HOST] = _BOB if connected else {"connected": False}
-    h.configure_host_gh("http://srv", _HOST)
-    assert seen == ["held", "held"]
-    assert tried_by_another_process() == ""
-
-
 _HOLD_LOCK_BRIEFLY = """
 import sys, time
 from filelock import FileLock
@@ -1317,90 +927,6 @@ def test_starting_host_claims_an_entry_that_is_briefly_locked(
         assert other.stdout.readline() == b"held\n"
         h._claim_entry(arguments)
     assert h._entry_lock(path).is_locked
-
-
-def test_disconnecting_does_not_touch_a_gh_file_without_our_tokens(
-    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    # The user signed in to the same account with a gh that knows no "users" yet.
-    own_login = "# mine\ngithub.com:\n    user: alice\n    oauth_token: gho_own\n"
-    opted_in_host.gh_hosts.write_text(own_login)
-    answers[_HOST] = {"connected": False}
-    h.configure_host_gh("http://srv", _HOST)
-    assert opted_in_host.gh_hosts.read_text() == own_login
-
-
-def test_connected_answer_without_a_token_signs_nobody_out(
-    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    before = opted_in_host.gh_hosts.read_text()
-    answers[_HOST] = {"connected": True}
-    h.configure_host_gh("http://srv", _HOST)
-    assert opted_in_host.gh_hosts.read_text() == before
-
-
-def test_accounts_are_signed_out_later_when_the_gh_file_could_not_be_parsed(
-    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
-) -> None:
-    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
-    signed_in = opted_in_host.gh_hosts.read_text()
-    answers[_HOST] = {"connected": False}
-    opted_in_host.gh_hosts.write_text("github.com: [\n")
-    h.configure_host_gh("http://srv", _HOST)
-    assert opted_in_host.gh_hosts.read_text() == "github.com: [\n"
-    opted_in_host.gh_hosts.write_text(signed_in)
-    h.configure_host_gh("http://srv", _HOST)
-    assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
-
-
-def test_gh_login_made_while_waiting_for_the_ledger_is_kept(
-    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def user_signs_in(entry: install_ledger.ExternalConfigEntry) -> None:
-        if entry.format != install_ledger.GH_TOKEN_FORMAT:
-            return
-        opted_in_host.gh_hosts.parent.mkdir(exist_ok=True)
-        opted_in_host.gh_hosts.write_text(
-            "github.com:\n    users:\n        me:\n            oauth_token: gho_own\n"
-            "ghe.example.com:\n    oauth_token: work\n"
-        )
-
-    monkeypatch.setattr(h, "record_external_config", user_signs_in)
-    opted_in_host.start()
-    hosts = _hosts_yml(opted_in_host)
-    assert hosts["ghe.example.com"] == {"oauth_token": "work"}
-    assert hosts["github.com"]["users"]["me"] == {"oauth_token": "gho_own"}
-    assert hosts["github.com"]["oauth_token"] == "ghu_first"
-
-
-_KILLED_AFTER_SIGN_IN = """
-import os, sys
-import omnigent.git_credential_github as h
-
-real_replace = os.replace
-
-def replace(source, target):
-    real_replace(source, target)
-    if str(target).endswith("hosts.yml"):
-        os._exit(9)
-
-os.replace = replace
-h._fetch = lambda *args: {"connected": True, "login": "alice", "token": "ghu_alice"}
-h.configure_host_gh(*sys.argv[1:])
-"""
-
-
-def test_token_is_recognised_after_a_host_was_killed_right_after_writing_it(
-    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
-) -> None:
-    killed = subprocess.run([sys.executable, "-c", _KILLED_AFTER_SIGN_IN, "http://srv", _HOST])
-    assert killed.returncode == 9
-    assert opted_in_host.gh_token() == "ghu_alice"
-    answers[_HOST] = _BOB
-    assert h.configure_host_gh("http://srv", _HOST)
-    assert list(_hosts_yml(opted_in_host)["github.com"]["users"]) == ["bob"]
 
 
 def test_unreadable_ledger_does_not_stop_the_gh_login(

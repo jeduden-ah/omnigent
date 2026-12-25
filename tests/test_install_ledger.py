@@ -248,9 +248,9 @@ def test_record_and_remove_launch_agent_preserves_other_entries(
     assert removed.entries.launch_agents == [unrelated]
 
 
-def _gh_entry(path: str, source: str = "recorded") -> install_ledger.ExternalConfigEntry:
+def _git_config_entry(path: str, source: str = "recorded") -> install_ledger.ExternalConfigEntry:
     return install_ledger.ExternalConfigEntry(
-        path=path, marker="github.com", format=install_ledger.GH_TOKEN_FORMAT, source=source
+        path=path, marker="m", format=install_ledger.GIT_CREDENTIAL_HELPER_FORMAT, source=source
     )
 
 
@@ -258,9 +258,9 @@ def test_reinstall_keeps_the_newer_record(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     # Recorded before the installer ran, then by the installed version.
-    install_ledger.record_external_config(_gh_entry("/gh", "before-install"))
+    install_ledger.record_external_config(_git_config_entry("/gitconfig", "before-install"))
     install_ledger.write_install_ledger_from_env()
-    install_ledger.record_external_config(_gh_entry("/gh", "after-install"))
+    install_ledger.record_external_config(_git_config_entry("/gitconfig", "after-install"))
     ledger = install_ledger.write_install_ledger_from_env()
     assert [e.source for e in ledger.entries.injected_external_config] == ["after-install"]
 
@@ -284,14 +284,14 @@ def test_concurrent_records_are_all_kept(
         elif index % 5 == 1:
             install_ledger.backfill_install_ledger(deep=False)
         else:
-            install_ledger.record_external_config(_gh_entry(f"/gh{index}"))
+            install_ledger.record_external_config(_git_config_entry(f"/gitconfig{index}"))
 
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(record, range(40)))
     ledger = install_ledger.resolve_uninstall_ledger()
     assert ledger is not None
     paths = {e.path for e in ledger.entries.injected_external_config}
-    assert paths == {f"/gh{i}" for i in range(40) if i % 5 > 1}
+    assert paths == {f"/gitconfig{i}" for i in range(40) if i % 5 > 1}
     if installed:
         assert {e.label for e in ledger.entries.launch_agents} == {str(i) for i in range(0, 40, 5)}
     assert not list((tmp_path / "data").glob("*.tmp"))

@@ -465,10 +465,15 @@ class _SelfHostedHost:
     def start(self) -> None:
         host_connect.run_host_process(self.url, self.home / "config" / "config.yaml")
 
+    @property
+    def session_gh_hosts(self) -> Path:
+        """gh's hosts.yml for the sessions of this host. ``gh_hosts`` is the user's own."""
+        gh_dirs = list((self.home / "data" / "run" / "gh").glob("*"))
+        assert len(gh_dirs) == 1, gh_dirs
+        return gh_dirs[0] / "hosts.yml"
+
     def gh_token(self) -> str | None:
-        if not self.gh_hosts.exists():
-            return None
-        return yaml.safe_load(self.gh_hosts.read_text())["github.com"]["oauth_token"]
+        return yaml.safe_load(self.session_gh_hosts.read_text())["github.com"]["oauth_token"]
 
     def git(
         self, *args: str, stdin: str = "", cwd: Path | None = None

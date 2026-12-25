@@ -13,6 +13,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -788,7 +789,7 @@ time.sleep(120)
 """
 
 
-@pytest.mark.parametrize("tool", ["flock", "perl", None])
+@pytest.mark.parametrize("tool", ["flock", "perl", "broken flock", None])
 def test_uninstall_stops_only_a_process_it_can_identify(
     opted_in_host: fixtures._SelfHostedHost, tool: str | None
 ) -> None:
@@ -801,7 +802,11 @@ def test_uninstall_stops_only_a_process_it_can_identify(
             link = tools / program.name
             if program.name not in {"ps", "flock", "perl"} - {tool} and not link.exists():
                 link.symlink_to(program)
-    if tool and not (tools / tool).exists():
+    if tool == "broken flock":  # as on a file system without locks
+        (tools / "flock").write_text("#!/bin/sh\nexit 71\n")
+        (tools / "flock").chmod(0o755)
+        tool = None
+    elif tool and not (tools / tool).exists():
         pytest.skip(f"{tool} is not installed")
     host = subprocess.Popen(
         [sys.executable, "-c", _HOLD_LOCK, str(data_dir)], stdout=subprocess.PIPE
@@ -809,6 +814,8 @@ def test_uninstall_stops_only_a_process_it_can_identify(
     try:
         assert host.stdout is not None
         assert host.stdout.readline() == b"held\n"
+        # Without ps the script cannot tell a stopped child that nobody waited for.
+        threading.Thread(target=host.wait, daemon=True).start()
         host_record = _record_host(data_dir, "http://srv", host.pid)
         # Its record outlived the host, and the pid now belongs to something else.
         with _started(["sleep", "120"]) as unrelated:

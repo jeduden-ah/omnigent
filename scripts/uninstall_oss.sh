@@ -555,11 +555,13 @@ remove_git_credential_helper() {
   fi
   if [ "$DRY_RUN" = true ]; then
     record_action git_credential_helper "$path" remove reported "" "would remove the git credential helper"
+    CREDENTIAL_FOUND=true
     return 0
   fi
   # git takes the same lock before it edits this file.
   if replace_file "$path" "$path.lock" print_without_helper "$2"; then
     record_action git_credential_helper "$path" remove done "" "removed the git credential helper"
+    CREDENTIAL_FOUND=true
   else
     record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $GIT_HELPER_MODULE by hand"
   fi
@@ -573,10 +575,12 @@ remove_gh_token() {
   fi
   if [ "$DRY_RUN" = true ]; then
     record_action gh_token "$path" remove reported "" "would remove the brokered GitHub token"
+    CREDENTIAL_FOUND=true
     return 0
   fi
   if replace_file "$path" "$path.omnigent.tmp.$$" print_without_app_tokens ""; then
     record_action gh_token "$path" remove done "" "removed the brokered GitHub token; run gh auth login to use gh again"
+    CREDENTIAL_FOUND=true
   else
     record_action gh_token "$path" remove failed "" "could not write the file; run gh auth logout"
   fi
@@ -626,6 +630,7 @@ recorded_github_credentials() {
 # Remove what gives git and gh the owner's GitHub token. No gate: without Omnigent the
 # helper only breaks git, and the token would stay usable.
 cleanup_github_credentials() {
+  CREDENTIAL_FOUND=false
   data_dir="$(state_home)"
   helper_end=""
   if ! has_target cli; then # only this data directory goes, so other hosts keep their helper
@@ -652,6 +657,20 @@ cleanup_github_credentials() {
     esac
   done <"$credentials_file"
   rm -f "$credentials_file"
+  if [ "$CREDENTIAL_FOUND" = true ]; then
+    warn_about_running_hosts "$data_dir"
+  fi
+}
+
+# Only a warning: the pid in a record can belong to another process by now.
+warn_about_running_hosts() {
+  for record in "$1"/daemons/*.json; do
+    [ -f "$record" ] || continue
+    pid="$(awk -F '[:,]' '/^ *"pid":/ { print $2 + 0; exit }' "$record" 2>/dev/null)"
+    if [ "${pid:-0}" -gt 0 ] && is_pid_alive "$pid"; then
+      record_action host "$record" stop reported "" "pid $pid may be an Omnigent host that is still running and would write the GitHub token back; stop it and run the uninstall again"
+    fi
+  done
 }
 
 cleanup_external_configs() {

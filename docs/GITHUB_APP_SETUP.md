@@ -227,22 +227,22 @@ checks again every 30 minutes, so connecting or disconnecting GitHub takes effec
 within that time, or at once if you restart the host. After you disconnect, your
 own git credential helpers work again.
 
-If the host gets a new host id or connects to another server, the entry of the
-earlier one is removed, unless a host of the same installation is still running
-with it. The same goes for its GitHub login in `hosts.yml`. If you connect a
-different GitHub account, the host removes the login of the earlier one, unless
-another running host uses it. Hosts with different GitHub accounts keep each
-other's login there, and gh uses the account of the host that wrote last.
+If the host gets a new host id or connects to another server, the git entry and
+the GitHub login of the earlier one are removed, unless a host of the same data
+directory is still running with them. If you connect a different GitHub account,
+the host removes the login of the earlier one from `hosts.yml`, unless another
+running host of the same data directory uses it. Hosts with different GitHub
+accounts keep each other's login there, and gh uses the account of the host that
+wrote last. Hosts with different data directories do not know about each other, so
+one can sign out an account that the other still uses. The other signs in again
+within 30 minutes.
 
-`omnigent uninstall` stops the host service and the running hosts, then removes the helpers and every GitHub App
-token (`ghu_...`) that gh has for `github.com`. That includes one from another
-GitHub App, if you gave it to gh yourself. Logins made with `gh auth login` and
-personal access tokens stay. The uninstaller recognises a running host by the lock
-it holds, which it checks with `flock` or `perl`. It reports a process that it could
-not check and leaves it running. If that is a host, stop it and uninstall again,
-because it would write the token back. `omnigent uninstall state --purge` removes only the
-helpers that belong to the data directory it deletes. If another installation
-shares the same `hosts.yml`, its running host signs gh in again within 30 minutes.
+`omnigent uninstall` removes the helpers and every GitHub App token (`ghu_...`)
+that gh has for `github.com`. That includes one from another GitHub App, if you
+gave it to gh yourself. Logins made with `gh auth login` and personal access
+tokens stay. `omnigent uninstall state --purge` removes only the helpers that
+belong to the data directory it deletes. If another installation shares the same
+`hosts.yml`, its running host signs gh in again within 30 minutes.
 
 ### Limits
 
@@ -256,6 +256,10 @@ shares the same `hosts.yml`, its running host signs gh in again within 30 minute
   `COPILOT_GITHUB_TOKEN`.
 - After you disconnect, the last token stays in `hosts.yml` and can work for up
   to 8 hours. Run `gh auth logout` to remove it from the machine.
+- The uninstaller does not stop every running host, and a host that keeps running
+  writes the GitHub token back. Stop your hosts first with `omnigent host stop`, and
+  a host service with `omnigent host disable`. The uninstaller warns if a process
+  may be a host that still runs. In that case stop it and run the uninstall again.
 - If you unset the variable and restart the host, the server stops giving it
   credentials, but the helper stays in your git config and keeps your own helpers
   from being used. To remove it, disconnect GitHub first and wait until the helper

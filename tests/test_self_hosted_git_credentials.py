@@ -1103,6 +1103,28 @@ def test_disconnecting_leaves_gh_signed_in_as_another_account(
     assert left["github.com"]["users"] == {login: {"oauth_token": token}}
 
 
+def test_disconnecting_does_not_touch_a_gh_file_without_our_tokens(
+    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
+) -> None:
+    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
+    # The user signed in to the same account with a gh that knows no "users" yet.
+    own_login = "# mine\ngithub.com:\n    user: alice\n    oauth_token: gho_own\n"
+    opted_in_host.gh_hosts.write_text(own_login)
+    answers[_HOST] = {"connected": False}
+    h.configure_host_gh("http://srv", _HOST)
+    assert opted_in_host.gh_hosts.read_text() == own_login
+
+
+def test_connected_answer_without_a_token_signs_nobody_out(
+    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
+) -> None:
+    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
+    before = opted_in_host.gh_hosts.read_text()
+    answers[_HOST] = {"connected": True}
+    h.configure_host_gh("http://srv", _HOST)
+    assert opted_in_host.gh_hosts.read_text() == before
+
+
 def test_accounts_are_signed_out_later_when_the_gh_file_could_not_be_parsed(
     opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
 ) -> None:

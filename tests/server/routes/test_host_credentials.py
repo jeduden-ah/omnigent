@@ -429,3 +429,13 @@ def test_bearer_that_omnigent_never_verified_gets_no_credential(
         headers["X-Forwarded-Email"] = owner
     resp = TestClient(app).get(f"/v1/hosts/{_SELF_HOSTED}/credentials/github", headers=headers)
     assert resp.status_code == 401
+
+
+@pytest.mark.parametrize("host_id", [_SELF_HOSTED, _MANAGED, "no-such-host"])
+def test_refused_login_does_not_look_like_a_disconnected_owner(
+    signed_in_server: _SignedInServer, host_id: str
+) -> None:
+    """A host removes its git helper on "unknown credential provider", so a refusal must differ."""
+    resp = signed_in_server.credential(host_id, signed_in_server.bearer(_OTHER_USER))
+    assert resp.status_code == 404
+    assert "unknown credential provider" not in resp.text, resp.text

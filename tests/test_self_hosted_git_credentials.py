@@ -123,6 +123,8 @@ async def test_hello_declares_the_opt_in_of_a_self_hosted_host(
     managed: bool,
 ) -> None:
     monkeypatch.setenv(fixtures._OPT_IN_ENV_VAR, opt_in)
+    # The setup would keep retrying during later tests, in their data directories.
+    monkeypatch.setattr(h, "_SETUP_RETRY_DELAYS_S", ())
     if managed:
         monkeypatch.setenv("IS_SANDBOX", "1")
     process = host_connect.HostProcess(HostIdentity(_HOST, "workstation"), self_hosted_host.url)

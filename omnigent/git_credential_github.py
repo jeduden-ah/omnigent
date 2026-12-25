@@ -286,6 +286,7 @@ def _with_helper(config: str, helper: str, host_arguments: list[str]) -> str:
 
 # Each host holds the lock of its own entry for as long as it runs.
 _entry_locks: dict[Path, FileLock] = {}
+_CLAIM_TIMEOUT_S = 2.0
 
 
 def _entry_lock_path(host_arguments: list[str]) -> Path:
@@ -305,19 +306,27 @@ def _claim_entry(host_arguments: list[str]) -> None:
     with contextlib.suppress(OSError):
         lock = _entry_lock(_entry_lock_path(host_arguments))
         if not lock.is_locked:
-            lock.acquire()
+            lock.acquire(timeout=_CLAIM_TIMEOUT_S)  # another host may be checking it
+
+
+def _take_if_stopped(lock_path: Path) -> FileLock | None:
+    """The acquired lock of an entry, or ``None`` when its host runs or that is unclear."""
+    try:
+        lock = _entry_lock(lock_path)
+        if lock.is_locked:
+            return None
+        lock.acquire()
+    except OSError:
+        return None
+    return lock
 
 
 def _is_running(lock_path: Path) -> bool:
     """Whether a host holds the lock of its entry, or that cannot be told."""
-    try:
-        lock = _entry_lock(lock_path)
-        if lock.is_locked:
-            return True
-        lock.acquire()
-        lock.release()
-    except OSError:
+    lock = _take_if_stopped(lock_path)
+    if lock is None:
         return True
+    lock.release()
     return False
 
 
@@ -346,38 +355,38 @@ def _note_gh_logins(note: Path, logins: set[str]) -> bool:
     return True
 
 
-def _other_gh_logins(own: Path) -> tuple[set[str], dict[Path, set[str]]]:
+# Follows an account in a note that gh knew before, with its token in the keyring.
+_KEYRING_MARK = " keyring"
+
+
+def _account_names(noted: Iterable[str]) -> set[str]:
+    return {account.removesuffix(_KEYRING_MARK) for account in noted}
+
+
+@contextlib.contextmanager
+def _other_gh_logins(own: Path) -> Iterator[tuple[set[str], dict[Path, set[str]]]]:
     """The accounts of this data directory's other hosts.
 
-    :returns: Those of running hosts, and those of stopped ones by note.
+    Yields those of running hosts, and those of stopped ones by note. A stopped host
+    that starts meanwhile waits in :func:`_claim_entry` until the caller is done.
     """
     running: set[str] = set()
     stopped = {}
-    for note in set(own.parent.glob("*.gh-logins")) - {own}:
-        if _is_running(note.with_suffix(".lock")):
-            running |= _noted_gh_logins(note)
-        else:
-            stopped[note] = _noted_gh_logins(note)
-    return running, stopped
+    with contextlib.ExitStack() as held:
+        for note in set(own.parent.glob("*.gh-logins")) - {own}:
+            lock = _take_if_stopped(note.with_suffix(".lock"))
+            if lock is None:
+                running |= _noted_gh_logins(note)
+            else:
+                held.callback(lock.release)
+                stopped[note] = _noted_gh_logins(note)
+        yield running, stopped
 
 
 def _delete_notes(notes: Iterable[Path]) -> None:
     for note in notes:
         with contextlib.suppress(OSError):
             note.unlink()
-
-
-def _start_gh_login(host_arguments: list[str], login: str) -> set[str]:
-    """Note *login* for this host, and take over the notes of hosts that no longer run.
-
-    :returns: The accounts to sign out: noted there, and used by no running host.
-    """
-    own = _gh_logins_note(host_arguments)
-    running, stopped = _other_gh_logins(own)
-    earlier = _noted_gh_logins(own).union(*stopped.values())
-    if _note_gh_logins(own, earlier | {login}):
-        _delete_notes(stopped)
-    return earlier - running - {login}
 
 
 def _without_leftovers(config: str, host_arguments: list[str]) -> str:
@@ -742,63 +751,100 @@ def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = N
     :returns: ``True`` when written; ``False`` on any filesystem error, or when a
         self-hosted host's file was left alone.
     """
-    hosts_path = _gh_hosts_path()
-    earlier_logins: set[str] = set()
     if host_arguments is not None:
-        # Before the file is read, because this can wait for another process, and before
-        # the token is written, so that a stop in between leaves nothing unrecorded.
-        _record_for_uninstall(
-            ExternalConfigEntry(path=str(hosts_path), marker="github.com", format=GH_TOKEN_FORMAT)
-        )
-        earlier_logins = _start_gh_login(host_arguments, login)
+        return _sign_in_self_hosted(host_arguments, login, token)
 
     def edit(hosts: dict) -> bool:
         entry = hosts.get("github.com")
-        if not isinstance(entry, dict):
-            entry = {}
-        entry.update({"oauth_token": token, "user": login, "git_protocol": "https"})
-        if host_arguments is not None:
-            _sign_out(entry, earlier_logins)
+        hosts["github.com"] = entry if isinstance(entry, dict) else {}
+        hosts["github.com"].update(_active_login(login, token))
+        return True
+
+    return _edit_gh_hosts(_gh_hosts_path(), edit, self_hosted=False)
+
+
+def _active_login(login: str, token: str) -> dict[str, str]:
+    return {"oauth_token": token, "user": login, "git_protocol": "https"}
+
+
+def _sign_in_self_hosted(host_arguments: list[str], login: str, token: str) -> bool:
+    """Sign gh in as *login*, and out of the accounts only this or a stopped host used."""
+    hosts_path = _gh_hosts_path()
+    # Before the file is read, because this can wait for another process, and before
+    # the token is written, so that a stop in between leaves nothing unrecorded.
+    _record_for_uninstall(
+        ExternalConfigEntry(path=str(hosts_path), marker="github.com", format=GH_TOKEN_FORMAT)
+    )
+    own = _gh_logins_note(host_arguments)
+    with _other_gh_logins(own) as (running, stopped):
+        noted = _noted_gh_logins(own).union(*stopped.values())
+        in_keyring = login + _KEYRING_MARK
+        account = in_keyring if in_keyring in noted | running else login
+        if _note_gh_logins(own, noted | {account}):
+            _delete_notes(stopped)
+
+        def edit(hosts: dict) -> bool:
+            nonlocal account
+            entry = hosts.get("github.com")
+            entry = entry if isinstance(entry, dict) else {}
             # gh auth logout and switch only know the accounts listed under "users".
             users = entry.get("users")
             users = dict(users) if isinstance(users, dict) else {}
-            account = users.get(login)
-            users[login] = {**(account if isinstance(account, dict) else {}), "oauth_token": token}
+            if isinstance(entry.get("user"), str) and not entry.get("oauth_token"):
+                users.setdefault(entry["user"], {})
+            if login in users and not _gh_token(users[login]):
+                account = in_keyring
+                _note_gh_logins(own, noted | {account})
             entry["users"] = users
-        hosts["github.com"] = entry
-        return True
+            _sign_out(entry, noted, keep=_account_names(running) | {login})
+            known = users.get(login)
+            users[login] = {**(known if isinstance(known, dict) else {}), "oauth_token": token}
+            entry.update(_active_login(login, token))
+            hosts["github.com"] = entry
+            return True
 
-    written = _edit_gh_hosts(hosts_path, edit, self_hosted=host_arguments is not None)
-    if written and host_arguments is not None:
-        _note_gh_logins(_gh_logins_note(host_arguments), {login})
+        written = _edit_gh_hosts(hosts_path, edit, self_hosted=True)
+        if written:
+            _note_gh_logins(own, {account})
     return written
 
 
-def _sign_out(entry: dict, logins: set[str]) -> bool:
-    """Remove the brokered tokens of *logins* from gh's ``github.com`` entry.
+def _gh_token(account: object) -> str:
+    """The token in a gh account entry, empty when gh keeps it in the keyring."""
+    return str(account.get("oauth_token") or "") if isinstance(account, dict) else ""
 
-    As with ``gh auth logout``, another account becomes the active one.
+
+def _sign_out(entry: dict, noted: set[str], *, keep: set[str]) -> bool:
+    """Remove the brokered tokens of the *noted* accounts from gh's ``github.com`` entry.
+
+    An account that gh knew before stays without the token, and gh uses the keyring
+    again. If the active account goes, another one becomes active.
 
     :returns: Whether anything was removed.
     """
 
     def is_brokered(account: object) -> bool:
-        token = account.get("oauth_token") if isinstance(account, dict) else None
-        return str(token).startswith(_APP_USER_TOKEN_PREFIX)
+        return _gh_token(account).startswith(_APP_USER_TOKEN_PREFIX)
 
     users = entry.get("users")
     users = users if isinstance(users, dict) else {}
-    gone = {login for login in logins if is_brokered(users.get(login))}
-    for login in gone:
-        del users[login]
-    if entry.get("user") in logins and is_brokered(entry):
-        gone.add(entry.pop("user"))
-        del entry["oauth_token"]
-        for login, account in users.items():
-            if isinstance(account, dict) and account.get("oauth_token"):
-                entry.update({"user": login, "oauth_token": account["oauth_token"]})
-                break
-    return bool(gone)
+    changed = False
+    for login in _account_names(noted) - keep:
+        if is_brokered(users.get(login)):
+            changed = True
+            del users[login]["oauth_token"]
+            if login + _KEYRING_MARK not in noted:
+                del users[login]
+        if entry.get("user") == login and is_brokered(entry):
+            changed = True
+            del entry["user"], entry["oauth_token"]
+            # The same account from the keyring, else one of the user's own, else any.
+            others = sorted(users, key=lambda name: (name != login, is_brokered(users[name])))
+            if others:
+                entry["user"] = others[0]
+            if others and _gh_token(users[others[0]]):
+                entry["oauth_token"] = _gh_token(users[others[0]])
+    return changed
 
 
 def _sign_out_stopped_hosts(host_arguments: list[str]) -> None:
@@ -807,19 +853,20 @@ def _sign_out_stopped_hosts(host_arguments: list[str]) -> None:
     This host's own account stays until its token expires.
     """
     own = _gh_logins_note(host_arguments)
-    running, stopped = _other_gh_logins(own)
-    logins = set().union(*stopped.values()) - running - _noted_gh_logins(own)
+    with _other_gh_logins(own) as (running, stopped):
+        noted = set().union(*stopped.values())
+        keep = _account_names(running | _noted_gh_logins(own))
 
-    def edit(hosts: dict) -> bool:
-        entry = hosts.get("github.com")
-        if not isinstance(entry, dict) or not _sign_out(entry, logins):
-            return False
-        if not entry.get("oauth_token"):
-            del hosts["github.com"]
-        return True
+        def edit(hosts: dict) -> bool:
+            entry = hosts.get("github.com")
+            if not isinstance(entry, dict) or not _sign_out(entry, noted, keep=keep):
+                return False
+            if not any(entry.get(key) for key in ("users", "user", "oauth_token")):
+                del hosts["github.com"]
+            return True
 
-    if stopped and _edit_gh_hosts(_gh_hosts_path(), edit, self_hosted=True):
-        _delete_notes(stopped)
+        if stopped and _edit_gh_hosts(_gh_hosts_path(), edit, self_hosted=True):
+            _delete_notes(stopped)
 
 
 def _edit_gh_hosts(hosts_path: Path, edit: Callable[[dict], bool], *, self_hosted: bool) -> bool:

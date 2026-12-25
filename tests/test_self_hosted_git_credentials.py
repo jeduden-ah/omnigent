@@ -45,8 +45,8 @@ _BOB = {**_CONNECTED, "login": "bob", "token": "ghu_bob"}
 _KEYRING_LOGIN = """github.com:
     git_protocol: https
     users:
+        aaron: {}
         alice:
-        me: {}
     user: alice
 """
 
@@ -842,7 +842,7 @@ def test_uninstall_keeps_accounts_whose_token_is_in_the_keyring(
     _uninstall(opted_in_host, "--yes")
     github = _hosts_yml(opted_in_host)["github.com"]
     assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
-    assert set(github["users"]) == {"alice", "me"}
+    assert set(github["users"]) == {"aaron", "alice"}
 
 
 def test_uninstall_does_not_warn_when_there_is_nothing_of_ours_to_remove(
@@ -1225,9 +1225,23 @@ def test_signing_out_keeps_the_users_own_keyring_login_to_the_same_account(
     github = _hosts_yml(opted_in_host)["github.com"]
     assert not github["users"]["alice"]
     assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
-    assert set(github["users"]) == {"alice", "me"} | (set() if disconnects else {"bob"})
+    assert set(github["users"]) == {"aaron", "alice"} | (set() if disconnects else {"bob"})
     assert github["user"] == ("alice" if disconnects else "bob")
     assert github.get("oauth_token") == (None if disconnects else "ghu_bob")
+
+
+def test_signing_out_keeps_a_token_of_the_user_that_names_no_account(
+    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
+) -> None:
+    _sign_in_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, opted_in_host.home / "data")
+    hosts = _hosts_yml(opted_in_host)
+    del hosts["github.com"]["user"]
+    hosts["github.com"]["oauth_token"] = "gho_own"
+    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
+    answers[_HOST] = {"connected": False}
+    h.configure_host_gh("http://srv", _HOST)
+    assert opted_in_host.gh_token() == "gho_own"
+    assert "ghu_alice" not in opted_in_host.gh_hosts.read_text()
 
 
 def test_signing_in_keeps_a_keyring_login_that_is_not_listed_under_users(

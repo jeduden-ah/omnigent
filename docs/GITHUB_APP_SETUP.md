@@ -260,6 +260,12 @@ belong to the data directory it deletes. If another installation shares the same
   writes the GitHub token back. Stop your hosts first with `omnigent host stop`, and
   a host service with `omnigent host disable`. The uninstaller warns if a process
   may be a host that still runs. In that case stop it and run the uninstall again.
+  It also names a host service that is still installed, with the command that
+  removes it.
+- If gh keeps your own login in the system keyring, it stays there. While a host is
+  signed in to the same GitHub account, gh uses the token from the host. Once that
+  token is removed, gh uses your own login again. After an uninstall you may have to
+  run `gh auth switch` to make your account the active one.
 - If you unset the variable and restart the host, the server stops giving it
   credentials, but the helper stays in your git config and keeps your own helpers
   from being used. To remove it, disconnect GitHub first and wait until the helper

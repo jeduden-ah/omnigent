@@ -553,15 +553,14 @@ remove_git_credential_helper() {
   if [ "$(print_without_helper "$path" "$2" 2>/dev/null)" = "$(cat "$path" 2>/dev/null)" ]; then
     return 0
   fi
+  HOST_WAS_OPTED_IN=true
   if [ "$DRY_RUN" = true ]; then
     record_action git_credential_helper "$path" remove reported "" "would remove the git credential helper"
-    CREDENTIAL_FOUND=true
     return 0
   fi
   # git takes the same lock before it edits this file.
   if replace_file "$path" "$path.lock" print_without_helper "$2"; then
     record_action git_credential_helper "$path" remove done "" "removed the git credential helper"
-    CREDENTIAL_FOUND=true
   else
     record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $GIT_HELPER_MODULE by hand"
   fi
@@ -573,14 +572,13 @@ remove_gh_token() {
   if [ "$(print_without_app_tokens "$path" 2>/dev/null)" = "$(cat "$path" 2>/dev/null)" ]; then
     return 0
   fi
+  HOST_WAS_OPTED_IN=true
   if [ "$DRY_RUN" = true ]; then
     record_action gh_token "$path" remove reported "" "would remove the brokered GitHub token"
-    CREDENTIAL_FOUND=true
     return 0
   fi
   if replace_file "$path" "$path.omnigent.tmp.$$" print_without_app_tokens ""; then
-    record_action gh_token "$path" remove done "" "removed the brokered GitHub token; run gh auth login to use gh again"
-    CREDENTIAL_FOUND=true
+    record_action gh_token "$path" remove done "" "removed the brokered GitHub token; run gh auth switch or gh auth login to use gh again"
   else
     record_action gh_token "$path" remove failed "" "could not write the file; run gh auth logout"
   fi
@@ -630,21 +628,25 @@ recorded_github_credentials() {
 # Remove what gives git and gh the owner's GitHub token. No gate: without Omnigent the
 # helper only breaks git, and the token would stay usable.
 cleanup_github_credentials() {
-  CREDENTIAL_FOUND=false
+  HOST_WAS_OPTED_IN=false
   data_dir="$(state_home)"
   helper_end=""
   if ! has_target cli; then # only this data directory goes, so other hosts keep their helper
     helper_end="$(helper_end_for "$data_dir")"
   fi
   credentials_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  recorded_github_credentials >"$credentials_file"
+  if [ -s "$credentials_file" ] || ls "$data_dir"/run/git-credentials/*.gh-logins >/dev/null 2>&1; then
+    HOST_WAS_OPTED_IN=true
+  fi
   {
-    recorded_github_credentials
     # The usual places too, in case a host could not record them.
     printf 'git_credential_helper\t%s\n' "$(resolve_link "$(global_git_config)")"
     if has_target cli || ls "$data_dir"/run/git-credentials/*.gh-logins >/dev/null 2>&1; then
       printf 'gh_token\t%s\n' "$(resolve_link "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml")"
     fi
-  } | awk '!seen[$0]++' >"$credentials_file"
+  } >>"$credentials_file"
+  sort -u -o "$credentials_file" "$credentials_file"
   while IFS="$TAB" read -r format path; do
     [ -f "$path" ] || continue
     if [ ! -r "$path" ]; then
@@ -657,7 +659,7 @@ cleanup_github_credentials() {
     esac
   done <"$credentials_file"
   rm -f "$credentials_file"
-  if [ "$CREDENTIAL_FOUND" = true ]; then
+  if [ "$HOST_WAS_OPTED_IN" = true ]; then
     warn_about_running_hosts "$data_dir"
   fi
 }
@@ -671,6 +673,18 @@ warn_about_running_hosts() {
       record_action host "$record" stop reported "" "pid $pid may be an Omnigent host that is still running and would write the GitHub token back; stop it and run the uninstall again"
     fi
   done
+}
+
+# Only a report: without the ledger, whose service this is cannot be told for sure.
+report_remaining_host_service() {
+  unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omnigent-host.service"
+  if [ -f "$unit" ]; then
+    record_action launch_agent "$unit" unload reported "" "a host service is still installed; to remove it, run: systemctl --user disable --now omnigent-host.service; rm '$unit'"
+  fi
+  unit="$HOME/Library/LaunchAgents/ai.omnigent.host.plist"
+  if [ -f "$unit" ]; then
+    record_action launch_agent "$unit" unload reported "" "a host service is still installed; to remove it, run: launchctl bootout gui/$(id -u)/ai.omnigent.host; rm '$unit'"
+  fi
 }
 
 cleanup_external_configs() {
@@ -922,6 +936,9 @@ fi
 report_shared_deps
 if has_target cli; then
   uninstall_wheel
+  if [ "$DRY_RUN" = false ]; then # which leaves a recorded service in place too
+    report_remaining_host_service
+  fi
 fi
 
 if [ "$JSON" = true ]; then

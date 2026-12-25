@@ -490,3 +490,24 @@ def test_ledger_entries_survive_later_cli_runs_and_a_reinstall(
     opted_in_host.github_token = "ghu_second"
     opted_in_host.start()
     assert paths() == recorded
+
+
+def test_uninstall_keeps_the_files_when_the_edit_fails_halfway(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    opted_in_host.start()
+    config = opted_in_host.gitconfig.read_text()
+    hosts = opted_in_host.gh_hosts.read_text()
+    fake_awk = opted_in_host.home / "bin" / "awk"
+    fake_awk.parent.mkdir()
+    # Fails only on the two edits, the only programs that print whole files.
+    fake_awk.write_text(
+        '#!/bin/sh\ncase "$*" in *"print line[i]"* | *BROKERED_TOKEN*) exit 2 ;; esac\n'
+        f'exec "{shutil.which("awk")}" "$@"\n'
+    )
+    fake_awk.chmod(0o755)
+    with pytest.raises(AssertionError, match="failed"):
+        _uninstall(opted_in_host, "--yes")
+    assert opted_in_host.gitconfig.read_text() == config
+    assert opted_in_host.gh_hosts.read_text() == hosts
+    assert not list(opted_in_host.home.rglob("*.lock"))

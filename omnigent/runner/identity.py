@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import signal
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -205,44 +206,72 @@ def strip_server_secrets(env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if key not in SERVER_SECRET_ENV_VARS}
 
 
-# What :func:`withhold_server_secrets` took out of the environment.
+# Guards the three names below and every move between them and ``os.environ``. It
+# is never held while the body of a :func:`server_secrets_withheld` block runs.
+# Reentrant, so that a signal handler cannot deadlock on its own thread.
+_withheld_lock = threading.RLock()
+# What was taken out of the environment.
 _withheld: dict[str, str] = {}
+# The names in ``_withheld`` that go back when the last open block closes.
+_withheld_by_blocks: set[str] = set()
+_open_blocks = 0
+
+
+def _withhold() -> list[str]:
+    """Move the secrets out of ``os.environ``. The caller holds the lock."""
+    taken = []
+    for name in SERVER_SECRET_ENV_VARS:
+        value = os.environ.pop(name, None)
+        if value is not None:
+            _withheld[name] = value
+            taken.append(name)
+    return taken
 
 
 def drop_server_secrets() -> None:
     """Remove :data:`SERVER_SECRET_ENV_VARS` from this process for good.
 
     For processes that never need them again, so that no child inherits them.
+    An open :func:`server_secrets_withheld` block does not bring them back.
     """
-    _withheld.clear()
-    for name in SERVER_SECRET_ENV_VARS:
-        os.environ.pop(name, None)
+    with _withheld_lock:
+        _withhold()
+        _withheld.clear()
+        _withheld_by_blocks.clear()
 
 
-def withhold_server_secrets() -> list[str]:
+def withhold_server_secrets() -> None:
     """Keep :data:`SERVER_SECRET_ENV_VARS` out of the programs this process starts.
 
-    The few places that need the secrets read :func:`server_environment` instead of
-    ``os.environ``.
-
-    :returns: The names that were in the environment.
+    This lasts for the life of the process, also when it is called inside a
+    :func:`server_secrets_withheld` block. The few places that need the secrets
+    read :func:`server_environment` instead of ``os.environ``.
     """
-    taken = [name for name in SERVER_SECRET_ENV_VARS if name in os.environ]
-    for name in taken:
-        _withheld[name] = os.environ.pop(name)
-    return taken
+    with _withheld_lock:
+        _withhold()
+        _withheld_by_blocks.clear()
 
 
 @contextmanager
 def server_secrets_withheld() -> Iterator[None]:
-    """Apply :func:`withhold_server_secrets` to a block, as every CLI command does."""
-    taken = withhold_server_secrets()
+    """Apply :func:`withhold_server_secrets` to a block, as every CLI command does.
+
+    The environment belongs to the whole process, so when blocks overlap, also in
+    different threads, the secrets return when the last one closes.
+    """
+    global _open_blocks
+    with _withheld_lock:
+        _open_blocks += 1
+        _withheld_by_blocks.update(_withhold())
     try:
         yield
     finally:
-        for name in taken:
-            if name in _withheld:
-                os.environ[name] = _withheld.pop(name)
+        with _withheld_lock:
+            _open_blocks -= 1
+            if _open_blocks == 0:
+                for name in _withheld_by_blocks:
+                    os.environ[name] = _withheld.pop(name)
+                _withheld_by_blocks.clear()
 
 
 def server_environment() -> dict[str, str]:
@@ -250,7 +279,8 @@ def server_environment() -> dict[str, str]:
 
     Only for the server itself and for starting a process that runs it.
     """
-    return {**os.environ, **_withheld}
+    with _withheld_lock:
+        return {**os.environ, **_withheld}
 
 
 def is_server_secret(name: str) -> bool:

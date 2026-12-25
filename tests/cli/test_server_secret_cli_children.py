@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -123,3 +125,107 @@ def test_host_enable_warns_that_the_key_is_saved_in_the_service_file(
     if saved:
         assert "plain text" in result.output
         assert service.SYSTEMD_UNIT in result.output
+
+
+async def test_bang_command_tells_the_user_that_the_key_was_withheld(
+    key_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.repl import _repl
+
+    fmt: Any = _FakeFmt()
+
+    async def shown_and_sent() -> tuple[list[str], str]:
+        host: Any = _FakeHost()
+        sent = await _repl._run_bang_command("true", host, fmt)
+        return [str(item) for item in host.items], sent
+
+    shown, sent = await shown_and_sent()
+    notes = [line for line in shown if key_name in line]
+    assert len(notes) == 1
+    assert "normal shell" in notes[0]
+    assert "\n" not in notes[0]
+    assert KEY not in "".join(shown)
+    assert key_name not in sent, "the note is for the user, not for the conversation"
+
+    monkeypatch.delenv(key_name)
+    shown, _ = await shown_and_sent()
+    assert not [line for line in shown if "normal shell" in line]
+
+
+@pytest.fixture
+def agent_cli(recorder: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Start an agent CLI the way ``omnigent setup`` does, with the recorder as its binary."""
+    from omnigent.cli_config import _run_opencode_auth_list
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_install_spec",
+        lambda _key: SimpleNamespace(binary=str(recorder)),
+    )
+    return _run_opencode_auth_list
+
+
+def test_setup_command(
+    key_name: str, agent_cli: Callable[[], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent"))
+    monkeypatch.setattr("omnigent.cli._run_configure_harnesses_interactive", agent_cli)
+
+    result = CliRunner().invoke(cli, ["setup"])
+
+    assert result.exit_code == 0, result.output
+    _assert_without_key((tmp_path / "child.env").read_text())
+
+
+@pytest.mark.parametrize(
+    "step", ["_adopt_ambient_credentials", "_run_configure_harnesses_interactive"]
+)
+@pytest.mark.parametrize("fails", [False, True])
+def test_first_run_setup_withholds_the_key_and_gives_it_back(
+    key_name: str,
+    step: str,
+    fails: bool,
+    agent_cli: Callable[[], None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bare ``omnigent run`` goes on to start the local server, which needs the key."""
+    from omnigent import cli as cli_module
+
+    def run_step() -> None:
+        agent_cli()
+        if fails:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "_adopt_ambient_credentials", lambda: None)
+    monkeypatch.setattr(cli_module, "_run_configure_harnesses_interactive", lambda: None)
+    monkeypatch.setattr(cli_module, "_pick_first_run_harness", lambda: None)
+    monkeypatch.setattr(cli_module, step, run_step)
+
+    with pytest.raises(KeyboardInterrupt) if fails else nullcontext():
+        cli_module._resolve_first_run_plan()
+
+    _assert_without_key((tmp_path / "child.env").read_text())
+    assert os.environ.get(key_name) == KEY, "the local server would start without its key"
+
+
+def test_sandbox_wheel_build(
+    key_name: str, recorder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.onboarding.sandboxes import bootstrap
+
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "uv").symlink_to(recorder)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    monkeypatch.delenv("UV_INDEX_URL", raising=False)
+    monkeypatch.setattr(bootstrap, "WHEEL_PACKAGE_PATHS", (".",))
+
+    bootstrap.build_wheels(
+        tmp_path,
+        tgz_path=tmp_path / "wheels.tgz",
+        build_log=tmp_path / "build.log",
+        pypi_proxy="https://pypi.example.com",
+    )
+
+    seen = (tmp_path / "child.env").read_text()
+    _assert_without_key(seen)
+    assert "UV_INDEX_URL=https://pypi.example.com" in seen.splitlines()

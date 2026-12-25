@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import sys
+from collections.abc import Callable
 from types import ModuleType
 from typing import Any
 
@@ -19,6 +20,7 @@ import click
 import httpx
 import pytest
 
+from omnigent.onboarding.sandboxes.base import without_server_secrets
 from omnigent.onboarding.sandboxes.registry import _builtin_contribution, _load_object
 from omnigent.runner.identity import SERVER_SECRET_ENV_VARS
 from tests._helpers.credential_key import KEY_BYTES, encode_key
@@ -146,3 +148,34 @@ def test_launcher_does_not_inject_the_servers_key(
     warnings = [r.getMessage() for r in caplog.records if secret in r.getMessage()]
     assert warnings, "the operator is not told that the name was ignored"
     assert KEY not in caplog.text
+
+
+@pytest.mark.parametrize("spelling", [str.upper, str.lower, str.title])
+@pytest.mark.parametrize("secret", sorted(SERVER_SECRET_ENV_VARS))
+@pytest.mark.parametrize("provider", sorted(REFUSING))
+def test_refusal_does_not_suggest_a_secret_that_every_sandbox_receives(
+    provider: str,
+    secret: str,
+    spelling: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = spelling(secret)
+    with pytest.raises(click.ClickException) as refused:
+        _injected(provider, "config", [name], monkeypatch)
+    message = str(refused.value)
+    assert name in message
+    assert "only the server may have it" in message
+    assert "secret_name" not in message
+    assert "envFrom" not in message
+
+    # Guard: other credentials still get that advice.
+    with pytest.raises(click.ClickException, match="secret_name"):
+        _injected(provider, "config", ["SOME_API_KEY"], monkeypatch)
+
+
+@pytest.mark.parametrize("spelling", [str.upper, str.lower, str.title])
+@pytest.mark.parametrize("secret", sorted(SERVER_SECRET_ENV_VARS))
+def test_names_are_compared_without_case(secret: str, spelling: Callable[[str], str]) -> None:
+    """Windows finds a variable under any spelling of its name."""
+    names = [SAFE, spelling(secret), SAFE.lower()]
+    assert without_server_secrets(names) == [SAFE, SAFE.lower()]

@@ -587,6 +587,54 @@ def test_purging_the_state_keeps_the_helper_of_another_data_directory(
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
 
 
+def _leave_a_gh_login(data_dir: Path) -> Path:
+    gh_dir = data_dir / "run" / "gh" / ("a" * 32)
+    gh_dir.mkdir(parents=True)
+    (gh_dir / "hosts.yml").write_text("ghu_left")
+    return gh_dir
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("name", ["other", 'my "d\'ata" \\ \u00e9 --data-dir x'])
+def test_uninstall_removes_the_gh_logins_of_every_data_directory_it_finds(
+    opted_in_host: fixtures._SelfHostedHost, standalone: bool, name: str
+) -> None:
+    other = opted_in_host.home / name
+    _install_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, other)
+    left = _leave_a_gh_login(other)
+    opted_in_host.start()
+    unrelated = left.with_name("notes")
+    unrelated.mkdir()
+    (unrelated / "hosts.yml").write_text("mine")
+    _standalone_install(opted_in_host)
+
+    _uninstall(opted_in_host, "--dry-run", standalone=standalone)
+    assert left.exists()
+    purge_one = ("--purge", "--no-backup", "--yes")
+    _uninstall(opted_in_host, *purge_one, target="state", standalone=standalone)
+    assert left.exists()  # its host keeps its helper too
+    _uninstall(opted_in_host, "--yes", standalone=True)
+    assert not left.exists()
+    assert (unrelated / "hosts.yml").read_text() == "mine"
+
+
+@pytest.mark.parametrize("linked", ["run", "run/gh", f"run/gh/{'a' * 32}"])
+def test_uninstall_follows_no_link_to_a_gh_login(
+    opted_in_host: fixtures._SelfHostedHost, linked: str
+) -> None:
+    other = opted_in_host.home / "other"
+    _install_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, other)
+    shutil.rmtree(other / "run")
+    left = _leave_a_gh_login(other)
+    moved = opted_in_host.home / "elsewhere"
+    (other / linked).rename(moved)
+    (other / linked).symlink_to(moved)
+    _standalone_install(opted_in_host)
+    _uninstall(opted_in_host, "--yes", standalone=True)
+    assert "omnigent" not in opted_in_host.gitconfig.read_text()
+    assert (left / "hosts.yml").read_text() == "ghu_left"
+
+
 @pytest.mark.parametrize("spelling", ["data", "./data", "~/data"])
 def test_purging_a_data_directory_that_is_not_an_absolute_path(
     opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, spelling: str

@@ -379,6 +379,176 @@ def test_next_host_deletes_the_gh_login_of_a_stopped_one(
     assert _snapshot(users_gh) == before
 
 
+def _login_of_a_stopped_host(host_id: str, data_dir: Path) -> Path:
+    """The gh config dir that a host left behind in *data_dir*."""
+    script = (
+        "import sys, omnigent.git_credential_github as h\n"
+        f"h._fetch = lambda *args: {_ALICE!r}\n"
+        "assert h.configure_host_gh(*sys.argv[1:])\n"
+        "print(h.session_gh_config_dir(*sys.argv[1:]))\n"
+    )
+    env = {**os.environ, "OMNIGENT_DATA_DIR": str(data_dir), fixtures._OPT_IN_ENV_VAR: "1"}
+    command = [sys.executable, "-c", script, "http://srv", host_id]
+    return Path(
+        subprocess.run(command, env=env, check=True, capture_output=True, text=True).stdout.strip()
+    )
+
+
+@pytest.mark.parametrize("stopped_host", [_HOST, "5" * 32])
+def test_host_without_the_opt_in_deletes_the_gh_login_of_a_stopped_host(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+    stopped_host: str,
+) -> None:
+    answers[_OTHER_HOST] = _ALICE
+    h.configure_host_gh("http://srv", _OTHER_HOST)
+    running = _session_gh_dir(host_id=_OTHER_HOST)
+    stopped = _login_of_a_stopped_host(stopped_host, opted_in_host.home / "data")
+    assert stopped.parent == running.parent
+    assert stopped.exists()
+    monkeypatch.delenv(fixtures._OPT_IN_ENV_VAR)
+    assert not h.configure_host_gh("http://srv", _HOST)
+    assert not stopped.exists()
+    assert _hosts(running)["github.com"]["user"] == "alice"
+
+
+@pytest.mark.parametrize("opted_in", [True, False])
+def test_host_started_inside_a_session_keeps_the_users_config_when_that_session_is_gone(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+    opted_in: bool,
+) -> None:
+    users_gh = _write_users_gh(opted_in_host)
+    outer = _login_of_a_stopped_host("5" * 32, opted_in_host.home / "data 2")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(outer))
+    if not opted_in:
+        monkeypatch.delenv(fixtures._OPT_IN_ENV_VAR)
+    answers[_HOST] = _DISCONNECTED
+    h.configure_host_gh("http://srv", _HOST)
+    shutil.rmtree(outer)
+    h.configure_host_gh("http://srv", _HOST)
+    session_gh = _session_gh_dir()
+    assert (session_gh == users_gh) is not opted_in
+    assert (session_gh / "hosts.yml").resolve() == users_gh / "hosts.yml"
+
+
+def test_gh_can_save_settings_and_logins_when_the_user_never_ran_it(
+    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
+) -> None:
+    users_gh = opted_in_host.gh_hosts.parent
+    assert not users_gh.exists()
+    answers[_HOST] = _DISCONNECTED
+    previous = os.umask(0)
+    try:
+        h.configure_host_gh("http://srv", _HOST)
+    finally:
+        os.umask(previous)
+    assert users_gh.stat().st_mode & 0o777 == 0o700
+    assert list(users_gh.iterdir()) == []
+    for name in ("config.yml", "hosts.yml"):
+        (_session_gh_dir() / name).write_text("saved")
+        assert (users_gh / name).read_text() == "saved"
+
+
+def test_login_that_gh_renews_itself_is_not_copied(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its refresh token works once, so gh could use only one of two copies."""
+    renewed = """renewed.example.com:
+    user: me
+    users:
+        me:
+            refreshable_oauth_token:
+                access_token: gho_short
+                refresh_token: ghr_once
+                expires_at: "2026-12-26T08:00:00Z"
+"""
+    _write_users_gh(opted_in_host, _USERS_LOGINS + renewed)
+    answers[_HOST] = _ALICE
+    with caplog.at_level(logging.WARNING, logger=h.__name__):
+        assert h.configure_host_gh("http://srv", _HOST)
+    assert set(_hosts(_session_gh_dir())) == {"github.com", "ghe.example.com"}
+    assert "renewed.example.com" in caplog.text
+    assert "gho_short" not in caplog.text
+    assert "ghr_once" not in caplog.text
+
+
+def test_users_config_is_where_gh_looks_for_it_on_this_platform(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    users_gh = opted_in_host.home / "AppData" / "GitHub CLI"
+    monkeypatch.setattr(h, "gh_config_dir", lambda: str(users_gh), raising=False)
+    answers[_HOST] = _DISCONNECTED
+    h.configure_host_gh("http://srv", _HOST)
+    assert Path(os.readlink(_session_gh_dir() / "config.yml")) == users_gh / "config.yml"
+
+
+@pytest.mark.parametrize("obstacle", ["no links", "no directory"])
+def test_sessions_use_the_users_gh_when_their_own_config_cannot_be_made(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    obstacle: str,
+) -> None:
+    users_gh = _write_users_gh(opted_in_host)
+    before = _snapshot(users_gh)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("no symlinks here")
+
+    if obstacle == "no links":
+        monkeypatch.setattr(Path, "symlink_to", fail)
+    else:
+        (opted_in_host.home / "data").mkdir(exist_ok=True)
+        (opted_in_host.home / "data" / "run").write_text("in the way")
+    answers[_HOST] = _ALICE
+    with caplog.at_level(logging.WARNING, logger=h.__name__):
+        assert not h.configure_host_gh("http://srv", _HOST)
+    assert _session_gh_dir() == users_gh
+    assert "use your own gh login" in caplog.text
+    assert _snapshot(users_gh) == before
+    assert not git_tests._files_with(opted_in_host, "ghu_alice")
+
+
+@pytest.mark.parametrize("command", ["echo $GH_CONFIG_DIR", None])
+def test_credential_command_of_a_sandboxed_agent_gets_the_sessions_gh_config(
+    opted_in_host: fixtures._SelfHostedHost,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str | None,
+) -> None:
+    from omnigent.inner.credential_proxy import _resolve_secret
+    from omnigent.inner.datamodel import (
+        CredentialProxyEntry,
+        CredentialProxySpec,
+        CredentialSourceSpec,
+    )
+    from omnigent.inner.os_env import _build_credential_proxy_parent_env
+
+    monkeypatch.setattr("os.environ", _runner_env())
+    source = (
+        CredentialSourceSpec(kind="command", command=command)
+        if command
+        else CredentialSourceSpec(kind="env", env="HOME")
+    )
+    entry = CredentialProxyEntry(host="github.com", scheme="bearer", source=source)
+    helper_env = {"PATH": os.environ["PATH"]}  # what an active sandbox lets through
+    env = _build_credential_proxy_parent_env(
+        helper_env=helper_env, parent_env=os.environ, spec=CredentialProxySpec(entries=[entry])
+    )
+    assert "GH_CONFIG_DIR" not in helper_env
+    if command:
+        assert _resolve_secret(source, parent_env=env) == os.environ["GH_CONFIG_DIR"]
+    else:
+        assert "GH_CONFIG_DIR" not in env
+
+
 def test_only_sessions_of_an_opted_in_host_get_another_gh_config(
     self_hosted_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -133,22 +133,6 @@ def _databricks_login(recorder: Recorder, _tmp_path: Path) -> None:
     cli_module._run_databricks_browser_login("https://acme.example.com")
 
 
-def _crash_clipboard(recorder: Recorder, _tmp_path: Path) -> None:
-    """Runs after the CLI has unwound, from the interpreter's exception hook."""
-    from omnigent.crash_handler import _pipe
-
-    assert _pipe([recorder.path], "traceback")
-
-
-def _crash_browser(recorder: Recorder, _tmp_path: Path) -> None:
-    """``webbrowser`` starts the browser with this process's environment."""
-    from omnigent import crash_handler
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(crash_handler.webbrowser, "open", lambda *_, **__: recorder.run() or True)
-        assert crash_handler._open_browser("https://example.com")
-
-
 def _cli_version(recorder: Recorder, _tmp_path: Path) -> None:
     from omnigent.onboarding.harness_install import (
         _harness_cli_version_string,
@@ -201,7 +185,6 @@ def _login(*, piped: bool) -> Callable[[Recorder, Path], None]:
 @pytest.mark.parametrize(
     "child",
     [
-        pytest.param(_crash_browser, id="crash-browser"),
         pytest.param(_cli_version, id="cli-version"),
         pytest.param(_installer, id="installer"),
         pytest.param(_login(piped=False), id="login"),
@@ -212,7 +195,6 @@ def _login(*, piped: bool) -> Callable[[Recorder, Path], None]:
         pytest.param(_upgrade_with("pip install -U omnigent"), id="upgrade-pip"),
         pytest.param(_git_clone, id="git-clone"),
         pytest.param(_databricks_login, id="databricks-login"),
-        pytest.param(_crash_clipboard, id="crash-clipboard"),
     ],
 )
 def test_child_does_not_receive_the_key(
@@ -231,6 +213,49 @@ def test_uninstall_script(
     # Without the group, so that this covers the command's own strip.
     CliRunner().invoke(command, ["--dry-run"])
     assert recorder.names() == {MARKER}
+
+
+def test_crash_screen(key_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It runs after the CLI has unwound, when no command withholds the key any more."""
+    import io
+    import platform
+    import threading
+
+    from omnigent import crash_handler
+    from tests.cli.test_crash_handler import FakeTTY
+
+    def recorder(name: str, *programs: str) -> Recorder:
+        (tmp_path / name).mkdir()
+        recorder = Recorder(tmp_path / name)
+        for program in programs:
+            recorder.install(program)
+        monkeypatch.setenv("PATH", str(recorder.bin), prepend=os.pathsep)
+        return recorder
+
+    children = {
+        "platform": recorder("platform", "uname"),
+        "clipboard": recorder("clipboard", "xclip", "pbcopy"),
+        "browser": recorder("browser"),
+    }
+    # The report names the platform, which Python asks `uname` for, once per process.
+    monkeypatch.setattr(platform, "_uname_cache", None)
+    monkeypatch.setattr(platform, "_platform_cache", {})
+    monkeypatch.setattr(
+        crash_handler.webbrowser, "open", lambda *_, **__: children["browser"].run() or True
+    )
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(crash_handler, "real_stderr", FakeTTY)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n"))
+    # Undo what installing the handler does to this process.
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+
+    crash_handler.install_crash_handler("omnigent", "omnigent-ai/omnigent")
+    crash_handler.handle_crash(RuntimeError("expected"), interactive=True, source="test")
+
+    received = {name: child.names() for name, child in children.items()}
+    assert received == {name: {MARKER} for name in children}
+    assert os.environ.get(key_name) == KEY, "the caller's environment was not restored"
 
 
 # ── any other child of a command ──────────────────────────────────────────

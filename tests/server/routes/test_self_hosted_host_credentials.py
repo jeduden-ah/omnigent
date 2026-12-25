@@ -104,11 +104,11 @@ def test_opt_in_travels_from_the_hello_to_the_endpoint(
         host = signed_in_server.hosts.get_host(_SELF_HOSTED)
         return host if host is not None and host.name == "laptop" else None
 
-    with signed_in_server.client as client:
-        with client.websocket_connect(f"/v1/hosts/{_SELF_HOSTED}/tunnel", headers=_login()) as ws:
-            ws.send_text(encode_host_frame(hello))
-            poll_until(lambda: registered() is not None, timeout_s=15, interval_s=0.05)
-        status = signed_in_server.credential(_SELF_HOSTED, _login()).status_code
+    tunnel = f"/v1/hosts/{_SELF_HOSTED}/tunnel"
+    with signed_in_server.client.websocket_connect(tunnel, headers=_login()) as ws:
+        ws.send_text(encode_host_frame(hello))
+        poll_until(lambda: registered() is not None, timeout_s=15, interval_s=0.05)
+    status = signed_in_server.credential(_SELF_HOSTED, _login()).status_code
     assert status == (200 if opt_in else 404)
 
 

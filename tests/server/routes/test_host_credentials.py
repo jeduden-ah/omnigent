@@ -369,7 +369,9 @@ def accounts_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
     client = next(app)
     try:
         db_url = f"sqlite:///{tmp_path}/test.db"
-        HostStore(db_url).upsert_on_connect(_SELF_HOSTED, "workstation", "admin")
+        HostStore(db_url).upsert_on_connect(
+            _SELF_HOSTED, "workstation", "admin", git_credentials_opt_in=True
+        )
         connections = GithubConnectionStore(db_url, SecretBox("enc-secret"))
         connections.upsert(
             "admin",

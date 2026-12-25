@@ -655,6 +655,7 @@ class UnifiedAuthProvider(AuthProvider):
             ttl_seconds,
             self._source,
             account_generation=account_generation(user_id),
+            for_runner=True,
         )
 
     def _check_cookie(self, request: HTTPConnection) -> str | None:

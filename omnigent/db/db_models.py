@@ -1487,6 +1487,8 @@ class SqlHost(OmnigentBase):
         host has never reported it (older host build) — unknown, not
         "nothing configured". Surfaced via ``GET /v1/hosts`` so the web
         agent picker can warn about unconfigured harnesses.
+    :param git_credentials_opt_in: Whether a self-hosted host declared, in its last
+        ``host.hello`` frame, that it may fetch its owner's git credentials.
     """
 
     __tablename__ = "hosts"
@@ -1519,6 +1521,9 @@ class SqlHost(OmnigentBase):
     deleted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Opaque; never SQL-filtered — stored compressed (CompressedText).
     configured_harnesses: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    git_credentials_opt_in: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false(), default=False
+    )
 
     __table_args__ = (
         CheckConstraint(

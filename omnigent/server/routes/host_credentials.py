@@ -8,9 +8,10 @@ so the sandbox obtains it *over the existing authenticated channel* instead of
 having each executor inject it into the environment.
 
 A self-hosted host has no launch token. It sends its owner's ``omnigent login``
-as a bearer instead, which is accepted only for a host that owner registered and
-only on a server that issues those logins itself. A browser session cookie never
-counts here, and neither does a token whose authority was restricted at mint.
+as a bearer instead, which is accepted only for a host that owner registered with
+the git credential opt-in, for a provider that supports it, and on a server that
+issues those logins itself. A browser session cookie never counts here, and
+neither does a runner's token or one whose authority was restricted at mint.
 
 One route serves every provider that registers a ``credential_resolver`` on
 :mod:`omnigent.server.connections_registry`; the resolver owns the
@@ -39,19 +40,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from starlette.requests import HTTPConnection
 
 from omnigent.server.auth import AuthProvider, auth_mode
 from omnigent.server.connections_registry import connection_providers
+from omnigent.server.oidc import RUNNER_TOKEN_CLAIM
 from omnigent.stores.host_store import Host, HostStore
 
 _logger = logging.getLogger(__name__)
 
 
 def _bearer_login(request: Request, auth_provider: AuthProvider | None) -> tuple[str, bool] | None:
-    """The user a verified bearer login names, and whether the token is scoped.
+    """The user a verified bearer names, and whether it is that user's own login.
 
     :returns: ``None`` without such a bearer. Other sign-in modes take the identity
         from elsewhere, so they never verify the bearer and are refused.
@@ -78,7 +81,16 @@ def _bearer_login(request: Request, auth_provider: AuthProvider | None) -> tuple
     if user_id is None:
         return None
     claims = jwt.decode(token, options={"verify_signature": False})  # verified just above
-    return user_id, "scope" in claims
+    return user_id, not ({"scope", RUNNER_TOKEN_CLAIM} & claims.keys())
+
+
+async def _may_be_linked(store: Any, user_id: str) -> bool:
+    """Whether *user_id* linked this provider; ``True`` too when that is unknown."""
+    try:
+        return await asyncio.to_thread(store.get, user_id) is not None
+    except Exception:  # any store fault leaves the answer open
+        _logger.warning("connection lookup failed", exc_info=True)
+        return True
 
 
 def create_host_credentials_router(
@@ -95,6 +107,10 @@ def create_host_credentials_router(
         provider.name: provider.credential_resolver
         for provider in connection_providers()
         if provider.credential_resolver is not None
+    }
+
+    self_hosted_providers = {
+        provider.name for provider in connection_providers() if provider.self_hosted
     }
 
     router = APIRouter()
@@ -115,7 +131,8 @@ def create_host_credentials_router(
         ignored. ``401`` when neither resolves; ``404`` for a host the login
         may not use, and for a provider with no broker resolver or
         not configured on this server; ``{"connected": false}`` when the owner
-        hasn't linked it, so a caller can fall back cleanly.
+        hasn't linked it, so a caller can fall back cleanly. A self-hosted host
+        gets ``503`` when the owner linked it but no token is usable right now.
         """
         # Never let a proxy/browser cache a vended credential.
         response.headers["Cache-Control"] = "no-store"
@@ -130,13 +147,14 @@ def create_host_credentials_router(
             login = await asyncio.to_thread(_bearer_login, request, auth_provider)
             if login is None:
                 raise HTTPException(status_code=401, detail="missing host token")
-            user_id, is_scoped = login
+            user_id, is_own_login = login
             host = await asyncio.to_thread(host_store.get_host, host_id)
             if (
                 host is None
                 or host.user_id != user_id
                 or host.sandbox_provider is not None
-                or is_scoped
+                or not host.git_credentials_opt_in
+                or not is_own_login
             ):
                 # Not "unknown credential provider": that answer clears the helper.
                 raise HTTPException(status_code=404, detail="host not found")
@@ -146,14 +164,24 @@ def create_host_credentials_router(
         resolver = resolvers.get(provider)
         store = getattr(request.app.state, f"{provider}_store", None)
         client = getattr(request.app.state, f"{provider}_client", None)
-        if resolver is None or store is None:
+        # Only a managed host has a launch token.
+        self_hosted = not x_omnigent_host_token
+        if (
+            resolver is None
+            or store is None
+            or (self_hosted and provider not in self_hosted_providers)
+        ):
             raise HTTPException(status_code=404, detail="unknown credential provider")
         try:
             payload = await resolver(host.user_id, store=store, client=client)
         except Exception:  # a provider resolver fault must degrade, not 500
             _logger.warning("credential resolve failed for provider %r", provider, exc_info=True)
-            return {"connected": False}
+            payload = None
         if payload is None:
+            # A self-hosted host removes its git helper when the owner is not
+            # connected, so say so only when that is certain.
+            if self_hosted and await _may_be_linked(store, host.user_id):
+                raise HTTPException(status_code=503, detail="credential temporarily unavailable")
             return {"connected": False}
         return {"connected": True, "owner": host.user_id, **payload}
 

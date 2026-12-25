@@ -437,6 +437,7 @@ def create_host_tunnel_router(
                 allow_host_id_reown=allow_host_id_reown,
                 configured_harnesses=frame.configured_harnesses,
                 managed_token=managed_token,
+                git_credentials_opt_in=frame.git_credentials_opt_in,
             )
             host_persisted = True
             if persisted_host.account_generation is not None:

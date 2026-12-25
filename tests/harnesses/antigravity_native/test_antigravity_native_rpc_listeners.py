@@ -1,7 +1,8 @@
 """agy replies must reach the chat whichever RPC listeners agy opens.
 
 agy 1.5.25 opened two loopback ports, "HTTPS (gRPC)" (the connect-RPC surface)
-and "HTTP". agy 1.6.1 opens one, "HTTP", and serves the connect-RPC there. These
+and "HTTP". agy 1.6.1 opens one, "HTTP", and serves the connect-RPC there. An agy
+that opens only the HTTPS port is covered as well. These
 tests run a stand-in agy as a real process in a real tmux pane, so pane lookup,
 port attribution, the CSRF token and the transport are all the production code.
 Only Omnigent's own HTTP server is mocked. The two-listener cases are controls:
@@ -10,9 +11,12 @@ the same stand-in and assertions, with the listeners the reader already handles.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import ipaddress
 import json
+import logging
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -33,11 +37,15 @@ from cryptography.x509.oid import NameOID
 
 from omnigent.harnesses.antigravity_native import reader, rpc
 from omnigent.harnesses.antigravity_native.bridge import (
+    ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     agy_conversation_db,
     read_bridge_state,
     write_tmux_target,
 )
-from omnigent.harnesses.antigravity_native.steps import PendingInteraction
+from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
+from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
+from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 pytestmark = [
     pytest.mark.posix_only,
@@ -53,6 +61,7 @@ _OTHER_CASCADE_ID = "157ecef6-43aa-4a37-ad16-cb4f40e04b95"
 _LISTENERS = [
     pytest.param(("HTTPS (gRPC)", "HTTP"), id="agy-1.5.25-https-and-http"),
     pytest.param(("HTTP",), id="agy-1.6.1-http-only"),
+    pytest.param(("HTTPS (gRPC)",), id="https-only"),
 ]
 
 # Stand-in agy. When it opens a TLS port the connect-RPC is there and the plain
@@ -99,6 +108,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("x-codeium-csrf-token") != flags["--csrf_token"]:
             return self.reply(401, b'{"code":"unauthenticated"}')
         method = self.path[len(service):]
+        with open(config["calls"], "a") as calls:
+            calls.write(json.dumps([method, raw.decode("latin-1")]) + "\n")
         if method == "StreamAgentStateUpdates":
             steps = {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": config["steps"]}}}
             body = frame(0, {"update": steps}) + frame(2, {})
@@ -113,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
                 "GetAllCascadeTrajectories": {"trajectorySummaries": {cascade: summary}},
                 "GetCascadeTrajectorySteps": {"steps": config["steps"]},
                 "GetAvailableModels": {"response": {"models": {}}},
+                "HandleCascadeUserInteraction": {},
+                "CancelCascadeSteps": {},
             }.get(method)
         if answer is None:
             return self.reply(404, b"{}")
@@ -151,11 +164,20 @@ threading.Event().wait()
 class _Agy:
     """One session's agy: a tmux pane, its bridge dir, and the port its RPC is on."""
 
-    def __init__(self, bridge_dir: Path, socket: Path, pid: int, rpc_port: int) -> None:
+    def __init__(
+        self, bridge_dir: Path, socket: Path, pid: int, rpc_port: int, csrf_token: str
+    ) -> None:
         self.bridge_dir = bridge_dir
         self.socket = socket
         self.pid = pid
         self.rpc_port = rpc_port
+        self.csrf_token = csrf_token
+
+    def calls(self, method: str) -> list[dict[str, Any]]:
+        """The bodies of the authorized requests agy received for ``method``."""
+        path = self.bridge_dir / "calls"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [json.loads(raw) for name, raw in map(json.loads, lines) if name == method]
 
 
 StartAgy = Callable[..., _Agy]
@@ -186,9 +208,13 @@ def _self_signed_pem() -> bytes:
     ) + cert.public_bytes(serialization.Encoding.PEM)
 
 
-def _planner_step() -> dict[str, Any]:
-    step: dict[str, Any] = json.loads((_STEPS / "planner_response_text.json").read_text())
+def _step(name: str) -> dict[str, Any]:
+    step: dict[str, Any] = json.loads((_STEPS / f"{name}.json").read_text())
     return step
+
+
+def _planner_step() -> dict[str, Any]:
+    return _step("planner_response_text")
 
 
 @pytest.fixture
@@ -213,7 +239,11 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
     cert = root / "cert.pem"
     cert.write_bytes(_self_signed_pem())
 
-    def start(listeners: tuple[str, ...], cascade_id: str = _CASCADE_ID) -> _Agy:
+    def start(
+        listeners: tuple[str, ...],
+        cascade_id: str = _CASCADE_ID,
+        steps: list[dict[str, Any]] | None = None,
+    ) -> _Agy:
         bridge_dir = root / f"bridge{len(sockets)}"
         bridge_dir.mkdir(mode=0o700)
         socket = root / f"tmux{len(sockets)}.sock"
@@ -224,18 +254,20 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
                 {
                     "listeners": listeners,
                     "cascade_id": cascade_id,
-                    "steps": [_planner_step()],
+                    "steps": steps or [_planner_step()],
+                    "calls": str(bridge_dir / "calls"),
                     "cert": str(cert),
                     "ready": str(ready),
                 }
             )
         )
+        csrf_token = secrets.token_urlsafe(32)
         command = shlex.join(
             [
                 str(executable),
                 str(script),
                 str(config),
-                f"--csrf_token=token-{len(sockets)}",
+                f"--csrf_token={csrf_token}",
                 f"--log-file={bridge_dir / 'agy.log'}",
             ]
         )
@@ -256,7 +288,7 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
                 pytest.fail(f"agy never started: {stderr.read_text() if stderr.exists() else ''}")
             time.sleep(0.02)
         info = json.loads(ready.read_text())
-        agy = _Agy(bridge_dir, socket, info["pid"], info["ports"][listeners[0]])
+        agy = _Agy(bridge_dir, socket, info["pid"], info["ports"][listeners[0]], csrf_token)
         started.append(agy)
         write_tmux_target(bridge_dir, socket_path=socket, tmux_target="main")
         return agy
@@ -341,3 +373,115 @@ def test_launch_log_names_the_rpc_port_when_sockets_are_unattributable(
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
 
     assert rpc.discover_language_server_port(agy.pid) == agy.rpc_port
+
+
+@pytest.mark.parametrize("listeners", _LISTENERS)
+@pytest.mark.parametrize(("action", "allow"), [("accept", True), ("decline", False)])
+async def test_approval_verdict_reaches_agy(
+    start_agy: StartAgy, listeners: tuple[str, ...], action: str, allow: bool
+) -> None:
+    """A web verdict on a waiting command is delivered to the agy that asked."""
+    agy = start_agy(listeners, steps=[_step("run_command_waiting")])
+    port = agy.rpc_port
+    assert rpc.resolve_language_server_port(_CASCADE_ID) == port
+
+    async def get_steps() -> list[dict[str, object]]:
+        return await asyncio.to_thread(rpc.get_trajectory_steps, port, _CASCADE_ID)
+
+    pending = pending_interaction((await get_steps())[0])
+    assert pending is not None
+
+    async def verdict(_eid: str, _params: ElicitationRequestParams) -> ElicitationResult:
+        return ElicitationResult.model_validate({"action": action})
+
+    async def no_pane_menu(_keys: list[str]) -> None:
+        pass
+
+    await bridge_interaction(
+        _CASCADE_ID,
+        pending,
+        port=port,
+        get_steps=get_steps,
+        request_elicitation=verdict,
+        inject_tui=no_pane_menu,
+    )
+
+    [delivered] = agy.calls("HandleCascadeUserInteraction")
+    assert delivered["cascadeId"] == _CASCADE_ID
+    assert delivered["interaction"]["permission"] == {"allow": allow}
+
+
+@pytest.mark.parametrize("listeners", _LISTENERS)
+async def test_executor_interrupt_reaches_agy(
+    start_agy: StartAgy, monkeypatch: pytest.MonkeyPatch, listeners: tuple[str, ...]
+) -> None:
+    """The executor's cancel request arrives; whether agy acts on it is not shown here."""
+    agy = start_agy(listeners)
+    (agy.bridge_dir / "state.json").write_text(
+        json.dumps({"session_id": _SESSION_ID, "conversation_id": _CASCADE_ID})
+    )
+    monkeypatch.setenv(ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR, _SESSION_ID)
+    executor = AntigravityNativeExecutor(bridge_dir=agy.bridge_dir)
+
+    assert await executor.interrupt_session("main") is True
+
+    assert [call["cascadeId"] for call in agy.calls("CancelCascadeSteps")] == [_CASCADE_ID]
+
+
+@pytest.mark.parametrize("listeners", _LISTENERS)
+async def test_rpc_ignores_proxies_and_never_logs_the_csrf_token(
+    start_agy: StartAgy,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capfd: pytest.CaptureFixture[str],
+    listeners: tuple[str, ...],
+) -> None:
+    """A proxy would see the token of a plain HTTP request, and a log would keep it."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+        monkeypatch.setenv(name.lower(), "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    caplog.set_level(logging.DEBUG)
+    for name in ("httpx", "httpcore", rpc.__name__):
+        caplog.set_level(logging.DEBUG, logger=name)
+    agy = start_agy(listeners)
+
+    assert rpc.resolve_cold_start_agy_rpc_port(agy.socket, "main") == agy.rpc_port
+    assert rpc.get_trajectory_steps(agy.rpc_port, _CASCADE_ID)
+    assert [f async for f in rpc.stream_agent_state_updates(agy.rpc_port, _CASCADE_ID)]
+    with pytest.raises(rpc.AntigravityRpcError):
+        rpc._post_rpc_raising(agy.rpc_port, "NoSuchMethod", {})
+
+    assert "send_request_headers" in caplog.text, "the requests themselves were not logged"
+    # A bare bool, so a failure cannot print the token either.
+    leaked = agy.csrf_token in caplog.text or agy.csrf_token in "".join(capfd.readouterr())
+    assert not leaked
+
+
+def test_unattributed_ports_are_never_probed_over_plain_http(
+    start_agy: StartAgy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A port no agy is known to own may be any local service, so it gets TLS probes only."""
+    agy = start_agy(("HTTP",))
+    monkeypatch.setattr(rpc, "_pid_rpc_ports", lambda pid: [])
+    monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [agy.rpc_port])
+    schemes: list[str] = []
+    heartbeat_ok = rpc._heartbeat_ok
+
+    def record(port: int, scheme: str = "https") -> bool:
+        schemes.append(scheme)
+        return heartbeat_ok(port, scheme)
+
+    monkeypatch.setattr(rpc, "_heartbeat_ok", record)
+
+    assert rpc._candidate_agy_rpc_ports() == []
+    assert schemes == ["https"]
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("host", ["10.0.0.1", "192.168.1.5", "agy.example.com", "[2001:db8::1]"])
+def test_rpc_is_refused_off_loopback(scheme: str, host: str) -> None:
+    with pytest.raises(ValueError, match="non-loopback"):
+        rpc._assert_loopback_url(f"{scheme}://{host}:1234/svc/Method")
+    assert rpc._rpc_url(1234, "Heartbeat", scheme).startswith(f"{scheme}://127.0.0.1:1234/")

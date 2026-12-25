@@ -42,7 +42,8 @@ self-hosted host it is the operator's account: any process that can read the
 
 Run as: ``git credential.helper`` →
 ``python -m omnigent.git_credential_github --server <url> --host-id <id>
---host-token <tok>``, or without ``--host-token`` on a self-hosted host.
+--host-token <tok>``, or with ``--data-dir <dir>`` in place of the token on a
+self-hosted host.
 """
 
 from __future__ import annotations
@@ -58,19 +59,23 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import yaml
 
+from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import HOST_GIT_CREDENTIALS_ENV_VAR, in_managed_sandbox
+from omnigent.process_logging import DATA_DIR_ENV_VAR, data_dir
 from omnigent.telemetry.request_headers import client_identity_headers
 
 _logger = logging.getLogger(__name__)
 
 _TIMEOUT_S = 15.0
+_HELPER_CHECK_TIMEOUT_S = 60.0
 
 
 def _in_sandbox() -> bool:
@@ -80,29 +85,15 @@ def _in_sandbox() -> bool:
     the host's git / gh config. In a managed sandbox, a disposable per-session
     filesystem, that is always wanted. A self-hosted ``omnigent host`` shares the
     operator's real ``~/.gitconfig`` / ``~/.config/gh``, so there it needs the
-    opt-in (see :func:`_host_credentials_enabled`). ``IS_SANDBOX=1`` is baked into
+    opt-in (see :func:`self_hosted_opt_in`). ``IS_SANDBOX=1`` is baked into
     the managed host image and the k8s pod spec; it is absent on a local host.
     """
     return in_managed_sandbox()
 
 
-def _self_hosted_opt_in() -> bool:
-    """Whether the operator of a self-hosted host opted in to brokered credentials."""
-    return os.environ.get(HOST_GIT_CREDENTIALS_ENV_VAR) == "1"
-
-
-def _host_credentials_enabled() -> bool:
-    """Whether startup may write this host's git / gh config."""
-    if _in_sandbox():
-        return bool((os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip())
-    return _self_hosted_opt_in()
-
-
-def _startup_host_token() -> str | None:
-    """The launch token in a managed sandbox; ``None`` means use the owner's login."""
-    if not _in_sandbox():
-        return None
-    return (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip() or None
+def self_hosted_opt_in() -> bool:
+    """Whether this is a self-hosted host whose operator opted in to brokered credentials."""
+    return not _in_sandbox() and os.environ.get(HOST_GIT_CREDENTIALS_ENV_VAR) == "1"
 
 
 def _auth_headers(server: str, host_token: str | None) -> dict[str, str] | None:
@@ -113,7 +104,10 @@ def _auth_headers(server: str, host_token: str | None) -> dict[str, str] | None:
 
     bearer = None
     with contextlib.suppress(ValueError, OSError, ImportError):
-        factory = _make_auth_token_factory(server_url=server)
+        # A session's environment can carry a runner token, which the server refuses.
+        factory = _make_auth_token_factory(
+            server_url=server, _allow_initial_token=False, _allow_delegated_mint=False
+        )
         bearer = factory() if factory is not None else None
     return {"Authorization": f"Bearer {bearer}"} if bearer else None
 
@@ -187,20 +181,34 @@ def _git_config(*args: str) -> None:
         )
 
 
-def _user_sets_git_config(key_pattern: str) -> bool:
-    """Whether the operator's own config, included files too, sets a matching key."""
+def _operator_git_config(*args: str) -> str | None:
+    """What git reads from the operator's own config, included files too.
+
+    :returns: ``""`` when git confirms the key is unset, ``None`` when it cannot say.
+    """
     try:
         done = subprocess.run(
-            ["git", "config", "--get-regexp", key_pattern],
+            ["git", "config", *args],
             check=False,
             capture_output=True,
+            text=True,
             timeout=_TIMEOUT_S,
             # Not --global, which skips includes; no repository's config either.
             env={**os.environ, "GIT_DIR": os.devnull},
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return done.stdout
+    return "" if done.returncode == 1 else None
+
+
+def _may_fill_in_identity(key: str) -> bool:
+    """Whether git confirms that nothing in the operator's config decides *key*."""
+    # A value we append would also beat one they include per directory.
+    decided = _operator_git_config("--get-regexp", rf"^({re.escape(key)}$|includeif\.)")
+    config_only = _operator_git_config("--type=bool", "--get", "user.useConfigOnly")
+    return decided == "" and config_only is not None and config_only.strip() != "true"
 
 
 def _global_git_config_path() -> Path:
@@ -218,63 +226,78 @@ def _global_git_config_path() -> Path:
 
 
 _HELPER_SECTION = '[credential "https://github.com"]\n'
-# Our helper and the empty value before it; group 1 is the section header we wrote.
-_SELF_HOSTED_HELPER_RE = re.compile(
-    rf"^({re.escape(_HELPER_SECTION)})?"
-    r"(?:[ \t]*helper[ \t]*=[ \t]*\n)?"
-    r"[ \t]*helper[ \t]*=.* -m omnigent\.git_credential_github .*(?:\n|\Z)",
-    re.MULTILINE,
-)
+_HELPER_MODULE = "omnigent.git_credential_github"
 
 
-def _without_self_hosted_helper(config: str) -> str:
-    """*config* minus our entry, keeping its section if the user added to it."""
+def _git_quoted(value: str) -> str:
+    """*value* as it appears between double quotes in a git config file."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _host_arguments(server_url: str, host_id: str) -> list[str]:
+    """The arguments that make a helper entry belong to one host."""
+    return ["--server", server_url.rstrip("/"), "--host-id", host_id]
+
+
+def _without_helper(config: str, host_arguments: list[str] | None = None) -> str:
+    """*config* minus one host's entry, or every host's when none is named.
+
+    An entry's section stays when the user added something to it.
+    """
+    owner = ""
+    if host_arguments is not None:
+        owner = re.escape(_git_quoted(shlex.join(host_arguments))) + r'(?=[ "])'
+    entry_re = re.compile(
+        # The section header we wrote, the empty value before our helper, and the helper.
+        rf"^({re.escape(_HELPER_SECTION)})?"
+        r"(?:[ \t]*helper[ \t]*=[ \t]*\n)?"
+        rf"[ \t]*helper[ \t]*=.* -m {re.escape(_HELPER_MODULE)} {owner}.*(?:\n|\Z)",
+        re.MULTILINE,
+    )
 
     def _replacement(entry: re.Match[str]) -> str:
         section_is_empty = re.match(r"\s*(?:\[|\Z)", config[entry.end() :])
         return "" if section_is_empty else entry.group(1) or ""
 
-    return _SELF_HOSTED_HELPER_RE.sub(_replacement, config)
+    return entry_re.sub(_replacement, config)
 
 
-def _with_self_hosted_helper(config: str, helper: str) -> str:
-    """*config* with our entry after everything that could override it."""
-    quoted = helper.replace("\\", "\\\\").replace('"', '\\"')
-    entry = f'{_HELPER_SECTION}\thelper = \n\thelper = "{quoted}"\n'
+def _with_helper(config: str, helper: str, host_arguments: list[str]) -> str:
+    """*config* with our entry after everything of the user's that could override it."""
+    entry = f'{_HELPER_SECTION}\thelper = \n\thelper = "{_git_quoted(helper)}"\n'
     _, installed, rest = config.partition(entry)
-    if installed and not re.search("credential|helper|include", rest, re.IGNORECASE):
+    # Other hosts' entries do not count, or two hosts would keep swapping places.
+    if installed and not re.search(
+        "credential|helper|include", _without_helper(rest), re.IGNORECASE
+    ):
         return config
-    config = _without_self_hosted_helper(config)
+    config = _without_helper(config, host_arguments)
     separator = "\n" if config and not config.endswith("\n") else ""
     return f"{config}{separator}{entry}"
 
 
-def _set_self_hosted_helper(helper: str | None) -> None:
-    """Put our helper last in the operator's global git config, or remove it.
+def _edit_global_git_config(edit: Callable[[str], str]) -> None:
+    """Apply *edit* to the operator's global git config.
 
-    The empty value before ours resets the user's helpers only while ours is
-    there. Several ``git config`` calls could be interrupted with the user's
-    helper missing, so this makes one atomic replacement under git's own lock.
+    Several ``git config`` calls could be interrupted with the user's helper
+    missing, so this makes one atomic replacement under git's own lock.
     """
     path = _global_git_config_path()
     if path.exists() and not path.is_file():
         return  # e.g. GIT_CONFIG_GLOBAL=/dev/null
     lock = path.with_name(f"{path.name}.lock")
     try:
-        lock_fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        lock_fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError as exc:
         _logger.warning("Left %s unchanged: cannot create %s (%s)", path, lock, exc)
         return
+    holds_lock = True
     try:
         with os.fdopen(lock_fd, "wb") as handle:
             current = path.read_bytes() if path.exists() else b""
-            config = current.decode("utf-8", "surrogateescape")
-            config = (
-                _without_self_hosted_helper(config)
-                if helper is None
-                else _with_self_hosted_helper(config, helper)
+            updated = edit(current.decode("utf-8", "surrogateescape")).encode(
+                "utf-8", "surrogateescape"
             )
-            updated = config.encode("utf-8", "surrogateescape")
             handle.write(updated)
             handle.flush()
             os.fsync(handle.fileno())
@@ -282,21 +305,88 @@ def _set_self_hosted_helper(helper: str | None) -> None:
             if path.exists():
                 os.chmod(lock, path.stat().st_mode & 0o777)
             os.replace(lock, path)
+            holds_lock = False  # a lock there now belongs to another git process
     except OSError as exc:
         _logger.warning("Left %s unchanged: %s", path, exc)
     finally:
-        # Gone already after a successful replace.
-        with contextlib.suppress(OSError):
-            os.unlink(lock)
+        if holds_lock:
+            with contextlib.suppress(OSError):
+                os.unlink(lock)
 
 
-def _install_broker_helper(server_url: str, host_id: str, token: str | None) -> None:
-    """Make the per-user broker the sole github.com credential helper.
+def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
+    """The helper's command line, or ``None`` when it would not keep working."""
+    wrapper = (os.environ.get(WRAPPER_COMMAND_ENV) or "").strip()
+    if wrapper:
+        _logger.warning(
+            "Not installing the git credential helper: %s is set, and the Python environment "
+            "behind a wrapper can disappear while git still points at it",
+            WRAPPER_COMMAND_ENV,
+        )
+        return None
+    # Sessions run git inside repos the operator does not trust: name the
+    # interpreter that has omnigent, and -I keeps cwd and PYTHONPATH off its path.
+    command = [sys.executable, "-I", "-m", _HELPER_MODULE, *host_arguments]
+    command += ["--data-dir", str(data_dir().absolute())]
+    try:
+        # git's own "erase" operation, for which the helper does nothing.
+        done = subprocess.run(
+            [*command, "erase"],
+            check=False,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=_HELPER_CHECK_TIMEOUT_S,
+        )
+        problem = done.stderr.strip()[-500:] if done.returncode else None
+    except (OSError, subprocess.SubprocessError) as exc:
+        problem = str(exc)
+    if problem is not None:
+        _logger.warning(
+            "Not installing the git credential helper: %s cannot run it (%s)",
+            sys.executable,
+            problem,
+        )
+        return None
+    return command
 
-    In a managed sandbox, bakes the (lesser, expiring) launch token into the
-    helper invocation so it works regardless of whether the agent's process
-    inherited the env; the GitHub token itself is fetched per-op and never stored.
-    Resets the github.com helper
+
+def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
+    """Install or remove this host's helper, whichever the server confirmed.
+
+    The user's own helpers stay in the file. The empty value before ours resets
+    them only while ours is there.
+    """
+    host_arguments = _host_arguments(server_url, host_id)
+    if data.get("connected") is False:
+        _edit_global_git_config(lambda config: _without_helper(config, host_arguments))
+        return
+    if data.get("connected") is not True:
+        return
+    command = _self_hosted_helper_command(host_arguments)
+    if command is None:
+        return
+    helper = f"!{shlex.join(command)}"
+    _edit_global_git_config(lambda config: _with_helper(config, helper, host_arguments))
+    for key, value in _commit_identity(data).items():
+        if _may_fill_in_identity(key):
+            _git_config(key, value)
+
+
+def _commit_identity(data: dict) -> dict[str, str]:
+    """The owner's git author settings, empty when the owner is not an email address."""
+    owner = str(data.get("owner") or "")
+    if "@" not in owner:
+        return {}
+    return {"user.email": owner, "user.name": str(data.get("login") or owner.split("@", 1)[0])}
+
+
+def _install_broker_helper(server_url: str, host_id: str, token: str) -> None:
+    """Make the per-user broker the sole github.com credential helper in a managed sandbox.
+
+    Bakes the (lesser, expiring) launch token into the helper invocation so it
+    works regardless of whether the agent's process inherited the env; the GitHub
+    token itself is fetched per-op and never stored. Resets the github.com helper
     chain first: git accumulates credential helpers across scopes and runs them in
     parse order (system → global), stopping at the first that returns a full
     credential. A managed image installs a wider-scope helper that answers
@@ -308,20 +398,12 @@ def _install_broker_helper(server_url: str, host_id: str, token: str | None) -> 
     host both wire the broker into the same shared ~/.gitconfig (and the host
     re-runs on every resume). A plain set can't overwrite the 2+ values that
     leaves, so without ``--replace-all`` broker entries would pile up.
-
-    :param token: The launch token, or ``None`` on a self-hosted host, whose
-        helper uses the owner's login and leaves the user's own helpers in the file.
     """
-    arguments = (
-        "-m omnigent.git_credential_github "
-        f"--server {shlex.quote(server_url)} --host-id {shlex.quote(host_id)}"
+    helper = (
+        "!python3 -m omnigent.git_credential_github "
+        f"--server {shlex.quote(server_url)} --host-id {shlex.quote(host_id)} "
+        f"--host-token {shlex.quote(token)}"
     )
-    if token is None:
-        # Sessions run git inside repos the operator does not trust: name the
-        # interpreter that has omnigent, and -I keeps cwd and PYTHONPATH off its path.
-        _set_self_hosted_helper(f"!{shlex.quote(sys.executable)} -I {arguments}")
-        return
-    helper = f"!python3 {arguments} --host-token {shlex.quote(token)}"
     _git_config("--replace-all", "credential.https://github.com.helper", "")
     _git_config("--add", "credential.https://github.com.helper", helper)
 
@@ -330,8 +412,7 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     """Configure git on this host to use the GitHub credential broker.
 
     Called by ``omnigent host`` at startup — executor-agnostic, since the host
-    runs in every executor and holds ``$OMNIGENT_HOST_TOKEN`` or, when
-    self-hosted, its owner's login. When the owner has
+    runs in every executor and holds ``$OMNIGENT_HOST_TOKEN``. When the owner has
     GitHub connected (the per-user Connect model), makes the broker the
     authoritative github.com ``credential.helper`` (fetching the owner's token
     from the server per git op; never written to disk) and sets the commit author
@@ -347,19 +428,20 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     helper. Only a connected owner, or an inconclusive probe (``None``,
     fail-closed like the clone), takes over github.com.
 
-    A self-hosted host needs the opt-in (see :func:`_host_credentials_enabled`);
-    without it a local ``omnigent host`` never touches the real ``~/.gitconfig``.
-    With it, only our own helper entry is added or cleared, and the commit author
-    is filled in only where the operator has not set one.
+    A self-hosted host follows other rules, because its git config is the
+    operator's. Without the opt-in (:func:`self_hosted_opt_in`) nothing happens.
+    With it, only a confirmed answer changes anything, only this host's own entry
+    is added or removed, and the author is filled in only where none is set.
     """
-    if not _host_credentials_enabled():
+    if not _in_sandbox():
+        if self_hosted_opt_in():
+            _sync_self_hosted(server_url, host_id, gh=False)
         return
-    token = _startup_host_token()
+    token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+    if not token:
+        return
     data = _fetch(server_url, host_id, token)
     if data is not None and not data.get("connected"):
-        if token is None:
-            _set_self_hosted_helper(None)
-            return
         # Confirmed not linked: actively clear any broker helper a prior
         # (inconclusive) clone probe installed. Just returning would leave that
         # helper — and the chain reset it wrote — in place, stranding in-session
@@ -368,19 +450,57 @@ def configure_host_git(server_url: str, host_id: str) -> None:
         _git_config("--unset-all", "credential.https://github.com.helper")
         return
     _install_broker_helper(server_url, host_id, token)
-    owner = str((data or {}).get("owner") or "")
-    if data and data.get("connected") and "@" in owner:
-        login = data.get("login")
-        identity = {
-            "user.email": owner,
-            "user.name": str(login) if login else owner.split("@", 1)[0],
-        }
-        for key, value in identity.items():
-            # A self-hosted host's identity is the operator's; only fill gaps. A value
-            # appended here would also beat one they include per directory.
-            if token is None and _user_sets_git_config(rf"^({re.escape(key)}$|includeif\.)"):
-                continue
+    if data and data.get("connected"):
+        for key, value in _commit_identity(data).items():
             _git_config(key, value)
+
+
+# The startup call, the setup after registration and the refresher can overlap.
+_self_hosted_sync_lock = threading.Lock()
+_self_hosted_setup_running = threading.Lock()
+
+# The server knows a new host only once it has handled the hello, so ask again.
+_SETUP_RETRY_DELAYS_S: tuple[float, ...] = (0.0, 1.0, 2.0, 5.0, 10.0, 30.0)
+
+
+def _sync_self_hosted(server_url: str, host_id: str, *, git: bool = True, gh: bool = True) -> bool:
+    """Bring a self-hosted host's git and gh config in line with the server's answer.
+
+    :returns: ``False`` when the answer was inconclusive and nothing changed.
+    """
+    with _self_hosted_sync_lock:
+        data = _fetch(server_url, host_id, None)
+        if data is None:
+            return False
+        if git:
+            _update_self_hosted_git(server_url, host_id, data)
+        if gh:
+            _write_gh_login(data)
+        return True
+
+
+def start_self_hosted_setup(server_url: str, host_id: str) -> None:
+    """Set up git and gh in the background, once the host has said hello to the server.
+
+    The startup calls run before the tunnel opens, so for a host the server does
+    not know yet, or whose opt-in is new, they get no usable answer. A no-op
+    without the opt-in, and while an earlier setup is still retrying.
+    """
+    if not self_hosted_opt_in() or not _self_hosted_setup_running.acquire(blocking=False):
+        return
+
+    def _setup() -> None:
+        try:
+            for delay in _SETUP_RETRY_DELAYS_S:
+                threading.Event().wait(delay)
+                if _sync_self_hosted(server_url, host_id):
+                    return
+        except Exception:  # setup must never take the host down
+            _logger.warning("GitHub credential setup failed", exc_info=True)
+        finally:
+            _self_hosted_setup_running.release()
+
+    threading.Thread(target=_setup, name="self-hosted-git-setup", daemon=True).start()
 
 
 def _gh_config_dir() -> Path:
@@ -463,16 +583,25 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     refresh it.
 
     Best-effort: a no-op when credentials are not enabled for this host (see
-    :func:`_host_credentials_enabled`), the broker is
+    :func:`self_hosted_opt_in`), the broker is
     unreachable, or the owner hasn't linked GitHub (any ambient gh auth is left
     untouched). Never raises.
 
     :returns: ``True`` when gh was authenticated; ``False`` otherwise.
     """
-    if not _host_credentials_enabled():
+    if _in_sandbox():
+        token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip() or None
+        if token is None:
+            return False
+    elif self_hosted_opt_in():
+        token = None  # the owner's login authenticates
+    else:
         return False
-    token = _startup_host_token()
-    data = _fetch(server_url, host_id, token)
+    return _write_gh_login(_fetch(server_url, host_id, token))
+
+
+def _write_gh_login(data: dict | None) -> bool:
+    """Sign gh in with a vended credential; ``False`` when there is none to write."""
     if not data or not data.get("connected") or not data.get("token"):
         return False
     gh_token = str(data["token"])
@@ -518,7 +647,7 @@ def start_host_gh_refresh(server_url: str, host_id: str) -> threading.Thread | N
     :returns: The started daemon thread, or ``None`` when disabled (a
         non-positive interval, or a self-hosted host without the opt-in) — mainly for tests.
     """
-    if not _in_sandbox() and not _self_hosted_opt_in():
+    if not _in_sandbox() and not self_hosted_opt_in():
         return None
     interval = _gh_refresh_interval_s()
     if interval <= 0:
@@ -528,7 +657,10 @@ def start_host_gh_refresh(server_url: str, host_id: str) -> threading.Thread | N
         while True:
             time.sleep(interval)
             with contextlib.suppress(Exception):
-                configure_host_gh(server_url, host_id)
+                if _in_sandbox():
+                    configure_host_gh(server_url, host_id)
+                else:  # git too, so that connecting and disconnecting GitHub take effect
+                    _sync_self_hosted(server_url, host_id)
 
     thread = threading.Thread(target=_loop, name="gh-token-refresh", daemon=True)
     thread.start()
@@ -572,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", required=True)
     parser.add_argument("--host-id", required=True)
     parser.add_argument("--host-token", default=None)
+    parser.add_argument("--data-dir", default=None)
     # git passes the operation (get/store/erase) as the first positional arg.
     parser.add_argument("operation", nargs="?", default="get")
     args, _ = parser.parse_known_args(argv)
@@ -589,6 +722,9 @@ def main(argv: list[str] | None = None) -> int:
     if request.get("host") != "github.com" or request.get("protocol") != "https":
         return 0
 
+    if args.data_dir:
+        # The owner's login is in the host's data directory, not the session's.
+        os.environ[DATA_DIR_ENV_VAR] = args.data_dir
     cred = _fetch_credential(args.server, args.host_id, args.host_token)
     if cred is None:
         return 0  # decline; git tries the next helper / prompts

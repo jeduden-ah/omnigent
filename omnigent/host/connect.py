@@ -5914,6 +5914,8 @@ class HostProcess:
         self._start_capability_discovery()
         if self._capability_init_task is not None:
             await asyncio.shield(self._capability_init_task)
+        from omnigent.git_credential_github import self_hosted_opt_in, start_self_hosted_setup
+
         _tel_opt_out = False
         try:
             from omnigent.telemetry.client import is_disabled as _tel_disabled
@@ -5945,12 +5947,14 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            git_credentials_opt_in=self_hosted_opt_in(),
         )
         try:
             encoded_hello = self._encode_frame(hello)
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
         await self._send_text(ws, encoded_hello)
+        start_self_hosted_setup(self._server_url, self._identity.host_id)
         # A completed failed boot probe gets another best-effort chance only
         # after registration reaches the server. Keeping this out of the outer
         # connection-attempt loop avoids repeatedly spawning native probes while

@@ -450,10 +450,8 @@ def test_uninstall_removes_the_helper_and_the_brokered_token(
     assert opted_in_host.git_password() == "personal"
     assert "ghu_second" not in opted_in_host.gh_hosts.read_text()
     assert _hosts_yml(opted_in_host)["ghe.example.com"] == {"oauth_token": "work"}
-    leftovers = [
-        *opted_in_host.home.rglob("gitconfig.lock"),
-        *opted_in_host.home.rglob("*.omnigent.*"),
-    ]
+    assert not list(opted_in_host.home.rglob("gitconfig.lock"))
+    leftovers = opted_in_host.home.rglob("*.omnigent.*")
     assert not [path for path in leftovers if "ghu_" in path.read_text()]
 
     actions = _uninstall(opted_in_host, "--yes")

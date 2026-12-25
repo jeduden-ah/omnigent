@@ -185,53 +185,11 @@ stop_pid() {
   return 1
 }
 
-# Print whether a host holds the lock of its record $1: held, free or unknown. The host
-# takes it before it writes a token, and it is free once the host is gone. A process
-# that was given the same pid later does not hold it.
-host_lock_state() {
-  if [ ! -r "$1" ]; then
-    echo unknown
-  elif command -v flock >/dev/null 2>&1; then
-    flock -s -n "$1" true 2>/dev/null
-    case "$?" in 0) echo free ;; 1) echo held ;; *) echo unknown ;; esac
-  elif command -v perl >/dev/null 2>&1; then # macOS has no flock command
-    perl -e '
-      use Fcntl ":flock";
-      open(my $record, "<", $ARGV[0]) or do { print "unknown\n"; exit };
-      print flock($record, LOCK_SH | LOCK_NB) ? "free\n" : $!{EWOULDBLOCK} ? "held\n" : "unknown\n";
-    ' "$1"
-  else
-    echo unknown
-  fi
-}
-
-# A host that keeps running would write the GitHub token back. Leaves the pids of all
-# records in HOST_PIDS.
-stop_registered_hosts() {
-  HOST_PIDS=" "
-  for record in "$1"/daemons/*.json; do
-    [ -f "$record" ] || continue
-    pid="$(awk -F '[:,]' '/^ *"pid":/ { print $2 + 0; exit }' "$record" 2>/dev/null)"
-    [ "${pid:-0}" -gt 0 ] || continue
-    HOST_PIDS="$HOST_PIDS$pid "
-    if ! is_pid_alive "$pid"; then
-      record_action process "$record" stop done "" "already stopped"
-      continue
-    fi
-    case "$(host_lock_state "$record")" in
-      held) stop_pid "$pid" "$record" || true ;;
-      free) record_action process "$record" stop skipped "" "pid $pid does not hold the lock of this host, so it is another process or a host that is still starting" ;;
-      *) record_action process "$record" stop skipped "" "pid $pid could not be checked and is still running; if it is an Omnigent host, stop it and uninstall again" ;;
-    esac
-  done
-}
-
 stop_processes() {
   home_dir="$(state_home)"
   pidfiles="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-pidfiles.XXXXXX")" || return 1
   : >"$pidfiles"
   if [ -d "$home_dir" ]; then
-    stop_registered_hosts "$home_dir"
     for root in "$home_dir/run" "$home_dir/daemons" "$home_dir/runners" "$home_dir/local_server"; do
       [ -d "$root" ] || continue
       find "$root" -type f \( -name '*.pid' -o -name 'local_server.pid' \) 2>/dev/null >>"$pidfiles" || true
@@ -242,8 +200,6 @@ stop_processes() {
     while IFS= read -r pidfile; do
       [ -n "$pidfile" ] || continue
       pid="$(awk 'NR == 1 { sub(/[^0-9].*$/, ""); print; exit }' "$pidfile" 2>/dev/null || true)"
-      # host.pid repeats the pid of a record, which has been dealt with.
-      case "$pidfile:$HOST_PIDS" in "$home_dir/host.pid:"*" $pid "*) continue ;; esac
       [ -n "$pid" ] && stop_pid "$pid" "$pidfile" || true
     done <"$pidfiles"
   fi
@@ -271,35 +227,8 @@ stop_processes() {
   fi
 }
 
-# Whether the service file $1 runs a host of the data directory that is uninstalled.
-is_own_service() {
-  has_target cli && return 0 # which removes Omnigent for every data directory
-  if grep -F OMNIGENT_DATA_DIR "$1" >/dev/null 2>&1; then
-    grep -F -e "OMNIGENT_DATA_DIR=$(state_home)\"" -e "<string>$(state_home)</string>" "$1" >/dev/null 2>&1
-  else
-    [ "$(state_home)" = "$HOME/.omnigent" ]
-  fi
-}
-
-# Print the recorded services, then the one `omnigent host enable` installs if it has no
-# record. Its service manager would restart a host that is only stopped.
-launch_agents() {
-  manifest="${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-/dev/null}"
-  [ -f "$manifest" ] && awk -F "$TAB" '$1 == "launch_agent"' "$manifest"
-  while IFS="$TAB" read -r kind label unit_path; do
-    [ -f "$unit_path" ] || continue
-    grep -F "$TAB$unit_path$TAB" "$manifest" >/dev/null 2>&1 && continue
-    is_own_service "$unit_path" || continue
-    printf 'launch_agent\t%s\t%s\t%s\tobserved\thigh\n' "$kind" "$unit_path" "$label"
-  done <<EOF
-launchd${TAB}ai.omnigent.host${TAB}$HOME/Library/LaunchAgents/ai.omnigent.host.plist
-systemd_user${TAB}omnigent-host.service${TAB}${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omnigent-host.service
-EOF
-}
-
 unload_launch_agents() {
-  agents_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-agents.XXXXXX")" || return 1
-  launch_agents >"$agents_file"
+  [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ] || return 0
   while IFS="$TAB" read -r artifact kind unit_path label source confidence rest; do
     [ "$artifact" = launch_agent ] || continue
     if [ "$DRY_RUN" = true ]; then
@@ -336,8 +265,7 @@ unload_launch_agents() {
     else
       record_action launch_agent "$unit_path" remove skipped "" "unit file already absent"
     fi
-  done <"$agents_file"
-  rm -f "$agents_file"
+  done <"$OMNIGENT_UNINSTALL_LEDGER_MANIFEST"
 }
 
 profile_candidates() {

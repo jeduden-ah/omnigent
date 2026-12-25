@@ -6685,11 +6685,6 @@ def _serve_host_until_exit(
     if _cli_log is not None and _cli_log != host_log_path:
         _print_host_status(f"CLI diagnostics: {display_log_path(_cli_log)}")
 
-    if lifecycle_lock is None and daemon_target is not None:
-        lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
-        # Before the credential setup: the uninstaller only stops a host that holds it.
-        lifecycle_lock.acquire()
-
     # Executor-agnostic GitHub setup: point git at the server's credential
     # broker and attribute commits to the owner. Best-effort; the host runs in
     # every executor and can authenticate, so no launcher injects anything.
@@ -6720,6 +6715,8 @@ def _serve_host_until_exit(
     configure_host_databricks(server_url, identity.host_id)
     _generate_ucode_configs()
 
+    if lifecycle_lock is None and daemon_target is not None:
+        lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
     host = HostProcess(
         identity,
         server_url,

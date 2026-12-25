@@ -27,9 +27,8 @@ PROFILE_MARKER_BEGIN = "# >>> Omnigent installer >>>"
 PROFILE_MARKER_END = "# <<< Omnigent installer <<<"
 CONSOLE_SCRIPTS = ["omnigent", "omni"]
 # External config the uninstaller removes without --modify-external-config: it is
-# only ours, and stops working (or stays a live credential) without Omnigent.
+# only ours, and stops working without Omnigent.
 GIT_CREDENTIAL_HELPER_FORMAT = "git_credential_helper"
-GH_TOKEN_FORMAT = "gh_token"
 _LOCK_TIMEOUT_S = 30.0
 
 

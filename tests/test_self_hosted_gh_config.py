@@ -200,6 +200,19 @@ def test_answer_without_a_login_leaves_sessions_as_they_are(
     assert hosts_yml.read_text() == signed_in
 
 
+def test_host_that_could_not_take_its_lock_keeps_its_own_login(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(h, "_claim_entry", lambda arguments: None)
+    answers[_HOST] = _ALICE
+    h.configure_host_gh("http://srv", _HOST)
+    answers[_HOST] = None
+    h.configure_host_gh("http://srv", _HOST)
+    assert _hosts(_session_gh_dir())["github.com"]["user"] == "alice"
+
+
 @pytest.mark.parametrize("obstacle", ["not yaml", "a list", "not text", "unreadable"])
 def test_owner_is_signed_in_when_the_users_file_cannot_be_used(
     opted_in_host: fixtures._SelfHostedHost, caplog: pytest.LogCaptureFixture, obstacle: str

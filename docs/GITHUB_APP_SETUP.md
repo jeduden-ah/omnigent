@@ -217,10 +217,10 @@ password changes and device approvals all need a user who signed in.
 | --- | --- |
 | Global git config | One credential helper for `https://github.com`, placed after your own helpers and used instead of them while it is there. It fetches the token from the server for each git operation. Neither the GitHub token nor your Omnigent login is written to this file. |
 | Global git config | `user.name` and `user.email`, each only if you have not set it. Neither is written if your config uses `includeIf` or sets `user.useConfigOnly`. |
-| gh `hosts.yml` | The GitHub token and login for `github.com`, rewritten every 30 minutes. |
-| Install ledger | Where the two files are, so that `omnigent uninstall` can remove the helper and the token. |
+| `run/gh/` in the data directory (`~/.omnigent` by default) | A gh config for the sessions of this host, with the GitHub token and login for `github.com`. It is rewritten every 30 minutes. Your own gh files are only read. |
+| Install ledger | Where your git config is, so that `omnigent uninstall` can remove the helper. |
 
-The host changes these files only after the server confirms that GitHub is
+The host changes the credentials only after the server confirms that GitHub is
 connected or not connected. If the server cannot be reached, or your GitHub
 access cannot be renewed at the moment, everything stays as it is. A running host
 checks again every 30 minutes, so connecting or disconnecting GitHub takes effect
@@ -228,44 +228,56 @@ within that time, or at once if you restart the host. After you disconnect, your
 own git credential helpers work again.
 
 If the host gets a new host id or connects to another server, the git entry and
-the GitHub login of the earlier one are removed, unless a host of the same data
-directory is still running with them. If you connect a different GitHub account,
-the host removes the login of the earlier one from `hosts.yml`, unless another
-running host of the same data directory uses it. Hosts with different GitHub
-accounts keep each other's login there, and gh uses the account of the host that
-wrote last. Hosts with different data directories do not know about each other, so
-one can sign out an account that the other still uses. The other signs in again
-within 30 minutes.
+the gh login of the earlier one are removed, unless a host of the same data
+directory is still running with them.
 
-`omnigent uninstall` removes the helpers and every GitHub App token (`ghu_...`)
-that gh has for `github.com`. That includes one from another GitHub App, if you
-gave it to gh yourself. Logins made with `gh auth login` and personal access
-tokens stay. `omnigent uninstall state --purge` removes only the helpers that
-belong to the data directory it deletes. If another installation shares the same
-`hosts.yml`, its running host signs gh in again within 30 minutes.
+`omnigent uninstall` removes the helpers and the gh logins in the data directory.
+`omnigent uninstall state --purge` removes only the helpers that belong to the data
+directory it deletes.
+
+### gh in sessions
+
+The host sets `GH_CONFIG_DIR` for its sessions, so gh acts as the owner there and
+as you everywhere else, for example in your own terminal. In a session:
+
+- gh uses your own settings and aliases. A change made with `gh config set` or
+  `gh alias set` changes your own `config.yml`.
+- Your logins for other hosts, such as GitHub Enterprise, work too. They are copied
+  from your `hosts.yml` every 30 minutes. A `gh auth login` for another host inside
+  a session lasts only until the next copy, so do it in your own terminal.
+- Your own accounts on `github.com` are not available while the owner is connected.
+  If the owner is not connected, gh uses your own logins.
+- `GH_CONFIG_DIR`, `GH_TOKEN` or `GITHUB_TOKEN` still win if you set them inside the
+  session or forward them with `OMNIGENT_SESSION_ENV_PASSTHROUGH`.
+
+If gh keeps its config somewhere else, set `GH_CONFIG_DIR` for the host process. The
+host then reads your settings and logins from there.
+
+Sessions that were already open when you turned this on, or when you updated
+Omnigent to a version with this feature, keep their old environment. Restart them.
 
 ### Limits
 
-- The `github.com` entry in gh's `hosts.yml` is overwritten, including a login
-  you made yourself with `gh auth login`. Entries for other hosts are kept. If the
-  file exists but cannot be read or parsed, it is left alone and gh is not signed
-  in.
+- If your `hosts.yml` exists but cannot be read or parsed, sessions get the owner's
+  login without your logins for other hosts. The host logs a warning.
+- An MCP server that runs as a command and has no `env` in its configuration does not
+  get `GH_CONFIG_DIR`. If it runs gh, gh uses your own login. To change that, add an
+  `env` entry to the server; it then gets the whole environment of the session.
+- Agents in an active sandbox get neither `GH_CONFIG_DIR` nor access to the
+  directory, so gh is not signed in there.
 - The Copilot harness falls back to the `gh` login when no Copilot token is
   configured, and then gets the token of your GitHub App. The permissions in
   [Step 4](#step-4--permissions) do not include Copilot. Store your own token with `omnigent setup`, or set
   `COPILOT_GITHUB_TOKEN`.
-- After you disconnect, the last token stays in `hosts.yml` and can work for up
-  to 8 hours. Run `gh auth logout` to remove it from the machine.
+- Disconnecting does not revoke a token that a session already read. It can work for
+  up to 8 hours. The token of a stopped host stays in the data directory until
+  another host of that directory starts, or you uninstall.
 - The uninstaller does not stop every running host, and a host that keeps running
   writes the GitHub token back. Stop your hosts first with `omnigent host stop`, and
   a host service with `omnigent host disable`. The uninstaller warns if a process
   may be a host that still runs. In that case stop it and run the uninstall again.
   It also names a host service that is still installed, with the command that
   removes it.
-- If gh keeps your own login in the system keyring, it stays there. While a host is
-  signed in to the same GitHub account, gh uses the token from the host. Once that
-  token is removed, gh uses your own login again. After an uninstall you may have to
-  run `gh auth switch` to make your account the active one.
 - If you unset the variable and restart the host, the server stops giving it
   credentials, but the helper stays in your git config and keeps your own helpers
   from being used. To remove it, disconnect GitHub first and wait until the helper
@@ -277,7 +289,7 @@ belong to the data directory it deletes. If another installation shares the same
 - The helper is not installed, and an earlier one is removed, when
   `OMNIGENT_WRAPPER_COMMAND` is set, or when the host's Python cannot load
   Omnigent in isolated mode, for example after `pip install --user`. The host logs
-  a warning, and gh is still signed in.
+  a warning, and gh in sessions is still signed in.
 - Agents that run in the bubblewrap sandbox have no access to your Omnigent
   login, so the credential helper gives them nothing. Agents that run without the
   sandbox can use the token as you, with everything the App is allowed to do.

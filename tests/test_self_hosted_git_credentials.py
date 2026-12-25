@@ -652,8 +652,8 @@ def test_uninstall_warns_about_a_host_that_may_still_run(
         assert part in warning["detail"]
 
 
-@pytest.mark.parametrize("sign", ["failed removal", "ledger"])
-def test_uninstall_warns_when_this_run_removed_nothing(
+@pytest.mark.parametrize("sign", ["failed removal", "ledger", "gh login"])
+def test_uninstall_warns_on_any_sign_of_an_opted_in_host(
     opted_in_host: fixtures._SelfHostedHost, sign: str
 ) -> None:
     opted_in_host.start()
@@ -661,7 +661,8 @@ def test_uninstall_warns_when_this_run_removed_nothing(
     if sign != "ledger":
         for ledger in data_dir.glob("install_ledger*.json"):
             ledger.unlink()
-    shutil.rmtree(data_dir / "run" / "gh")
+    if sign != "gh login":
+        shutil.rmtree(data_dir / "run" / "gh")
     if sign == "failed removal":
         opted_in_host.gitconfig.with_name("gitconfig.lock").write_text("another git process")
     else:

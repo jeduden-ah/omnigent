@@ -54,12 +54,13 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -71,7 +72,6 @@ from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import HOST_GIT_CREDENTIALS_ENV_VAR, in_managed_sandbox
 from omnigent.install_ledger import (
-    GH_TOKEN_FORMAT,
     GIT_CREDENTIAL_HELPER_FORMAT,
     ExternalConfigEntry,
     record_external_config,
@@ -92,7 +92,7 @@ def _in_sandbox() -> bool:
     The broker host integrations auto-materialize the owner's credentials into
     the host's git / gh config. In a managed sandbox, a disposable per-session
     filesystem, that is always wanted. A self-hosted ``omnigent host`` shares the
-    operator's real ``~/.gitconfig`` / ``~/.config/gh``, so there it needs the
+    operator's real ``~/.gitconfig`` and gives sessions the token, so there it needs the
     opt-in (see :func:`self_hosted_opt_in`). ``IS_SANDBOX=1`` is baked into
     the managed host image and the k8s pod spec; it is absent on a local host.
     """
@@ -289,9 +289,12 @@ _entry_locks: dict[Path, FileLock] = {}
 _CLAIM_TIMEOUT_S = 2.0
 
 
+def _entry_lock_dir() -> Path:
+    return data_dir() / "run" / "git-credentials"
+
+
 def _entry_lock_path(host_arguments: list[str]) -> Path:
-    name = sha256_text(shlex.join(host_arguments))[:32]
-    return data_dir() / "run" / "git-credentials" / f"{name}.lock"
+    return _entry_lock_dir() / f"{sha256_text(shlex.join(host_arguments))[:32]}.lock"
 
 
 def _entry_lock(path: Path) -> FileLock:
@@ -328,65 +331,6 @@ def _is_running(lock_path: Path) -> bool:
         return True
     lock.release()
     return False
-
-
-def _gh_logins_note(host_arguments: list[str]) -> Path:
-    """Where a host notes the GitHub accounts it signs gh in to. Tokens do not go there."""
-    return _entry_lock_path(host_arguments).with_suffix(".gh-logins")
-
-
-def _noted_gh_logins(note: Path) -> set[str]:
-    try:
-        return set(note.read_text(encoding="utf-8").splitlines())
-    except (OSError, ValueError):
-        return set()
-
-
-def _note_gh_logins(note: Path, logins: set[str]) -> bool:
-    """Write *logins* to *note*; ``False`` when that failed."""
-    if logins == _noted_gh_logins(note):
-        return True
-    try:
-        note.parent.mkdir(parents=True, exist_ok=True)
-        note.write_text("\n".join(sorted(logins)), encoding="utf-8")
-    except OSError as exc:
-        _logger.warning("Could not note which GitHub account gh is signed in to: %s", exc)
-        return False
-    return True
-
-
-# Follows an account in a note that gh knew before, with its token in the keyring.
-_KEYRING_MARK = " keyring"
-
-
-def _account_names(noted: Iterable[str]) -> set[str]:
-    return {account.removesuffix(_KEYRING_MARK) for account in noted}
-
-
-@contextlib.contextmanager
-def _other_gh_logins(own: Path) -> Iterator[tuple[set[str], dict[Path, set[str]]]]:
-    """The accounts of this data directory's other hosts.
-
-    Yields those of running hosts, and those of stopped ones by note. A stopped host
-    that starts meanwhile waits in :func:`_claim_entry` until the caller is done.
-    """
-    running: set[str] = set()
-    stopped = {}
-    with contextlib.ExitStack() as held:
-        for note in set(own.parent.glob("*.gh-logins")) - {own}:
-            lock = _take_if_stopped(note.with_suffix(".lock"))
-            if lock is None:
-                running |= _noted_gh_logins(note)
-            else:
-                held.callback(lock.release)
-                stopped[note] = _noted_gh_logins(note)
-        yield running, stopped
-
-
-def _delete_notes(notes: Iterable[Path]) -> None:
-    for note in notes:
-        with contextlib.suppress(OSError):
-            note.unlink()
 
 
 def _without_leftovers(config: str, host_arguments: list[str]) -> str:
@@ -675,7 +619,7 @@ def _sync_self_hosted(server_url: str, host_id: str, *, git: bool = True, gh: bo
         if git:
             _update_self_hosted_git(server_url, host_id, data)
         if gh:
-            _update_self_hosted_gh(_host_arguments(server_url, host_id), data)
+            _update_session_gh(_host_arguments(server_url, host_id), data)
         return True
 
 
@@ -707,19 +651,107 @@ def _gh_config_dir() -> Path:
     override = (os.environ.get("GH_CONFIG_DIR") or "").strip()
     if override:
         return Path(override)
+    return _default_gh_config_dir()
+
+
+def _default_gh_config_dir() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "gh"
 
 
-def _gh_hosts_path() -> Path:
-    """gh's ``hosts.yml``, or the file it links to, so that an edit keeps the link."""
-    return Path(os.path.realpath(_gh_config_dir() / "hosts.yml"))
+def _session_gh_dir(host_arguments: list[str]) -> Path:
+    """The gh config dir of one self-hosted host's sessions, named like its entry's lock."""
+    return data_dir().absolute() / "run" / "gh" / _entry_lock_path(host_arguments).stem
 
 
-# Only GitHub Apps issue these. gh's own login and personal tokens start differently.
-_APP_USER_TOKEN_PREFIX = "ghu_"
+def session_gh_config_dir(server_url: str, host_id: str) -> str | None:
+    """``GH_CONFIG_DIR`` for the sessions of this host, ``None`` to leave it alone.
+
+    An opted-in self-hosted host always sets it, connected or not, because a session
+    keeps its environment while the owner connects and disconnects GitHub.
+    """
+    if not self_hosted_opt_in():
+        return None
+    return str(_session_gh_dir(_host_arguments(server_url, host_id)))
 
 
-def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = None) -> bool:
+def _users_gh_dir() -> Path:
+    """The gh config dir of the user who runs a self-hosted host."""
+    directory = _gh_config_dir().absolute()
+    if not re.fullmatch(r".*/run/gh/[0-9a-f]{32}", directory.as_posix()):
+        return directory
+    # This host was started inside a session. That one's config links to the user's.
+    try:
+        return Path(os.readlink(directory / "config.yml")).parent
+    except OSError:
+        return _default_gh_config_dir().absolute()
+
+
+def _link(path: Path, target: Path) -> None:
+    """Make *path* a link to *target* in one step, or remove it if that fails."""
+    if path.is_symlink() and os.readlink(path) == str(target):
+        return
+    staged = path.with_name(f".{path.name}.link")
+    try:
+        staged.unlink(missing_ok=True)
+        staged.symlink_to(target)
+        os.replace(staged, path)
+    except OSError as exc:
+        _logger.warning("Could not link %s to %s: %s", path, target, exc)
+        path.unlink(missing_ok=True)
+
+
+def _delete_stopped_session_gh_dirs(own: Path) -> None:
+    """Delete the gh logins of this data directory's hosts that no longer run."""
+    for directory in own.parent.glob("*"):
+        if directory == own:
+            continue
+        lock = _take_if_stopped(_entry_lock_dir() / f"{directory.name}.lock")
+        if lock is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+            lock.release()
+
+
+def _users_gh_hosts(hosts_path: Path) -> dict:
+    """The user's gh logins by host, empty if they are unreadable."""
+    try:
+        return dict(yaml.safe_load(hosts_path.read_text(encoding="utf-8")) or {})
+    except FileNotFoundError:
+        return {}
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+        _logger.warning("Sessions get no other gh logins from %s: %s", hosts_path, exc)
+        return {}
+
+
+def _update_session_gh(host_arguments: list[str], data: dict | None) -> bool:
+    """Bring the gh config of a self-hosted host's sessions in line with the server.
+
+    The user's own gh files are only read. Sessions share the user's settings, and
+    the user's logins too until the server vends one for github.com.
+
+    :returns: ``True`` when sessions were signed in as the owner.
+    """
+    users_dir, directory = _users_gh_dir(), _session_gh_dir(host_arguments)
+    _delete_stopped_session_gh_dirs(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    _link(directory / "config.yml", users_dir / "config.yml")
+    hosts_path = directory / "hosts.yml"
+    if vended := _vended_login(data):
+        login, token = vended
+        # gh auth logout and switch only know the accounts listed under "users".
+        entry = {**_active_login(login, token), "users": {login: {"oauth_token": token}}}
+        hosts = {**_users_gh_hosts(users_dir / "hosts.yml"), "github.com": entry}
+        return _replace_gh_hosts(hosts_path, hosts)
+    if (data and data.get("connected") is False) or not os.path.lexists(hosts_path):
+        _link(hosts_path, users_dir / "hosts.yml")
+    return False
+
+
+def _active_login(login: str, token: str) -> dict[str, str]:
+    return {"oauth_token": token, "user": login, "git_protocol": "https"}
+
+
+def _write_gh_hosts(login: str, token: str) -> bool:
     """Materialize the owner's ``github.com`` auth into gh's ``hosts.yml``.
 
     The gh CLI does not consult git's ``credential.helper`` for its own API
@@ -727,175 +759,49 @@ def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = N
     ``hosts.yml`` (or ``GH_TOKEN``).
 
     Writes **only the** ``github.com`` **key, merging** into any existing
-    document so a user's other hosts survive (``hosts.yml`` is a multi-host map —
-    a GitHub Enterprise entry, a second account). This matters because the host's
-    ``GH_CONFIG_DIR`` is not always a throwaway sandbox one: an opted-in
-    self-hosted host resolves it to the real ``~/.config/gh``, where truncating
-    would destroy the operator's config on every refresh. Mirrors the Databricks
+    document so other hosts survive (``hosts.yml`` is a multi-host map: a GitHub
+    Enterprise entry, a second account). Mirrors the Databricks
     config writer in :mod:`omnigent.onboarding.setup`, which mutates one section
     of ``~/.databrickscfg`` and writes the rest back rather than truncating.
 
-    Written via a fresh ``0600`` temp file + :func:`os.replace`, so the token is
-    never briefly world-readable and a concurrent ``gh`` read never sees a
-    partial file; :func:`yaml.safe_dump` quotes values correctly whatever they
-    contain.
+    Only a managed sandbox writes gh's own file. For a self-hosted host see
+    :func:`_update_session_gh`.
 
     NB deliberately no ``gh auth setup-git``: that would register gh as a git
     credential helper and compete with the per-user broker, which must stay
     authoritative for github.com so git ops fetch the token fresh per op.
 
-    On a self-hosted host a file that exists but cannot be read or parsed is left
-    alone, because writing it would drop the operator's other logins.
-    *host_arguments* names that host, ``None`` in a sandbox.
-
-    :returns: ``True`` when written; ``False`` on any filesystem error, or when a
-        self-hosted host's file was left alone.
+    :returns: ``True`` when written; ``False`` on any filesystem error.
     """
-    if host_arguments is not None:
-        return _sign_in_self_hosted(host_arguments, login, token)
-
-    def edit(hosts: dict) -> bool:
-        entry = hosts.get("github.com")
-        hosts["github.com"] = entry if isinstance(entry, dict) else {}
-        hosts["github.com"].update(_active_login(login, token))
-        return True
-
-    return _edit_gh_hosts(_gh_hosts_path(), edit, self_hosted=False)
-
-
-def _active_login(login: str, token: str) -> dict[str, str]:
-    return {"oauth_token": token, "user": login, "git_protocol": "https"}
-
-
-def _sign_in_self_hosted(host_arguments: list[str], login: str, token: str) -> bool:
-    """Sign gh in as *login*, and out of the accounts only this or a stopped host used."""
-    hosts_path = _gh_hosts_path()
-    # Before the file is read, because this can wait for another process, and before
-    # the token is written, so that a stop in between leaves nothing unrecorded.
-    _record_for_uninstall(
-        ExternalConfigEntry(path=str(hosts_path), marker="github.com", format=GH_TOKEN_FORMAT)
-    )
-    own = _gh_logins_note(host_arguments)
-    with _other_gh_logins(own) as (running, stopped):
-        noted = _noted_gh_logins(own).union(*stopped.values())
-        in_keyring = login + _KEYRING_MARK
-        account = in_keyring if in_keyring in noted | running else login
-        if _note_gh_logins(own, noted | {account}):
-            _delete_notes(stopped)
-
-        def edit(hosts: dict) -> bool:
-            nonlocal account
-            entry = hosts.get("github.com")
-            entry = entry if isinstance(entry, dict) else {}
-            # gh auth logout and switch only know the accounts listed under "users".
-            users = entry.get("users")
-            users = dict(users) if isinstance(users, dict) else {}
-            if isinstance(entry.get("user"), str) and not entry.get("oauth_token"):
-                users.setdefault(entry["user"], {})
-            if login in users and not _gh_token(users[login]):
-                account = in_keyring
-                _note_gh_logins(own, noted | {account})
-            entry["users"] = users
-            _sign_out(entry, noted, keep=_account_names(running) | {login})
-            known = users.get(login)
-            users[login] = {**(known if isinstance(known, dict) else {}), "oauth_token": token}
-            entry.update(_active_login(login, token))
-            hosts["github.com"] = entry
-            return True
-
-        written = _edit_gh_hosts(hosts_path, edit, self_hosted=True)
-        if written:
-            _note_gh_logins(own, {account})
-    return written
+    hosts_path = _gh_config_dir() / "hosts.yml"
+    # Merge into the existing document so other hosts / accounts are preserved. A
+    # missing, unreadable, or non-mapping file is treated as empty (never a
+    # failure) — the worst case is starting a fresh map.
+    hosts: dict = {}
+    with contextlib.suppress(OSError, ValueError, yaml.YAMLError):
+        loaded = yaml.safe_load(hosts_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            hosts = loaded
+    entry = hosts.get("github.com")
+    if not isinstance(entry, dict):
+        entry = {}
+    entry.update(_active_login(login, token))
+    hosts["github.com"] = entry
+    return _replace_gh_hosts(hosts_path, hosts)
 
 
-def _gh_token(account: object) -> str:
-    """The token in a gh account entry, empty when gh keeps it in the keyring."""
-    return str(account.get("oauth_token") or "") if isinstance(account, dict) else ""
+def _replace_gh_hosts(hosts_path: Path, hosts: dict) -> bool:
+    """Write *hosts* as gh's ``hosts.yml``; ``False`` on any filesystem error.
 
-
-def _sign_out(entry: dict, noted: set[str], *, keep: set[str]) -> bool:
-    """Remove the brokered tokens of the *noted* accounts from gh's ``github.com`` entry.
-
-    An account that gh knew before stays without the token, and gh uses the keyring
-    again. If the active account goes, another one becomes active.
-
-    :returns: Whether anything was removed.
-    """
-
-    def is_brokered(account: object) -> bool:
-        return _gh_token(account).startswith(_APP_USER_TOKEN_PREFIX)
-
-    users = entry.get("users")
-    users = users if isinstance(users, dict) else {}
-    changed = False
-    for login in _account_names(noted) - keep:
-        if is_brokered(users.get(login)):
-            changed = True
-            del users[login]["oauth_token"]
-            if login + _KEYRING_MARK not in noted:
-                del users[login]
-        if entry.get("user") == login and is_brokered(entry):
-            changed = True
-            del entry["user"], entry["oauth_token"]
-            # The same account from the keyring, else one of the user's own, else any.
-            others = sorted(users, key=lambda name: (name != login, is_brokered(users[name])))
-            if others:
-                entry["user"] = others[0]
-            if others and _gh_token(users[others[0]]):
-                entry["oauth_token"] = _gh_token(users[others[0]])
-    return changed
-
-
-def _sign_out_stopped_hosts(host_arguments: list[str]) -> None:
-    """Sign gh out of the accounts of this data directory's hosts that no longer run.
-
-    This host's own account stays until its token expires.
-    """
-    own = _gh_logins_note(host_arguments)
-    with _other_gh_logins(own) as (running, stopped):
-        noted = set().union(*stopped.values())
-        keep = _account_names(running | _noted_gh_logins(own))
-
-        def edit(hosts: dict) -> bool:
-            entry = hosts.get("github.com")
-            if not isinstance(entry, dict) or not _sign_out(entry, noted, keep=keep):
-                return False
-            if not any(entry.get(key) for key in ("users", "user", "oauth_token")):
-                del hosts["github.com"]
-            return True
-
-        if stopped and _edit_gh_hosts(_gh_hosts_path(), edit, self_hosted=True):
-            _delete_notes(stopped)
-
-
-def _edit_gh_hosts(hosts_path: Path, edit: Callable[[dict], bool], *, self_hosted: bool) -> bool:
-    """Apply *edit*, which says whether it changed anything, to gh's ``hosts.yml``.
-
-    :returns: ``False`` when the file could not be read or written.
+    Written via a fresh ``0600`` temp file + :func:`os.replace`, so the token is
+    never briefly world-readable and a concurrent ``gh`` read never sees a
+    partial file; :func:`yaml.safe_dump` quotes values correctly whatever they
+    contain.
     """
     from omnigent.host.crash_reporting import exit_blocking_edit
 
-    # Merge into the existing document so other hosts / accounts are preserved.
-    # In a sandbox a missing, unreadable, or non-mapping file is treated as empty
-    # (never a failure) — the worst case is starting a fresh map.
-    hosts: dict = {}
     tmp: str | None = None
     with exit_blocking_edit:  # an exit halfway would leave a copy of the token behind
-        try:
-            loaded = yaml.safe_load(hosts_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                hosts = loaded
-            elif loaded is not None:
-                raise ValueError("not a mapping of hosts")
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            if self_hosted:
-                _logger.warning("Left the gh logins in %s unchanged: %s", hosts_path, exc)
-                return False
-        if not edit(hosts):
-            return True
         try:
             hosts_path.parent.mkdir(parents=True, exist_ok=True)
             # mkstemp creates the file 0600 (owner-only, umask-independent), so the
@@ -913,8 +819,15 @@ def _edit_gh_hosts(hosts_path: Path, edit: Callable[[dict], bool], *, self_hoste
     return True
 
 
+def _vended_login(data: dict | None) -> tuple[str, str] | None:
+    """The login and token in the server's answer, ``None`` when there is no token."""
+    if not data or not data.get("connected") or not data.get("token"):
+        return None
+    return str(data.get("login") or data.get("username") or "x-access-token"), str(data["token"])
+
+
 def configure_host_gh(server_url: str, host_id: str) -> bool:
-    """Authenticate the host's gh CLI as the session owner.
+    """Authenticate gh as the session owner, on a self-hosted host only in its sessions.
 
     Companion to :func:`configure_host_git` (which wires git's per-op broker):
     the gh CLI has no per-op credential hook, so — like the Databricks config
@@ -939,27 +852,12 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
         with _never_raises():
             host_arguments = _host_arguments(server_url, host_id)
             _claim_entry(host_arguments)
-            return _update_self_hosted_gh(host_arguments, _fetch(server_url, host_id, None))
+            return _update_session_gh(host_arguments, _fetch(server_url, host_id, None))
         return False
     else:
         return False
-    return _write_gh_login(_fetch(server_url, host_id, token))
-
-
-def _update_self_hosted_gh(host_arguments: list[str], data: dict | None) -> bool:
-    """Bring gh in line with the server's answer; ``True`` when it was signed in."""
-    if data and data.get("connected") is False:
-        _sign_out_stopped_hosts(host_arguments)
-    return _write_gh_login(data, host_arguments)
-
-
-def _write_gh_login(data: dict | None, host_arguments: list[str] | None = None) -> bool:
-    """Sign gh in with a vended credential; ``False`` when there is none to write."""
-    if not data or not data.get("connected") or not data.get("token"):
-        return False
-    gh_token = str(data["token"])
-    login = str(data.get("login") or data.get("username") or "x-access-token")
-    return _write_gh_hosts(login, gh_token, host_arguments)
+    vended = _vended_login(_fetch(server_url, host_id, token))
+    return vended is not None and _write_gh_hosts(*vended)
 
 
 # How often the background refresher re-materializes gh's hosts.yml, in seconds.

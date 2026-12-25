@@ -1069,6 +1069,11 @@ def _build_runner_env(
     # Runners start in the session workspace, so resolve a relative override here.
     if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
         env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
+    if host_id:
+        from omnigent.git_credential_github import session_gh_config_dir
+
+        if gh_config_dir := session_gh_config_dir(server_url, host_id):
+            env["GH_CONFIG_DIR"] = gh_config_dir
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))

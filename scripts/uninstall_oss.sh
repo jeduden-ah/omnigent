@@ -530,14 +530,6 @@ print_without_helper() {
   ' "$1"
 }
 
-# Only GitHub Apps issue ghu_ tokens: the login of gh and personal tokens look different.
-print_without_app_tokens() {
-  awk '
-    /^[^ \t#]/ { in_github = ($1 == "github.com:") }
-    !(in_github && $1 == "oauth_token:" && $2 ~ /^ghu_/) { print }
-  ' "$1"
-}
-
 # How the helper of data directory $1 ends in a git config file: quoted for sh, then for git.
 helper_end_for() {
   case "$1" in
@@ -566,21 +558,17 @@ remove_git_credential_helper() {
   fi
 }
 
-# Remove the GitHub App tokens gh has for github.com. gh's own logins stay.
-remove_gh_token() {
-  path="$1"
-  if [ "$(print_without_app_tokens "$path" 2>/dev/null)" = "$(cat "$path" 2>/dev/null)" ]; then
-    return 0
-  fi
+# Remove the GitHub logins the hosts of data directory $1 gave gh in their sessions.
+remove_session_gh_logins() {
+  path="$1/run/gh"
+  [ -d "$path" ] || return 0
   HOST_WAS_OPTED_IN=true
   if [ "$DRY_RUN" = true ]; then
-    record_action gh_token "$path" remove reported "" "would remove the brokered GitHub token"
-    return 0
-  fi
-  if replace_file "$path" "$path.omnigent.tmp.$$" print_without_app_tokens ""; then
-    record_action gh_token "$path" remove done "" "removed the brokered GitHub token; run gh auth switch or gh auth login to use gh again"
+    record_action gh_token "$path" remove reported "" "would remove the GitHub token of the sessions"
+  elif rm -rf "$path"; then
+    record_action gh_token "$path" remove done "" "removed the GitHub token of the sessions"
   else
-    record_action gh_token "$path" remove failed "" "could not write the file; run gh auth logout"
+    record_action gh_token "$path" remove failed "" "could not delete the directory"
   fi
 }
 
@@ -599,18 +587,18 @@ resolve_link() {
   if [ -L "$1" ]; then readlink -f "$1"; else printf '%s\n' "$1"; fi
 }
 
-# Print format and path of each recorded GitHub credential, tab separated.
-recorded_github_credentials() {
+# Print the path of each git config with a recorded credential helper.
+recorded_git_configs() {
   if [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ]; then
-    awk -F "$TAB" -v OFS="$TAB" '
-      $1 == "external_config" && ($4 == "git_credential_helper" || $4 == "gh_token") { print $4, $2 }
+    awk -F "$TAB" '
+      $1 == "external_config" && $4 == "git_credential_helper" { print $2 }
     ' "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST"
     return 0
   fi
   # Run without the CLI: read the ledgers, which hold one sorted JSON key per line.
   for ledger in "$(state_home)/install_ledger.json" "$(state_home)/install_ledger.backfill.json"; do
     [ -f "$ledger" ] || continue
-    awk -v OFS="$TAB" '
+    awk '
       function value(line) {
         sub(/^[^:]*:[ ]*"?/, "", line); sub(/"?,?$/, "", line)
         gsub(/\\"/, "\"", line); gsub(/\\\\/, "\\", line)
@@ -618,7 +606,7 @@ recorded_github_credentials() {
       }
       /^ *"format":/ { format = value($0) }
       /^ *"path":/ {
-        if (format == "git_credential_helper" || format == "gh_token") print format, value($0)
+        if (format == "git_credential_helper") print value($0)
         format = ""
       }
     ' "$ledger"
@@ -634,31 +622,24 @@ cleanup_github_credentials() {
   if ! has_target cli; then # only this data directory goes, so other hosts keep their helper
     helper_end="$(helper_end_for "$data_dir")"
   fi
-  credentials_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
-  recorded_github_credentials >"$credentials_file"
-  if [ -s "$credentials_file" ] || ls "$data_dir"/run/git-credentials/*.gh-logins >/dev/null 2>&1; then
+  git_configs="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  recorded_git_configs >"$git_configs"
+  if [ -s "$git_configs" ]; then
     HOST_WAS_OPTED_IN=true
   fi
-  {
-    # The usual places too, in case a host could not record them.
-    printf 'git_credential_helper\t%s\n' "$(resolve_link "$(global_git_config)")"
-    if has_target cli || ls "$data_dir"/run/git-credentials/*.gh-logins >/dev/null 2>&1; then
-      printf 'gh_token\t%s\n' "$(resolve_link "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml")"
-    fi
-  } >>"$credentials_file"
-  sort -u -o "$credentials_file" "$credentials_file"
-  while IFS="$TAB" read -r format path; do
+  # The usual place too, in case a host could not record it.
+  resolve_link "$(global_git_config)" >>"$git_configs"
+  sort -u -o "$git_configs" "$git_configs"
+  while IFS= read -r path; do
     [ -f "$path" ] || continue
-    if [ ! -r "$path" ]; then
-      record_action "$format" "$path" remove skipped "" "cannot read the file"
-      continue
+    if [ -r "$path" ]; then
+      remove_git_credential_helper "$path" "$helper_end"
+    else
+      record_action git_credential_helper "$path" remove skipped "" "cannot read the file"
     fi
-    case "$format" in
-      git_credential_helper) remove_git_credential_helper "$path" "$helper_end" ;;
-      gh_token) remove_gh_token "$path" ;;
-    esac
-  done <"$credentials_file"
-  rm -f "$credentials_file"
+  done <"$git_configs"
+  rm -f "$git_configs"
+  remove_session_gh_logins "$data_dir"
   if [ "$HOST_WAS_OPTED_IN" = true ]; then
     warn_about_running_hosts "$data_dir"
   fi
@@ -692,7 +673,7 @@ cleanup_external_configs() {
   while IFS="$TAB" read -r artifact path marker format expected_sha source confidence rest; do
     [ "$artifact" = external_config ] || continue
     case "$format" in
-      git_credential_helper | gh_token) continue ;; # see cleanup_github_credentials
+      git_credential_helper) continue ;; # see cleanup_github_credentials
     esac
     if [ "$MODIFY_EXTERNAL_CONFIG" != true ]; then
       record_action external_config "$path" remove skipped "--modify-external-config" "gate not provided"

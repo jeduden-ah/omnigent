@@ -10,7 +10,8 @@ import os
 import signal
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
@@ -211,6 +212,29 @@ def drop_server_secrets() -> None:
     """
     for name in SERVER_SECRET_ENV_VARS:
         os.environ.pop(name, None)
+
+
+@contextmanager
+def server_secrets_withheld() -> Iterator[None]:
+    """Hide :data:`SERVER_SECRET_ENV_VARS` from the programs started in this block.
+
+    For a process that starts the local server later, which :func:`drop_server_secrets`
+    would leave without its key.
+    """
+    held = {name: os.environ[name] for name in SERVER_SECRET_ENV_VARS if name in os.environ}
+    drop_server_secrets()
+    try:
+        yield
+    finally:
+        os.environ.update(held)
+
+
+def is_server_secret(name: str) -> bool:
+    """Whether *name* is in :data:`SERVER_SECRET_ENV_VARS`, in any spelling.
+
+    Windows ignores case when it looks up an environment variable.
+    """
+    return name.upper() in SERVER_SECRET_ENV_VARS
 
 
 def strip_runner_auth_secrets(env: Mapping[str, str]) -> dict[str, str]:

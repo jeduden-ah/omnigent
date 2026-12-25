@@ -96,8 +96,13 @@ machine if you do not trust the agents.
 `omnigent host enable` without a remote server also runs the server, so it saves the
 key in plain text in the service file: `~/.config/systemd/user/omnigent-host.service`
 on Linux, `~/Library/LaunchAgents/ai.omnigent.host.plist` on macOS. Only your user can
-read the file, but keep it out of backups that also hold the database. Run the command
-again after you change the key.
+read the file, but keep it out of backups that also hold the database.
+
+**After you change the key**, stop the local server before you start it again. Otherwise
+a server that is already running stays in use, with the old key. From a shell that has
+the new key, run `omnigent server stop`, then your start command. If you used
+`omnigent host enable`, run `omnigent host disable`, `omnigent server stop` and
+`omnigent host enable`, in that order.
 
 **If the key is wrong or changed**, GitHub access stops working for every user at
 once, as if they had all disconnected, and the server log shows

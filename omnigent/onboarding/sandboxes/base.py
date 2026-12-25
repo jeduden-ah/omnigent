@@ -36,7 +36,7 @@ import click
 from omnigent.host import HOST_FATAL_EXIT_CODE, HOST_SIGTERM_EXIT_CODE
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes import types as _sandbox_types
-from omnigent.runner.identity import SERVER_SECRET_ENV_VARS
+from omnigent.runner.identity import is_server_secret
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -73,7 +73,7 @@ def without_server_secrets(names: Sequence[str]) -> list[str]:
     """
     allowed = []
     for name in names:
-        if name in SERVER_SECRET_ENV_VARS:
+        if is_server_secret(name):
             _logger.warning(
                 "Not passing %s to the sandbox: only the server may have it. Remove it "
                 "from the sandbox env settings.",

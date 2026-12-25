@@ -71,6 +71,7 @@ from omnigent.onboarding.sandboxes.base import (
     render_host_config_write_command,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities, clone_dir_names
+from omnigent.runner.identity import is_server_secret
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1540,6 +1541,13 @@ class KubernetesSandboxLauncher(SandboxHostLauncher):
                     "by the kubernetes sandbox (the launcher sets it on every "
                     f"pod) — remove it from sandbox.kubernetes.env / "
                     f"{SANDBOX_ENV_PASSTHROUGH_ENV_VAR}."
+                )
+            if is_server_secret(name):
+                raise click.ClickException(
+                    f"sandbox env passthrough names '{name}', but only the server may "
+                    "have it: it decrypts every user's stored logins. Remove it from "
+                    f"sandbox.kubernetes.env / {SANDBOX_ENV_PASSTHROUGH_ENV_VAR}, and do "
+                    "not put it in a Secret that sandboxes receive."
                 )
             if _env_name_is_sensitive(name):
                 raise click.ClickException(

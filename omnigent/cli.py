@@ -1001,13 +1001,17 @@ def _resolve_first_run_plan() -> _FirstRunPlan | None:
     # picked up). This persists *credentials* (the provider layer), NOT the
     # agent/harness pick — the pick stays ephemeral so it tracks whatever creds
     # are currently available.
-    _adopt_ambient_credentials()
+    from omnigent.runner.identity import server_secrets_withheld
 
-    plan = _pick_first_run_harness()
-    if plan is None:
-        ui.warn("Found no harnesses configured.")
-        _run_configure_harnesses_interactive()
+    # This starts agent CLIs. The caller may start the local server afterwards.
+    with server_secrets_withheld():
+        _adopt_ambient_credentials()
+
         plan = _pick_first_run_harness()
+        if plan is None:
+            ui.warn("Found no harnesses configured.")
+            _run_configure_harnesses_interactive()
+            plan = _pick_first_run_harness()
     return plan
 
 
@@ -12487,6 +12491,10 @@ def setup(internal_beta: bool) -> None:
     Databricks internal-beta defaults and authentication instead.
     """
     from omnigent.inner import ui
+    from omnigent.runner.identity import drop_server_secrets
+
+    # Setup starts agent CLIs and installers, and never the server.
+    drop_server_secrets()
 
     # Brand the first-run experience without pushing the actual picker below a
     # typical 80×24 terminal. The full lockup is great in roomy terminals, but

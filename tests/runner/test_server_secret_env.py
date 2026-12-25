@@ -230,6 +230,27 @@ def test_passthrough_cannot_carry_the_key_to_a_remote_host_or_its_runner(
     _assert_without_key(_received(runner_env(dict(os.environ))))
 
 
+def test_warm_pod_activation_does_not_pass_the_key_on(
+    key_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its environment starts the pod's prepare command and then the host."""
+    from omnigent.host import warm_bootstrap
+
+    monkeypatch.setattr(warm_bootstrap, "_pod_uid", lambda: "pod")
+    activation = warm_bootstrap.Activation(
+        version=1,
+        pod_uid="pod",
+        host_id="host",
+        host_name="name",
+        token="synthetic-host-token",
+        server_url="https://example.com",
+        prepare_command=("true",),
+        generation="1",
+    )
+
+    _assert_without_key(_received(activation.environment()))
+
+
 def test_local_host_daemon_and_its_server_keep_the_key(
     children: Children, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

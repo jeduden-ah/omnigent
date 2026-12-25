@@ -1737,10 +1737,14 @@ def _run_upgrade_command(command: str, console: Console) -> int:
     """
     import shlex
 
+    from omnigent.runner.identity import strip_server_secrets
+
     console.print(f"[yellow]Running:[/yellow] {command}")
     try:
         argv = shlex.split(command)
-        env = {**os.environ, "UV_LINK_MODE": "copy"} if argv[:2] == ["uv", "tool"] else None
+        env = strip_server_secrets(os.environ)
+        if argv[:2] == ["uv", "tool"]:
+            env["UV_LINK_MODE"] = "copy"
         result = subprocess.run(argv, check=False, env=env)
     except (OSError, ValueError) as exc:
         # OSError: binary not on PATH. ValueError: shlex.split

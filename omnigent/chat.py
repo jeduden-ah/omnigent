@@ -4032,7 +4032,7 @@ def _start_local_server(
     # so we close our parent-side handle immediately after spawn —
     # explicit close beats GC ordering for fd lifetime management.
     from omnigent.cli import _start_cli_runner_process
-    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.runner.identity import server_environment, token_bound_runner_id
 
     # Generate a binding token and derive the runner_id from it.
     # Both the server and runner receive the token so the server's
@@ -4054,7 +4054,7 @@ def _start_local_server(
     # through _ensure_local_omnigent_server while `omnigent run` with
     # an agent spec and no --server flag goes through here.)
     child_env = {
-        **os.environ,
+        **server_environment(),
         "OMNIGENT_RUNNER_TUNNEL_TOKEN": binding_token,
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         # Single-user loopback runtime — see ensure_local_omnigent_server for why

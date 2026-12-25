@@ -615,8 +615,11 @@ def _copy_to_clipboard(text: str) -> bool:
 
 
 def _pipe(cmd: list[str], text: str) -> bool:
+    from omnigent.runner.identity import strip_server_secrets
+
     proc = subprocess.run(
         cmd,
+        env=strip_server_secrets(os.environ),
         input=text.encode("utf-8", "replace"),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

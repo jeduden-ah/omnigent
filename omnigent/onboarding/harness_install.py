@@ -64,6 +64,7 @@ from omnigent.harnesses.opencode_native.client import (
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
+from omnigent.runner.identity import strip_server_secrets
 
 _logger = logging.getLogger(__name__)
 
@@ -1536,6 +1537,7 @@ def harness_cli_logged_in(
             capture_output=True,
             text=True,
             cwd=probe_cwd,
+            env=strip_server_secrets(os.environ),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False

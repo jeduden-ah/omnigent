@@ -26,6 +26,7 @@ import os
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from omnigent.runner.identity import server_environment
 from omnigent.stores.credential_store.secret_cipher import SecretContext
 
 _logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ def build_local_secret_cipher() -> LocalSecretCipher | None:
     :raises ValueError: When the key is not 32 bytes in standard base64. The message
         never includes any part of the value, because startup errors are logged.
     """
-    encoded = os.environ.get(CREDENTIAL_ENC_KEY_ENV_VAR, "").strip()
+    encoded = server_environment().get(CREDENTIAL_ENC_KEY_ENV_VAR, "").strip()
     if not encoded:
         return None
     try:

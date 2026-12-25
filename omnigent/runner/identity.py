@@ -205,28 +205,44 @@ def strip_server_secrets(env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if key not in SERVER_SECRET_ENV_VARS}
 
 
+# What :func:`server_secrets_withheld` took out of the environment, while it is open.
+_withheld: dict[str, str] = {}
+
+
 def drop_server_secrets() -> None:
-    """Remove :data:`SERVER_SECRET_ENV_VARS` from this process's environment.
+    """Remove :data:`SERVER_SECRET_ENV_VARS` from this process for good.
 
     For processes that never need them again, so that no child inherits them.
     """
+    _withheld.clear()
     for name in SERVER_SECRET_ENV_VARS:
         os.environ.pop(name, None)
 
 
 @contextmanager
 def server_secrets_withheld() -> Iterator[None]:
-    """Hide :data:`SERVER_SECRET_ENV_VARS` from the programs started in this block.
+    """Keep :data:`SERVER_SECRET_ENV_VARS` out of the programs started in this block.
 
-    For a process that starts the local server later, which :func:`drop_server_secrets`
-    would leave without its key.
+    Every CLI command runs in one. The few places that need the secrets read
+    :func:`server_environment` instead of ``os.environ``.
     """
-    held = {name: os.environ[name] for name in SERVER_SECRET_ENV_VARS if name in os.environ}
-    drop_server_secrets()
+    taken = [name for name in SERVER_SECRET_ENV_VARS if name in os.environ]
+    for name in taken:
+        _withheld[name] = os.environ.pop(name)
     try:
         yield
     finally:
-        os.environ.update(held)
+        for name in taken:
+            if name in _withheld:
+                os.environ[name] = _withheld.pop(name)
+
+
+def server_environment() -> dict[str, str]:
+    """Return this process's environment with the server's secrets in it.
+
+    Only for the server itself and for starting a process that runs it.
+    """
+    return {**os.environ, **_withheld}
 
 
 def is_server_secret(name: str) -> bool:

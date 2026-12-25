@@ -321,3 +321,25 @@ def test_foreground_server_reads_the_key_and_its_children_do_not_get_it(
     assert result.exit_code == 0, result.output
     assert enabled == [["github"]]
     assert recorder.names() == {MARKER}
+
+
+def test_a_command_that_becomes_a_host_gives_the_key_up_for_good(
+    key_name: str,
+    recorder: Recorder,
+    in_cli: Callable[[Callable[[], object]], None],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After ``drop_server_secrets`` not even a server start can bring it back."""
+    from omnigent.host.local_server import _spawn_local_server
+    from omnigent.runner.identity import drop_server_secrets
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(sys, "executable", recorder.path)
+
+    def body() -> None:
+        drop_server_secrets()
+        _spawn_local_server(1, "").proc.wait(timeout=20)
+
+    in_cli(body)
+    assert recorder.names() == {MARKER}

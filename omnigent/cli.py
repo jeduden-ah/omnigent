@@ -2160,8 +2160,12 @@ def _extract_global_logging_flags(argv: list[str]) -> tuple[list[str], bool, boo
     is_eager=True,
     help="Show the version and exit.",
 )
-def cli() -> None:
+@click.pass_context
+def cli(ctx: click.Context) -> None:
     """Omnigent CLI."""
+    from omnigent.runner.identity import server_secrets_withheld
+
+    ctx.with_resource(server_secrets_withheld())
 
 
 # Names of every subcommand the click group owns. Used by
@@ -2316,8 +2320,17 @@ def _client_identity_headers() -> dict[str, str]:
 
 @capture_cli_entry
 def main() -> None:
+    """Console-script entry point: run the CLI without exposing the server's secrets."""
+    from omnigent.runner.identity import server_secrets_withheld
+
+    # The group does the same, but the checks before it start programs too.
+    with server_secrets_withheld():
+        _main()
+
+
+def _main() -> None:
     """
-    Console-script entry point for ``omnigent``.
+    Body of the console-script entry point for ``omnigent``.
 
     Dispatches to the click CLI for subcommands like ``run``,
     ``attach``, and ``server``. The removed top-level ad-hoc chat
@@ -4008,6 +4021,7 @@ def _build_host_daemon_env(
     )
 
     if not server_url:
+        from omnigent.runner.identity import server_environment
         from omnigent.telemetry.environment import CI_ENV_VARS
 
         # The local server detects CI and usage opt-outs in its own environment.
@@ -4022,7 +4036,7 @@ def _build_host_daemon_env(
         daemon_env_prefixes = (*_RUNNER_ENV_ALLOWLIST_PREFIXES, *_LOCAL_DAEMON_ENV_PREFIXES)
         env = {
             key: value
-            for key, value in os.environ.items()
+            for key, value in server_environment().items()
             if key in _RUNNER_ENV_ALLOWLIST
             or key in local_server_env_vars
             or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
@@ -5921,7 +5935,9 @@ def uninstall(
     ):
         if enabled:
             args.append(flag)
-    env = os.environ.copy()
+    from omnigent.runner.identity import strip_server_secrets
+
+    env = strip_server_secrets(os.environ)
     env["OMNIGENT_UNINSTALL_LEDGER_SOURCE"] = ledger.ledger_source
     manifest = _write_uninstall_manifest(ledger)
     env["OMNIGENT_UNINSTALL_LEDGER_MANIFEST"] = str(manifest)
@@ -12779,12 +12795,15 @@ def _clone_github_source(clone_url: str, ref: str | None, dest: Path) -> None:
            "--no-recurse-submodules", "--quiet"]  # fmt: skip
     if ref:
         cmd += ["--branch", ref]
+    from omnigent.runner.identity import strip_server_secrets
+
+    env = strip_server_secrets(os.environ)
     try:
         proc = subprocess.run(
             [*cmd, "--", clone_url, str(dest)],
             capture_output=True,
             text=True,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"},
+            env={**env, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"},
             check=False,
             timeout=300,
         )
@@ -14082,9 +14101,12 @@ def _run_databricks_browser_login(workspace_host: str, org_id: str | None = None
     host = split.hostname or split.netloc or split.path
     profile = host.split(".")[0]
     click.echo(f"Opening browser to log in to {login_host} (profile {profile}) ...")
+    from omnigent.runner.identity import strip_server_secrets
+
     result = subprocess.run(
         [databricks_bin, "auth", "login", "--host", login_host, "--profile", profile],
         check=False,
+        env=strip_server_secrets(os.environ),
     )
     if result.returncode != 0:
         raise click.ClickException(
@@ -14730,6 +14752,10 @@ def pane_picker(parent_pane: str) -> None:
     # the parent's auto-prompt was for THAT conversation; we don't
     # want the new pane to silently re-send it.
     fresh_argv = _strip_one_shot_flags(fresh_argv)
+    from omnigent.runner.identity import server_environment
+
+    # The new command may start the local server.
+    os.environ.update(server_environment())
     os.execvp(fresh_argv[0], fresh_argv)
 
 

@@ -34,7 +34,11 @@ from omnigent._platform import IS_WINDOWS, normalize_interactive_shells
 from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.inner import _proc
 from omnigent.runner.busy_check import RunnerBusyCheck
-from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE, RUNNER_SLICE_KEY_ENV_VAR
+from omnigent.runner.identity import (
+    RUNNER_AUTH_REJECTED_EXIT_CODE,
+    RUNNER_SLICE_KEY_ENV_VAR,
+    drop_server_secrets,
+)
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.transports.ws_tunnel.serve import (
     RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX,
@@ -2617,6 +2621,8 @@ def main() -> None:
     # Set the boot-time disposition before the slow imports below, so an early
     # hangup cannot kill the runner while they run.
     _ignore_finish_work_signal_until_handled()
+    # Launchers remove these already; this covers a runner started by hand.
+    drop_server_secrets()
     from omnigent.process_logging import configure_process_logging
     from omnigent.telemetry.request_headers import set_client_component
 

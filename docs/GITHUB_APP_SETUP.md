@@ -71,10 +71,21 @@ Otherwise, give the server its own key.
    can read every stored login. Without the key, no stored login can be recovered.
 
 If you also configure KMS or Vault, set `OMNIGENT_CREDENTIAL_CIPHER` to `local`,
-`kms` or `vault` to choose one. Otherwise the server refuses to start.
+`kms` or `vault` to choose one. Otherwise the server refuses to start. A backend
+cannot read what another one wrote, so after a switch every user has to reconnect.
+
+**When you upgrade**, check whether `OMNIGENT_CREDENTIAL_ENC_KEY` is already set in
+the server's environment. Earlier versions ignored it. Now, if the GitHub App or
+another feature that stores logins is configured, a leftover value next to KMS or
+Vault stops the server at startup until you remove it or set
+`OMNIGENT_CREDENTIAL_CIPHER`. A value in the wrong format stops it too.
 
 **What the key protects.** A stolen database or database backup does not reveal the
-logins. Someone who controls the server can read the key and decrypt them.
+logins. Someone who controls the server can read the key and decrypt them. Omnigent
+does not pass the key on to runners, agents or their tools. On a machine that runs
+both the server and agents, an agent without a sandbox runs as the same user and can
+still read the server's environment from the operating system, so run the server
+separately if you do not trust the agents.
 
 **If the key is wrong or changed**, GitHub access stops working for every user at
 once, as if they had all disconnected, and the server log shows

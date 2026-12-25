@@ -192,7 +192,8 @@ class KmsSecretCipher:
             raise SecretTooLargeError(
                 "Credential exceeds the KMS limit of 4096 serialized bytes. "
                 "Ask your administrator to configure Vault Transit or a local key "
-                "for larger credentials."
+                "for larger credentials. After a switch, every user has to reconnect "
+                "their accounts."
             )
         response = self._kms.encrypt(
             KeyId=self._key_id,

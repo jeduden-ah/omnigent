@@ -4052,6 +4052,11 @@ def _build_host_daemon_env(
 
     env.pop(DISPATCH_TRACEPARENT_ENV_VAR, None)
     env.pop(DISPATCH_TRACESTATE_ENV_VAR, None)
+    if server_url:
+        # Only the local daemon starts a server, which needs its own secrets.
+        from omnigent.runner.identity import strip_server_secrets
+
+        env = strip_server_secrets(env)
     from omnigent.cli_auth import PINNED_DATABRICKS_ORG_ENV_VAR
 
     env.pop(PINNED_DATABRICKS_ORG_ENV_VAR, None)
@@ -4508,6 +4513,7 @@ def _start_cli_runner_process(
         RUNNER_PARENT_PID_ENV_VAR,
         RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
         RUNNER_WORKSPACE_ENV_VAR,
+        strip_server_secrets,
         token_bound_runner_id,
     )
 
@@ -4526,8 +4532,7 @@ def _start_cli_runner_process(
         # stable runner id, which is unrelated to the token.
         resolved_runner_id = token_bound_runner_id(binding_token)
     env = {
-        **os.environ,
-        **(extra_env or {}),
+        **strip_server_secrets({**os.environ, **(extra_env or {})}),
         "RUNNER_SERVER_URL": server_url,
         RUNNER_ID_ENV_VAR: resolved_runner_id,
         RUNNER_PARENT_PID_ENV_VAR: str(os.getpid()),
@@ -5123,8 +5128,9 @@ def server(
         cipher = build_secret_cipher()
         if cipher is None:
             logging.getLogger(__name__).error(
-                "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
-                "(the credential store's encryption key) to enable it."
+                "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY, "
+                "the credential store's encryption key, to the output of "
+                "`openssl rand -base64 32` to enable it."
             )
         else:
             from omnigent.connections.github import GithubConnectionStore
@@ -5145,7 +5151,8 @@ def server(
             logging.getLogger(__name__).error(
                 "Databricks Connect is configured but disabled: set the credential "
                 "store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID, OMNIGENT_CREDENTIAL_VAULT_KEY "
-                "or OMNIGENT_CREDENTIAL_ENC_KEY) to enable it."
+                "or OMNIGENT_CREDENTIAL_ENC_KEY, which takes the output of "
+                "`openssl rand -base64 32`) to enable it."
             )
         else:
             from omnigent.connections.databricks import DatabricksConnectionStore

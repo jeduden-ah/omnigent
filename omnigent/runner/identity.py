@@ -92,18 +92,30 @@ RUNNER_SIGN_IN_PENDING_WAIT_S = 150.0
 OMNIGENT_SESSION_ENV_VAR = "OMNIGENT"
 OMNIGENT_SESSION_ENV_VALUE = "1"
 
-# Env vars carrying the runner's control-plane auth secret. The tunnel
-# binding token is seeded into the runner process by the launcher and
-# reused as the runner-side request auth token, but must never reach a
-# spawned child: the agent payload there could use it to impersonate the
-# runner. Stripped at every runner→child spawn boundary via
-# :func:`strip_runner_auth_secrets`.
-RUNNER_AUTH_SECRET_ENV_VARS: frozenset[str] = frozenset(
+# Secrets only the server uses: the credential store's encryption key, which
+# decrypts every user's stored logins. Unlike the binding token below, not even
+# the runner may have it, so whoever starts a runner removes it with
+# :func:`strip_server_secrets`. The older prefixes are listed because
+# ``omnigent/__init__`` copies them onto the current name in every process.
+SERVER_SECRET_ENV_VARS: frozenset[str] = frozenset(
     {
-        RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
-        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        "OMNIGENT_CREDENTIAL_ENC_KEY",
+        "OMNIGENTS_CREDENTIAL_ENC_KEY",
+        "OMNIAGENTS_CREDENTIAL_ENC_KEY",
     }
 )
+
+# Env vars that must never reach a child of the runner. The tunnel
+# binding token is seeded into the runner process by the launcher and
+# reused as the runner-side request auth token, but the agent payload in
+# a child could use it to impersonate the runner. The server's secrets
+# should not be in the runner at all; they are listed so that no
+# passthrough setting can admit them. Stripped at every runner→child
+# spawn boundary via :func:`strip_runner_auth_secrets`.
+RUNNER_AUTH_SECRET_ENV_VARS: frozenset[str] = SERVER_SECRET_ENV_VARS | {
+    RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
+    RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+}
 
 
 def runner_mcp_disabled_servers_active_harnesses(
@@ -181,6 +193,24 @@ def runner_sign_in_is_pending(connect_marker: Path, runner_id: str) -> bool:
         return math.isfinite(remaining) and 0 < remaining <= RUNNER_SIGN_IN_PENDING_WAIT_S
     except (OSError, ValueError, OverflowError):
         return False
+
+
+def strip_server_secrets(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of *env* without :data:`SERVER_SECRET_ENV_VARS`.
+
+    For processes that start a runner or a helper and may themselves have been
+    given the server's environment. Never apply it to the server's own launch.
+    """
+    return {key: value for key, value in env.items() if key not in SERVER_SECRET_ENV_VARS}
+
+
+def drop_server_secrets() -> None:
+    """Remove :data:`SERVER_SECRET_ENV_VARS` from this process's environment.
+
+    For processes that never need them again, so that no child inherits them.
+    """
+    for name in SERVER_SECRET_ENV_VARS:
+        os.environ.pop(name, None)
 
 
 def strip_runner_auth_secrets(env: Mapping[str, str]) -> dict[str, str]:

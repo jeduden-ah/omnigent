@@ -5,8 +5,9 @@ server encrypts with AES-256-GCM. The row identity is the associated data, so a
 ciphertext decrypts only for the row it was written for, the same binding KMS gets
 from its encryption context.
 
-Unlike with KMS or Vault, the key is in the server's environment: whoever controls
-the server can read it and decrypt every stored secret. What stays protected is a
+Unlike with KMS or Vault, the key is in the server's environment (and is kept out of
+runners and agents, see ``SERVER_SECRET_ENV_VARS``): whoever controls the server can
+read it and decrypt every stored secret. What stays protected is a
 stolen database or backup, as long as the key is not stored with it.
 
 An unreadable ciphertext (wrong key or context, corrupt, foreign) decrypts to
@@ -90,10 +91,15 @@ class LocalSecretCipher:
 
     def decrypt(self, ciphertext: str, *, context: SecretContext) -> str | None:
         """Return the plaintext, or ``None`` when the ciphertext/context is unusable."""
+        if not ciphertext.startswith(_PREFIX):
+            _logger.warning(
+                "local cipher: a stored value is not in this backend's format. It was "
+                "written by another backend (KMS or Vault), or it is corrupt. The "
+                "affected integration will read as disconnected until reconnected."
+            )
+            return None
         associated_data = _associated_data(context)
         try:
-            if not ciphertext.startswith(_PREFIX):
-                raise ValueError("not a local-key ciphertext")
             blob = base64.b64decode(ciphertext.removeprefix(_PREFIX), validate=True)
             # A blob too short to hold a nonce is a ValueError, too short for a tag
             # an InvalidTag.

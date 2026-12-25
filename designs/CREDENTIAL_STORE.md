@@ -145,6 +145,13 @@ and elsewhere, from any copy of the database. There is no log of decrypts and no
 to revoke the key short of changing it. With KMS or Vault, such an attacker can only
 call `Decrypt` while the server's access lasts.
 
+**Only the server gets it.** `SERVER_SECRET_ENV_VARS` in `omnigent/runner/identity.py`
+names the variable. Whoever starts a runner removes it, a host removes it from its own
+environment once the local server is running, and no passthrough setting can admit it
+to an agent. This does not stop an unsandboxed agent on the server's own machine: it
+runs as the same user and can read the server's environment through the operating
+system (`/proc/<pid>/environ` on Linux).
+
 What it still protects against:
 
 - **A stolen database or backup.** It reveals no secret without the key. This holds
@@ -165,6 +172,12 @@ secret the old key could still read. We accept this so that the backend follows 
 port's "unreadable means reconnect" rule. The logged warning names the variable to
 check. Restoring the old key recovers every row that has not been overwritten.
 Rotation would need a second, decrypt-only key; the `v1` marker leaves room for that.
+
+**Known limitation: a wrong key cannot be told from a damaged row.** The stored value
+does not say which key wrote it, so a server started with the wrong key runs, and shows
+every user as disconnected instead of refusing to start. A later format could store a
+short fingerprint of the key beside the ciphertext. A mismatch would then name the
+cause, and the server could stop users from overwriting logins that are still good.
 
 ### Pod → KMS auth (IRSA)
 

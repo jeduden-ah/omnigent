@@ -25,6 +25,8 @@ from typing import Any
 
 from omnigent_client.tools import build_tool_handler, tool
 
+from omnigent.runner.identity import strip_runner_auth_secrets
+
 # Maximum characters returned from any tool execution.
 # Prevents TUI freezes when tools produce huge output
 # (e.g. globbing a large repo, running verbose commands).
@@ -217,6 +219,7 @@ def Grep(
     try:
         result = subprocess.run(
             cmd,
+            env=strip_runner_auth_secrets(os.environ),
             capture_output=True,
             text=True,
             timeout=30,
@@ -229,6 +232,7 @@ def Grep(
         try:
             result = subprocess.run(
                 grep_cmd,
+                env=strip_runner_auth_secrets(os.environ),
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -258,6 +262,7 @@ def Bash(command: str, timeout: int | None = None) -> str:
     try:
         result = subprocess.run(
             command,
+            env=strip_runner_auth_secrets(os.environ),
             shell=True,
             capture_output=True,
             text=True,

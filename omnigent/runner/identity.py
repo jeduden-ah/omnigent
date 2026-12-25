@@ -205,7 +205,7 @@ def strip_server_secrets(env: Mapping[str, str]) -> dict[str, str]:
     return {key: value for key, value in env.items() if key not in SERVER_SECRET_ENV_VARS}
 
 
-# What :func:`server_secrets_withheld` took out of the environment, while it is open.
+# What :func:`withhold_server_secrets` took out of the environment.
 _withheld: dict[str, str] = {}
 
 
@@ -219,16 +219,24 @@ def drop_server_secrets() -> None:
         os.environ.pop(name, None)
 
 
-@contextmanager
-def server_secrets_withheld() -> Iterator[None]:
-    """Keep :data:`SERVER_SECRET_ENV_VARS` out of the programs started in this block.
+def withhold_server_secrets() -> list[str]:
+    """Keep :data:`SERVER_SECRET_ENV_VARS` out of the programs this process starts.
 
-    Every CLI command runs in one. The few places that need the secrets read
-    :func:`server_environment` instead of ``os.environ``.
+    The few places that need the secrets read :func:`server_environment` instead of
+    ``os.environ``.
+
+    :returns: The names that were in the environment.
     """
     taken = [name for name in SERVER_SECRET_ENV_VARS if name in os.environ]
     for name in taken:
         _withheld[name] = os.environ.pop(name)
+    return taken
+
+
+@contextmanager
+def server_secrets_withheld() -> Iterator[None]:
+    """Apply :func:`withhold_server_secrets` to a block, as every CLI command does."""
+    taken = withhold_server_secrets()
     try:
         yield
     finally:

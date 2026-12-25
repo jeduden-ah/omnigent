@@ -14755,8 +14755,7 @@ def pane_picker(parent_pane: str) -> None:
     from omnigent.runner.identity import server_environment
 
     # The new command may start the local server.
-    os.environ.update(server_environment())
-    os.execvp(fresh_argv[0], fresh_argv)
+    os.execvpe(fresh_argv[0], fresh_argv, server_environment())
 
 
 # Pure boolean resume flags: presence drops one token.

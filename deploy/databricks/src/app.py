@@ -82,6 +82,12 @@ _token_cache: dict[str, tuple[str, float]] = {}
 _token_cache_lock = threading.Lock()
 
 try:
+    from omnigent.runner.identity import withhold_server_secrets
+
+    # The server reads its key through server_environment(); its children must not
+    # inherit it.
+    withhold_server_secrets()
+
     import sqlalchemy
     from databricks.sdk import WorkspaceClient
 

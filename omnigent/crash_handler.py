@@ -630,6 +630,9 @@ def _pipe(cmd: list[str], text: str) -> bool:
 
 def _open_browser(url: str) -> bool:
     try:
-        return bool(webbrowser.open(url, new=2))
+        from omnigent.runner.identity import server_secrets_withheld
+
+        with server_secrets_withheld():
+            return bool(webbrowser.open(url, new=2))
     except Exception:  # noqa: BLE001  pragma: no cover
         return False

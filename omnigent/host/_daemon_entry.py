@@ -52,6 +52,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    from omnigent.runner.identity import withhold_server_secrets
+
+    # Only the local server this daemon starts may have them.
+    withhold_server_secrets()
+
     from omnigent.process_logging import (
         configure_process_logging,
         ensure_stdio_survives_unencodable_output,

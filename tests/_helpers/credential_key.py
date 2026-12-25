@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import logging
+from collections.abc import Iterator
 
 import pytest
 
@@ -60,3 +62,34 @@ def key_fragments_in(text: str, key: str, *, size: int = 5) -> list[str]:
     """Return every *size*-character run of *key* that *text* contains."""
     runs = (key[start : start + size] for start in range(max(1, len(key) - size + 1)))
     return [run for run in runs if run in text]
+
+
+@pytest.fixture
+def restore_process_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Undo what the real entry points do to logging and ``os.environ``.
+
+    Later tests in the same process would otherwise lose ``caplog`` records or read
+    a deleted server config.
+    """
+    for name in (
+        "OMNIGENT_ACCOUNTS_AUTO_OPEN",
+        "OMNIGENT_CLIENT_COMPONENT",
+        "OMNIGENT_CONFIG",
+    ):
+        # Setting it first makes monkeypatch restore a name that was not set.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    names = ("", "omnigent", "omnigent_ui_sdk", "httpx", "httpcore", "asyncio", "urllib3")
+    names += ("alembic", "sqlalchemy.engine", "uvicorn", "uvicorn.access", "uvicorn.error")
+    loggers = [logging.getLogger(name) for name in names]
+    before = [(logger.level, logger.propagate, list(logger.handlers)) for logger in loggers]
+
+    yield
+
+    for logger, (level, propagate, handlers) in zip(loggers, before, strict=True):
+        for handler in logger.handlers:
+            if handler not in handlers:
+                handler.close()
+        logger.handlers = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate

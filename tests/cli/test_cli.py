@@ -91,7 +91,7 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
 )
-from tests._helpers.credential_key import (
+from tests._helpers.credential_key import (  # noqa: F401 — registers the fixture
     ENC_KEY_ENV_VAR,
     KEY_BYTES,
     configure_credential_env,
@@ -99,6 +99,7 @@ from tests._helpers.credential_key import (
     configure_github_app_env,
     encode_key,
     key_fragments_in,
+    restore_process_state,
 )
 from tests._helpers.providers import isolate_provider_resolution
 
@@ -2719,6 +2720,7 @@ def test_server_rejects_invalid_preference_authority(monkeypatch, tmp_path, auth
 
 
 @pytest.mark.parametrize("key_length", [32, 24], ids=["valid", "short"])
+@pytest.mark.usefixtures("restore_process_state")
 def test_server_wires_github_connect_from_the_env_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key_length: int
 ) -> None:
@@ -2770,6 +2772,7 @@ def test_server_wires_github_connect_from_the_env_key(
     assert key_fragments_in(shown, key) == []
 
 
+@pytest.mark.usefixtures("restore_process_state")
 def test_server_missing_key_messages_name_the_format(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

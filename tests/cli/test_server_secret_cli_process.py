@@ -8,7 +8,6 @@ run real children from inside a CLI command and read the environment they receiv
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import subprocess
 import sys
@@ -24,42 +23,24 @@ from click.testing import CliRunner
 
 from omnigent import cli as cli_module
 from omnigent.runner.identity import SERVER_SECRET_ENV_VARS
-from tests._helpers.credential_key import (
+from tests._helpers.credential_key import (  # noqa: F401 — registers the fixture
     ENC_KEY_ENV_VAR,
     KEY_BYTES,
     configure_credential_env,
     configure_github_app_env,
     encode_key,
+    restore_process_state,
 )
 from tests.repl.test_bang_command import _FakeFmt, _FakeHost
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the stub children are sh scripts")
+pytestmark = [
+    pytest.mark.skipif(sys.platform == "win32", reason="the stub children are sh scripts"),
+    pytest.mark.usefixtures("restore_process_state"),
+]
 
 KEY = encode_key(KEY_BYTES)
 MARKER = "OMNIGENT_TEST_MARKER"
 PROBE = "test-probe"
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging_state() -> Iterator[None]:
-    """Undo the logging setup of the real entry points, which later ``caplog`` tests would see.
-
-    Like the fixture in ``test_cli.py``, and also for what ``omnigent server`` configures.
-    """
-    names = ("", "omnigent", "omnigent_ui_sdk", "httpx", "httpcore", "asyncio", "urllib3")
-    names += ("alembic", "sqlalchemy.engine", "uvicorn", "uvicorn.access", "uvicorn.error")
-    loggers = [logging.getLogger(name) for name in names]
-    before = [(logger.level, logger.propagate, list(logger.handlers)) for logger in loggers]
-
-    yield
-
-    for logger, (level, propagate, handlers) in zip(loggers, before, strict=True):
-        for handler in logger.handlers:
-            if handler not in handlers:
-                handler.close()
-        logger.handlers = handlers
-        logger.setLevel(level)
-        logger.propagate = propagate
 
 
 @pytest.fixture(params=sorted(SERVER_SECRET_ENV_VARS))

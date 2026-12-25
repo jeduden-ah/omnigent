@@ -18,13 +18,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from omnigent.runner.identity import drop_server_secrets
-from tests._helpers.credential_key import (
+from tests._helpers.credential_key import (  # noqa: F401 — registers the fixture
     ENC_KEY_ENV_VAR,
     KEY_BYTES,
     configure_credential_env,
     configure_databricks_connect_env,
     configure_github_app_env,
     encode_key,
+    restore_process_state,
 )
 from tests._helpers.providers import isolate_provider_resolution
 from tests.cli.test_server_secret_cli_process import MARKER, Recorder
@@ -35,7 +36,10 @@ from tests.deploy.test_databricks_app_lakebase_cold_start import (  # noqa: F401
     boot_exit_codes,
 )
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the stub children are sh scripts")
+pytestmark = [
+    pytest.mark.skipif(sys.platform == "win32", reason="the stub children are sh scripts"),
+    pytest.mark.usefixtures("restore_process_state"),
+]
 
 KEY = encode_key(KEY_BYTES)
 

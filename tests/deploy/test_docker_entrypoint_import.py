@@ -24,7 +24,7 @@ from pydantic import ValidationError
 
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.artifact_store.s3 import S3ArtifactStore
-from tests._helpers.credential_key import (
+from tests._helpers.credential_key import (  # noqa: F401 — registers the fixture
     ENC_KEY_ENV_VAR,
     KEY_BYTES,
     configure_credential_env,
@@ -32,6 +32,7 @@ from tests._helpers.credential_key import (
     configure_github_app_env,
     encode_key,
     key_fragments_in,
+    restore_process_state,
 )
 from tests._helpers.providers import isolate_provider_resolution
 
@@ -351,6 +352,7 @@ def test_build_app_mounts_mcp_registry_from_env(
 # ── credential store key ──────────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("restore_process_state")
 def test_build_app_enables_github_connect_with_the_env_key(
     _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -362,6 +364,7 @@ def test_build_app_enables_github_connect_with_the_env_key(
     assert TestClient(app).get("/v1/info").json()["enabled_connections"] == ["github"]
 
 
+@pytest.mark.usefixtures("restore_process_state")
 def test_missing_key_messages_name_the_format(
     _entrypoint_env: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -383,6 +386,7 @@ def test_missing_key_messages_name_the_format(
         assert all("openssl rand -base64 32" in line for line in shown)
 
 
+@pytest.mark.usefixtures("restore_process_state")
 def test_main_stops_on_an_invalid_env_key_without_logging_it(
     _entrypoint_env: None,
     monkeypatch: pytest.MonkeyPatch,

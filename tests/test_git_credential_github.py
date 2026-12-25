@@ -929,3 +929,19 @@ def test_self_hosted_startup_sees_a_git_identity_set_in_an_included_file(
     self_hosted_host.start()
     assert self_hosted_host.git_password() == "ghu_first"
     assert not [line for line in self_hosted_host.global_config() if line.startswith("user.")]
+
+
+def test_self_hosted_startup_leaves_a_per_directory_git_identity_in_charge(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    """An identity we appended would win over one the user includes per directory."""
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    work = self_hosted_host.home / "work"
+    self_hosted_host.git("init", "--quiet", str(work))
+    included = self_hosted_host.home / "work-identity"
+    included.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n")
+    self_hosted_host.git("config", "--global", f"includeIf.gitdir:{work}/.path", str(included))
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    email = self_hosted_host.git("-C", str(work), "config", "--get", "user.email").stdout
+    assert email.strip() == "someone@example.com"

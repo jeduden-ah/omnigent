@@ -402,3 +402,30 @@ def test_accounts_mode_takes_the_bearer_login_and_not_the_cookie(
     assert accounts_client.get(path).status_code == 401
     bad_bearer = {"Authorization": "Bearer not-a-login"}
     assert accounts_client.get(path, headers=bad_bearer).status_code == 401
+
+
+@pytest.mark.parametrize("identity_source", ["proxy-header", "single-user"])
+def test_bearer_that_omnigent_never_verified_gets_no_credential(
+    db_uri: str, identity_source: str
+) -> None:
+    """Without sign-in the identity comes from elsewhere, so any bearer would pass."""
+    single_user = identity_source == "single-user"
+    owner = "local" if single_user else _OWNER
+    auth = UnifiedAuthProvider(source="header", local_single_user=single_user)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_SELF_HOSTED, "workstation", owner)
+    connections = GithubConnectionStore(db_uri, SecretBox("enc-secret"))
+    connections.upsert(
+        owner,
+        github_login="alice",
+        github_user_id=1,
+        tokens=GitHubTokenSet("ghu_owner", "ghr_x", None, None, "repo"),
+    )
+    app = FastAPI()
+    app.include_router(create_host_credentials_router(hosts, auth), prefix="/v1")
+    app.state.github_store = connections
+    headers = {"Authorization": "Bearer made-up"}
+    if not single_user:
+        headers["X-Forwarded-Email"] = owner
+    resp = TestClient(app).get(f"/v1/hosts/{_SELF_HOSTED}/credentials/github", headers=headers)
+    assert resp.status_code == 401

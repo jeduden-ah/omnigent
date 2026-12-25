@@ -692,6 +692,7 @@ def test_purging_the_state_keeps_the_helper_of_another_data_directory(
         ["-m", "omnigent.host._daemon_entry", "--server", "http://srv"],
         ["/opt/bin/omnigent", "host", "--server", "http://srv"],
         ["/opt/bin/omni", "host"],
+        ["/opt/bin/omnigent", "--debug", "--log-to-stderr", "host"],
         ["-m", "omnigent", "host"],
     ],
 )

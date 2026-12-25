@@ -64,7 +64,7 @@ from omnigent.harnesses.opencode_native.client import (
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
-from omnigent.runner.identity import server_secrets_withheld, strip_server_secrets
+from omnigent.runner.identity import strip_server_secrets
 
 _logger = logging.getLogger(__name__)
 
@@ -1650,8 +1650,12 @@ def harness_logout(key: str) -> bool:
     if shutil.which(spec.binary) is None:
         return False
     try:
-        with server_secrets_withheld():
-            subprocess.run([spec.binary, *spec.logout_args], check=False, timeout=60)
+        subprocess.run(
+            [spec.binary, *spec.logout_args],
+            check=False,
+            timeout=60,
+            env=strip_server_secrets(os.environ),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Drop cached logged-in verdicts so the confirmation below re-probes —

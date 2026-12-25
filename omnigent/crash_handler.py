@@ -240,32 +240,37 @@ def handle_crash(
         return
     _HANDLING.on = True
     try:
-        stream = real_stderr()
-        # Full, unmodified traceback for the saved report (real paths, every
-        # frame — what a developer needs to debug). The on-screen version is
-        # a compacted view of the same exception (shortened paths, collapsed
-        # library frames); see omnigent/crash_ui.render_crash_screen.
-        formatted = traceback.format_exception(type(exc), exc, tb or exc.__traceback__)
-        tb_text = "".join(formatted)
+        from omnigent.runner.identity import server_secrets_withheld
 
-        report_md = _build_report(exc, tb_text, source=source)
-        report_path = _save_report(report_md)
+        # This starts programs (uname, the clipboard tool, the browser), and it can
+        # run after the CLI command that withheld the secrets has ended.
+        with server_secrets_withheld():
+            stream = real_stderr()
+            # Full, unmodified traceback for the saved report (real paths, every
+            # frame — what a developer needs to debug). The on-screen version is
+            # a compacted view of the same exception (shortened paths, collapsed
+            # library frames); see omnigent/crash_ui.render_crash_screen.
+            formatted = traceback.format_exception(type(exc), exc, tb or exc.__traceback__)
+            tb_text = "".join(formatted)
 
-        render_crash_screen(
-            app_name=_CONFIG["app_name"],
-            report_path=str(report_path),
-            exc=exc,
-            tb=tb or exc.__traceback__,
-            stream=stream,
-            first_party_prefixes=_CONFIG.get("first_party_prefixes", ("omnigent",)),
-        )
+            report_md = _build_report(exc, tb_text, source=source)
+            report_path = _save_report(report_md)
 
-        if interactive is None:
-            interactive = _is_interactive(stream)
-        if interactive:
-            _interactive_flow(report_md, report_path, exc, tb_text, stream)
-        else:
-            _fallback_notice(report_path, exc, tb_text, stream)
+            render_crash_screen(
+                app_name=_CONFIG["app_name"],
+                report_path=str(report_path),
+                exc=exc,
+                tb=tb or exc.__traceback__,
+                stream=stream,
+                first_party_prefixes=_CONFIG.get("first_party_prefixes", ("omnigent",)),
+            )
+
+            if interactive is None:
+                interactive = _is_interactive(stream)
+            if interactive:
+                _interactive_flow(report_md, report_path, exc, tb_text, stream)
+            else:
+                _fallback_notice(report_path, exc, tb_text, stream)
     except Exception:  # noqa: BLE001 — crash handler must never crash visibly
         # Never let the crash handler itself crash visibly.
         with contextlib.suppress(Exception):
@@ -615,11 +620,8 @@ def _copy_to_clipboard(text: str) -> bool:
 
 
 def _pipe(cmd: list[str], text: str) -> bool:
-    from omnigent.runner.identity import strip_server_secrets
-
     proc = subprocess.run(
         cmd,
-        env=strip_server_secrets(os.environ),
         input=text.encode("utf-8", "replace"),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -630,9 +632,6 @@ def _pipe(cmd: list[str], text: str) -> bool:
 
 def _open_browser(url: str) -> bool:
     try:
-        from omnigent.runner.identity import server_secrets_withheld
-
-        with server_secrets_withheld():
-            return bool(webbrowser.open(url, new=2))
+        return bool(webbrowser.open(url, new=2))
     except Exception:  # noqa: BLE001  pragma: no cover
         return False

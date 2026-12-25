@@ -1,0 +1,55 @@
+"""Fixed test keys and environment for the credential store's env-supplied key."""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+
+ENC_KEY_ENV_VAR = "OMNIGENT_CREDENTIAL_ENC_KEY"
+
+# Fixed byte patterns, never real keys. KEY_BYTES encodes to text that holds both
+# "+" and "/", so a decoder for the URL-safe alphabet cannot read it by accident.
+KEY_BYTES = bytes((3 * index + 251) % 256 for index in range(32))
+OTHER_KEY_BYTES = bytes((91 * index + 17) % 256 for index in range(32))
+
+
+def encode_key(raw: bytes) -> str:
+    """Encode *raw* as ``openssl rand -base64`` prints it."""
+    return base64.b64encode(raw).decode("ascii")
+
+
+def configure_credential_env(monkeypatch: pytest.MonkeyPatch, **settings: str) -> None:
+    """Leave *settings* as the only credential-store settings in the environment."""
+    for name in (
+        ENC_KEY_ENV_VAR,
+        "OMNIGENT_CREDENTIAL_CIPHER",
+        "OMNIGENT_CREDENTIAL_KMS_KEY_ID",
+        "OMNIGENT_CREDENTIAL_VAULT_KEY",
+        "OMNIGENT_CREDENTIAL_VAULT_MOUNT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+
+
+def configure_github_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure a fake GitHub App and no other user of the credential store."""
+    for name in (
+        "OMNIGENT_GITHUB_APP_ID",
+        "OMNIGENT_GITHUB_APP_PRIVATE_KEY",
+        "OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH",
+        "OMNIGENT_DATABRICKS_CLIENT_ID",
+        "OMNIGENT_DATABRICKS_CLIENT_SECRET",
+        "OMNIGENT_MCP_REGISTRY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OMNIGENT_GITHUB_APP_CLIENT_ID", "Iv1abc")
+    monkeypatch.setenv("OMNIGENT_GITHUB_APP_CLIENT_SECRET", "shh")
+    monkeypatch.setenv("OMNIGENT_GITHUB_APP_REDIRECT_URI", "https://omnigent.example.com/cb")
+
+
+def key_fragments_in(text: str, key: str, *, size: int = 5) -> list[str]:
+    """Return every *size*-character run of *key* that *text* contains."""
+    runs = (key[start : start + size] for start in range(max(1, len(key) - size + 1)))
+    return [run for run in runs if run in text]

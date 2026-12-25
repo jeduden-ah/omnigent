@@ -91,6 +91,14 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
 )
+from tests._helpers.credential_key import (
+    ENC_KEY_ENV_VAR,
+    KEY_BYTES,
+    configure_credential_env,
+    configure_github_app_env,
+    encode_key,
+    key_fragments_in,
+)
 from tests._helpers.providers import isolate_provider_resolution
 
 
@@ -2707,6 +2715,58 @@ def test_server_rejects_invalid_preference_authority(monkeypatch, tmp_path, auth
     assert result.exit_code == 1
     assert "Invalid shared_preferences_authority_id" in result.output
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("key_length", [32, 24], ids=["valid", "short"])
+def test_server_wires_github_connect_from_the_env_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key_length: int
+) -> None:
+    """The env key enables GitHub connect; an invalid one stops startup unshown."""
+    import uvicorn.server
+    from fastapi.testclient import TestClient
+
+    key = encode_key(KEY_BYTES[:key_length])
+    configure_github_app_env(monkeypatch)
+    configure_credential_env(monkeypatch, **{ENC_KEY_ENV_VAR: key})
+    config = tmp_path / "server.yaml"
+    config.write_text("{}\n")
+    served_apps: list[Any] = []
+    monkeypatch.setattr(
+        uvicorn.server.Server, "run", lambda self, **_: served_apps.append(self.config.app)
+    )
+    monkeypatch.setattr(
+        "omnigent.cli._bind_server_listener",
+        Mock(return_value=contextlib.nullcontext(Mock())),
+    )
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "server",
+            "--config",
+            str(config),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "44769",
+            "--database-uri",
+            f"sqlite:///{tmp_path / 'chat.db'}",
+            "--artifact-location",
+            str(tmp_path / "artifacts"),
+            "--no-open",
+        ],
+    )
+
+    if key_length == 32:
+        assert result.exit_code == 0, result.output
+        (app,) = served_apps
+        assert TestClient(app).get("/v1/info").json()["enabled_connections"] == ["github"]
+        return
+    assert result.exit_code == 1
+    assert served_apps == []
+    shown = f"{result.output}{result.exception!r}"
+    assert ENC_KEY_ENV_VAR in shown
+    assert key_fragments_in(shown, key) == []
 
 
 def test_server_with_explicit_db_does_not_reuse_canonical_server(

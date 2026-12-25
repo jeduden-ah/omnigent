@@ -7,15 +7,21 @@ session **owner** and returns the owner's credential for the requested provider,
 so the sandbox obtains it *over the existing authenticated channel* instead of
 having each executor inject it into the environment.
 
+A self-hosted host has no launch token. It sends its owner's ``omnigent login``
+as a bearer instead, which is accepted only for a host that owner registered and
+only on a server that issues those logins itself. A browser session cookie never
+counts here, and neither does a token whose authority was restricted at mint.
+
 One route serves every provider that registers a ``credential_resolver`` on
 :mod:`omnigent.server.connections_registry`; the resolver owns the
-provider-specific secret lookup + attribution metadata. Consumers (all inside
-the sandbox/runner, never the agent's own process) pass ``provider`` in the
+provider-specific secret lookup + attribution metadata. Consumers (all on
+the host/runner, never the agent's own process) pass ``provider`` in the
 path — e.g. the git credential helper and the GitHub MCP proxy pass ``github``.
 
 The credential is fetched on demand and never persisted in the sandbox: the
 server re-resolves it on each request and stops vending the moment the launch
-token expires or the host row is deleted (session teardown). Responses are
+token expires or the host row is deleted (session teardown). For a self-hosted
+host it stops when the login expires or is revoked, or the host is removed. Responses are
 ``Cache-Control: no-store`` so no intermediary retains it.
 
 Threat model (unchanged from the original GitHub-only broker): what this vends
@@ -24,7 +30,8 @@ token**. Teardown stops *future* vends, but a token already handed out stays
 valid at the provider for its own lifetime; this endpoint cannot revoke it. Any
 in-sandbox process that can reach this endpoint (it authenticates with the
 launch token baked into the sandbox) can obtain that credential for its TTL. So
-the trust boundary is the sandbox itself, not this endpoint. See
+the trust boundary is the sandbox itself, not this endpoint. On a self-hosted
+host the same holds for any process that can read the owner's login. See
 ``designs/CREDENTIAL_STORE.md``.
 """
 
@@ -34,17 +41,54 @@ import asyncio
 import logging
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
+from starlette.requests import HTTPConnection
 
+from omnigent.server.auth import AuthProvider, auth_mode
 from omnigent.server.connections_registry import connection_providers
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import Host, HostStore
 
 _logger = logging.getLogger(__name__)
 
 
-def create_host_credentials_router(host_store: HostStore) -> APIRouter:
+def _bearer_login(request: Request, auth_provider: AuthProvider | None) -> tuple[str, bool] | None:
+    """The user a verified bearer login names, and whether the token is scoped.
+
+    :returns: ``None`` without such a bearer. Other sign-in modes take the identity
+        from elsewhere, so they never verify the bearer and are refused.
+    """
+    import jwt
+
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if auth_provider is None or auth_mode(auth_provider) not in ("oidc", "accounts"):
+        return None
+    if scheme != "Bearer" or not token:
+        return None
+    # A fresh scope drops the session cookie, which would win over the bearer, and
+    # any identity already resolved from that cookie.
+    bearer_only = HTTPConnection(
+        {
+            "type": "http",
+            "method": request.method,
+            "path": request.url.path,
+            "query_string": b"",
+            "headers": [(b"authorization", f"Bearer {token}".encode("latin-1"))],
+        }
+    )
+    user_id = auth_provider.get_user_id(bearer_only)
+    if user_id is None:
+        return None
+    claims = jwt.decode(token, options={"verify_signature": False})  # verified just above
+    return user_id, "scope" in claims
+
+
+def create_host_credentials_router(
+    host_store: HostStore, auth_provider: AuthProvider | None = None
+) -> APIRouter:
     """Build the host-facing, provider-generic credential router.
 
     :param host_store: Resolves a launch token + host id to the session owner.
+    :param auth_provider: Verifies a self-hosted owner's bearer login. ``None``
+        accepts launch tokens only.
     :returns: A router exposing ``GET /hosts/{host_id}/credentials/{provider}``.
     """
     resolvers = {
@@ -65,21 +109,37 @@ def create_host_credentials_router(host_store: HostStore) -> APIRouter:
     ) -> dict[str, object]:
         """Return the session owner's *provider* credential for *host_id*.
 
-        Authenticated by the launch token (constant-time, expiry-aware, and
-        bound to *host_id*), exactly like the host tunnel. ``401`` when the
-        token doesn't resolve; ``404`` for a provider with no broker resolver or
+        A managed host authenticates with its launch token (constant-time,
+        expiry-aware, and bound to *host_id*), exactly like the host tunnel. A
+        self-hosted host sends its owner's bearer login; session cookies are
+        ignored. ``401`` when neither resolves; ``404`` for a host the login
+        may not use, and for a provider with no broker resolver or
         not configured on this server; ``{"connected": false}`` when the owner
         hasn't linked it, so a caller can fall back cleanly.
         """
         # Never let a proxy/browser cache a vended credential.
         response.headers["Cache-Control"] = "no-store"
-        if not x_omnigent_host_token:
-            raise HTTPException(status_code=401, detail="missing host token")
-        managed = await asyncio.to_thread(
-            host_store.resolve_launch_token, host_id, x_omnigent_host_token
-        )
-        if managed is None:
-            raise HTTPException(status_code=401, detail="unauthenticated")
+        host: Host | None
+        if x_omnigent_host_token:
+            host = await asyncio.to_thread(
+                host_store.resolve_launch_token, host_id, x_omnigent_host_token
+            )
+            if host is None:
+                raise HTTPException(status_code=401, detail="unauthenticated")
+        else:
+            login = await asyncio.to_thread(_bearer_login, request, auth_provider)
+            if login is None:
+                raise HTTPException(status_code=401, detail="missing host token")
+            user_id, is_scoped = login
+            host = await asyncio.to_thread(host_store.get_host, host_id)
+            if (
+                host is None
+                or host.user_id != user_id
+                or host.sandbox_provider is not None
+                or is_scoped
+            ):
+                # Not "unknown credential provider": that answer clears the helper.
+                raise HTTPException(status_code=404, detail="host not found")
         # Resolve provider only after auth so the endpoint reveals nothing to an
         # unauthenticated caller. A resolver with no configured store on this
         # server (or an unknown provider) is a 404 — nothing to vend.
@@ -89,12 +149,12 @@ def create_host_credentials_router(host_store: HostStore) -> APIRouter:
         if resolver is None or store is None:
             raise HTTPException(status_code=404, detail="unknown credential provider")
         try:
-            payload = await resolver(managed.user_id, store=store, client=client)
+            payload = await resolver(host.user_id, store=store, client=client)
         except Exception:  # a provider resolver fault must degrade, not 500
             _logger.warning("credential resolve failed for provider %r", provider, exc_info=True)
             return {"connected": False}
         if payload is None:
             return {"connected": False}
-        return {"connected": True, "owner": managed.user_id, **payload}
+        return {"connected": True, "owner": host.user_id, **payload}
 
     return router

@@ -6683,8 +6683,7 @@ def _serve_host_until_exit(
 
     # Executor-agnostic GitHub setup: point git at the server's credential
     # broker and attribute commits to the owner. Best-effort; the host runs in
-    # every executor and holds the launch token, so no launcher needs to inject
-    # anything GitHub-specific.
+    # every executor and can authenticate, so no launcher injects anything.
     from omnigent.git_credential_github import (
         configure_host_gh,
         configure_host_git,
@@ -6696,9 +6695,10 @@ def _serve_host_until_exit(
     # materialize the owner's brokered token into gh's hosts.yml, then keep it
     # fresh: git re-fetches per op via the broker, but gh reads a static
     # hosts.yml, so a background thread re-writes it before the GitHub token
-    # expires (~8h). All three are no-ops outside a managed sandbox; the refresher
-    # runs regardless of the startup write (its ticks re-fetch, so a transient
-    # broker blip at startup can't strand a connected owner for the whole session).
+    # expires (~8h). All three are no-ops on a self-hosted host without the
+    # OMNIGENT_HOST_GIT_CREDENTIALS opt-in; the refresher runs regardless of the
+    # startup write (its ticks re-fetch, so a transient broker blip at startup
+    # can't strand a connected owner for the whole session).
     configure_host_gh(server_url, identity.host_id)
     start_host_gh_refresh(server_url, identity.host_id)
 

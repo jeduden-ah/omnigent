@@ -187,6 +187,57 @@ nor `OMNIGENT_DOMAIN`), the feature logs a warning and **stays disabled**.
 
 ---
 
+## Self-hosted hosts (opt-in)
+
+A host you run yourself with `omnigent host` can use the same connection. It is
+off by default, because it changes the real `git` and `gh` configuration of the
+account the host runs as. To turn it on:
+
+1. Sign in on that machine with `omnigent login` as the user who owns the host,
+   and connect GitHub in the web UI as that same user.
+2. Set `OMNIGENT_HOST_GIT_CREDENTIALS=1` in the environment of the host process.
+   Only the exact value `1` counts.
+3. Restart the host. An installed service (`omnigent host enable`) keeps the
+   environment it was enabled with, so run `omnigent host enable` again with the
+   variable set.
+
+The server must sign users in itself, with `OMNIGENT_AUTH_PROVIDER` set to `oidc`
+or `accounts`. With proxy header sign-in the server cannot verify the login the
+host sends, so it refuses the request.
+
+### What it writes on the host
+
+| Where | What |
+| --- | --- |
+| Global git config | One credential helper for `https://github.com`, placed after your own helpers and used instead of them while it is there. It fetches the token from the server for each git operation. Neither the GitHub token nor your Omnigent login is written to this file. |
+| Global git config | `user.name` and `user.email`, each only if you have not set it. Neither is written if your config uses `includeIf`. |
+| gh `hosts.yml` | The GitHub token and login for `github.com`, rewritten every 30 minutes. |
+
+If you disconnect GitHub, the next host start removes the credential helper and
+your own helpers work again. If the server cannot be reached at startup, the
+helper is installed or kept.
+
+### Limits
+
+- The `github.com` entry in gh's `hosts.yml` is overwritten, including a login
+  you made yourself with `gh auth login`. Entries for other hosts are kept.
+- After you disconnect, the last token stays in `hosts.yml` and can work for up
+  to 8 hours. Run `gh auth logout` to remove it from the machine.
+- Connecting or disconnecting GitHub changes the git setup only when the host
+  next starts.
+- Setting the variable back does not undo anything. To remove the helper,
+  disconnect GitHub and restart the host with the variable still set, or delete
+  the `credential` section that mentions `omnigent.git_credential_github` from
+  your git config.
+- A name or email that Omnigent filled in stays after you disconnect.
+- Agents that run in the bubblewrap sandbox have no access to your Omnigent
+  login, so the credential helper gives them nothing. Agents that run without the
+  sandbox can use the token as you, with everything the App is allowed to do.
+- If another program holds the lock on your git config, or the file cannot be
+  written, the host logs a warning and leaves it unchanged until the next start.
+
+---
+
 ## Verify
 
 1. Sign in to Omnigent as a real user, open **Settings → Sandbox Integrations**.

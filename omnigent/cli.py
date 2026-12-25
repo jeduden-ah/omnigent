@@ -3984,6 +3984,7 @@ def _build_host_daemon_env(
         HOST_NAME_ENV_VAR,
         HOST_TOKEN_ENV_VAR,
     )
+    from omnigent.host.identity_env import HOST_GIT_CREDENTIALS_ENV_VAR
     from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
 
     forwarded_names = {
@@ -4038,6 +4039,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_GIT_CREDENTIALS_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }

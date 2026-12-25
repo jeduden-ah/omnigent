@@ -184,7 +184,8 @@ stop_pid() {
 
 # Whether process $1 is a host, because its record can outlive it and its pid be reused.
 is_omnigent_host() {
-  case "$(ps -ww -o args= -p "$1" 2>/dev/null) " in
+  # Without the flags, which can stand before the command as in omnigent --debug host.
+  case "$(ps -ww -o args= -p "$1" 2>/dev/null | sed 's/ --[a-z-]*//g') " in
     *" -m omnigent.host._daemon_entry "*) return 0 ;;
     *" -m omnigent host "* | *" -m omnigent.cli host "*) return 0 ;;
     *"/omnigent host "* | *"/omni host "*) return 0 ;;

@@ -182,11 +182,36 @@ stop_pid() {
   return 1
 }
 
+# Whether process $1 is a host, because its record can outlive it and its pid be reused.
+is_omnigent_host() {
+  case "$(ps -ww -o args= -p "$1" 2>/dev/null) " in
+    *" -m omnigent.host._daemon_entry "*) return 0 ;;
+    *" -m omnigent host "* | *" -m omnigent.cli host "*) return 0 ;;
+    *"/omnigent host "* | *"/omni host "*) return 0 ;;
+  esac
+  return 1
+}
+
+# A host that keeps running would write the GitHub token back.
+stop_registered_hosts() {
+  for record in "$1"/daemons/*.json; do
+    [ -f "$record" ] || continue
+    pid="$(awk -F '[:,]' '/^ *"pid":/ { print $2 + 0; exit }' "$record" 2>/dev/null)"
+    [ "${pid:-0}" -gt 0 ] || continue
+    if is_pid_alive "$pid" && ! is_omnigent_host "$pid"; then
+      record_action process "$record" stop skipped "" "pid $pid is not an Omnigent host"
+    else
+      stop_pid "$pid" "$record" || true
+    fi
+  done
+}
+
 stop_processes() {
   home_dir="$(state_home)"
   pidfiles="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-pidfiles.XXXXXX")" || return 1
   : >"$pidfiles"
   if [ -d "$home_dir" ]; then
+    stop_registered_hosts "$home_dir"
     for root in "$home_dir/run" "$home_dir/daemons" "$home_dir/runners" "$home_dir/local_server"; do
       [ -d "$root" ] || continue
       find "$root" -type f \( -name '*.pid' -o -name 'local_server.pid' \) 2>/dev/null >>"$pidfiles" || true
@@ -490,18 +515,6 @@ PY
   fi
 }
 
-sha256_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 | awk '{print $1}'
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 | awk '{print $NF}'
-  else
-    return 1
-  fi
-}
-
 # Replace file $1, in one step, with what the function $3 prints for it and $4. It is
 # staged in $2, which must not exist yet, privately until it has the file's mode.
 replace_file() {
@@ -514,12 +527,18 @@ replace_file() {
   return 1
 }
 
+# Print file $1 without our helpers whose line ends with $2, or all of them if it is empty.
 print_without_helper() {
-  awk -v marker=" -m $2 " '
+  HELPER_END="$2" awk -v marker=" -m $GIT_HELPER_MODULE " '
+    function is_ours(text) {
+      if (text !~ /^[ \t]*helper[ \t]*=/ || !index(text, marker)) return 0
+      wanted = ENVIRON["HELPER_END"]
+      return substr(text, length(text) - length(wanted) + 1) == wanted
+    }
     { line[NR] = $0 }
     END {
       for (i = 1; i <= NR; i++) {
-        if (line[i] !~ /^[ \t]*helper[ \t]*=/ || !index(line[i], marker)) continue
+        if (!is_ours(line[i])) continue
         drop[i] = 1
         first = i
         if (line[i - 1] ~ /^[ \t]*helper[ \t]*=[ \t]*$/) { first = i - 1; drop[first] = 1 }
@@ -533,19 +552,27 @@ print_without_helper() {
   ' "$1"
 }
 
-# BROKERED_TOKEN comes through the environment, because other users can read arguments.
-print_without_token() {
-  BROKERED_TOKEN="$2" awk '
-    !($1 == "oauth_token:" && $2 == ENVIRON["BROKERED_TOKEN"]) { print }
+# Only GitHub Apps issue ghu_ tokens: the login of gh and personal tokens look different.
+print_without_app_tokens() {
+  awk '
+    /^[^ \t#]/ { in_github = ($1 == "github.com:") }
+    !(in_github && $1 == "oauth_token:" && $2 ~ /^ghu_/) { print }
   ' "$1"
 }
 
-# Remove every credential helper entry Omnigent wrote, and nothing the user added.
+# How the helper of data directory $1 ends in a git config file: quoted for sh, then for git.
+helper_end_for() {
+  case "$1" in
+    *[!A-Za-z0-9_@%+=:,./-]*) quoted="'$(printf '%s' "$1" | sed "s/'/'\"'\"'/g")'" ;;
+    *) quoted="$1" ;;
+  esac
+  printf ' --data-dir %s"\n' "$(printf '%s' "$quoted" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
+# Remove the credential helpers Omnigent wrote that end with $2, and nothing the user added.
 remove_git_credential_helper() {
   path="$1"
-  marker="$2"
-  if ! grep -F -- " -m $marker " "$path" >/dev/null 2>&1; then
-    record_action git_credential_helper "$path" remove skipped "" "already absent"
+  if [ "$(print_without_helper "$path" "$2" 2>/dev/null)" = "$(cat "$path" 2>/dev/null)" ]; then
     return 0
   fi
   if [ "$DRY_RUN" = true ]; then
@@ -553,33 +580,24 @@ remove_git_credential_helper() {
     return 0
   fi
   # git takes the same lock before it edits this file.
-  if replace_file "$path" "$path.lock" print_without_helper "$marker"; then
+  if replace_file "$path" "$path.lock" print_without_helper "$2"; then
     record_action git_credential_helper "$path" remove done "" "removed the git credential helper"
   else
-    record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $marker by hand"
+    record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $GIT_HELPER_MODULE by hand"
   fi
 }
 
-# Remove the GitHub token Omnigent gave gh, unless the user signed in with another.
+# Remove the GitHub App tokens gh has for github.com. gh's own logins stay.
 remove_gh_token() {
   path="$1"
-  expected_sha="$2"
-  token=""
-  for candidate in $(awk '/^[ \t]*oauth_token:/ {print $2}' "$path" 2>/dev/null); do
-    if [ "$(printf '%s' "$candidate" | sha256_stdin)" = "$expected_sha" ]; then
-      token="$candidate"
-      break
-    fi
-  done
-  if [ -z "$token" ]; then
-    record_action gh_token "$path" remove skipped "" "already absent"
+  if [ "$(print_without_app_tokens "$path" 2>/dev/null)" = "$(cat "$path" 2>/dev/null)" ]; then
     return 0
   fi
   if [ "$DRY_RUN" = true ]; then
     record_action gh_token "$path" remove reported "" "would remove the brokered GitHub token"
     return 0
   fi
-  if replace_file "$path" "$path.omnigent.tmp.$$" print_without_token "$token"; then
+  if replace_file "$path" "$path.omnigent.tmp.$$" print_without_app_tokens ""; then
     record_action gh_token "$path" remove done "" "removed the brokered GitHub token; run gh auth login to use gh again"
   else
     record_action gh_token "$path" remove failed "" "could not write the file; run gh auth logout"
@@ -601,11 +619,11 @@ resolve_link() {
   if [ -L "$1" ]; then readlink -f "$1"; else printf '%s\n' "$1"; fi
 }
 
-# Print format, path and hash of each recorded GitHub credential, tab separated.
+# Print format and path of each recorded GitHub credential, tab separated.
 recorded_github_credentials() {
   if [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ]; then
     awk -F "$TAB" -v OFS="$TAB" '
-      $1 == "external_config" && ($4 == "git_credential_helper" || $4 == "gh_token") { print $4, $2, $5 }
+      $1 == "external_config" && ($4 == "git_credential_helper" || $4 == "gh_token") { print $4, $2 }
     ' "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST"
     return 0
   fi
@@ -618,10 +636,9 @@ recorded_github_credentials() {
         gsub(/\\"/, "\"", line); gsub(/\\\\/, "\\", line)
         return line
       }
-      /^ *"block_sha256":/ { sha = value($0) }
       /^ *"format":/ { format = value($0) }
       /^ *"path":/ {
-        if (format == "git_credential_helper" || format == "gh_token") print format, value($0), sha
+        if (format == "git_credential_helper" || format == "gh_token") print format, value($0)
         format = ""
       }
     ' "$ledger"
@@ -631,30 +648,33 @@ recorded_github_credentials() {
 # Remove what gives git and gh the owner's GitHub token. No gate: without Omnigent the
 # helper only breaks git, and the token would stay usable.
 cleanup_github_credentials() {
-  credentials_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
-  recorded_github_credentials >"$credentials_file"
-  git_config="$(resolve_link "$(global_git_config)")"
-  if grep -F -- " -m $GIT_HELPER_MODULE " "$git_config" >/dev/null 2>&1 \
-    && ! grep -F "git_credential_helper$TAB$git_config$TAB" "$credentials_file" >/dev/null; then
-    printf 'git_credential_helper\t%s\t\n' "$git_config" >>"$credentials_file"
+  data_dir="$(state_home)"
+  helper_end=""
+  if ! has_target cli; then # only this data directory goes, so other hosts keep their helper
+    case "$data_dir" in /*) ;; *) data_dir="$PWD/$data_dir" ;; esac
+    helper_end="$(helper_end_for "$(printf '%s' "$data_dir" | sed 's#//*#/#g; s#/$##')")"
   fi
-  token_recorded=false
-  while IFS="$TAB" read -r format path expected_sha; do
+  credentials_file="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  {
+    recorded_github_credentials
+    # The usual places too, in case a host could not record them.
+    printf 'git_credential_helper\t%s\n' "$(resolve_link "$(global_git_config)")"
+    if has_target cli || ls "$data_dir"/run/git-credentials/*.gh-logins >/dev/null 2>&1; then
+      printf 'gh_token\t%s\n' "$(resolve_link "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml")"
+    fi
+  } | awk '!seen[$0]++' >"$credentials_file"
+  while IFS="$TAB" read -r format path; do
+    [ -f "$path" ] || continue
+    if [ ! -r "$path" ]; then
+      record_action "$format" "$path" remove skipped "" "cannot read the file"
+      continue
+    fi
     case "$format" in
-      git_credential_helper) remove_git_credential_helper "$path" "$GIT_HELPER_MODULE" ;;
-      gh_token) token_recorded=true; remove_gh_token "$path" "$expected_sha" ;;
+      git_credential_helper) remove_git_credential_helper "$path" "$helper_end" ;;
+      gh_token) remove_gh_token "$path" ;;
     esac
   done <"$credentials_file"
   rm -f "$credentials_file"
-  gh_hosts="$(resolve_link "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}/hosts.yml")"
-  # Only GitHub Apps issue ghu_ tokens, but the App need not be Omnigent's.
-  if [ "$token_recorded" = false ] && grep 'oauth_token: *ghu_' "$gh_hosts" >/dev/null 2>&1; then
-    login="$(awk '
-      /^[^ ]/ { in_github = ($1 == "github.com:") }
-      in_github && $1 == "user:" { print $2; exit }
-    ' "$gh_hosts")"
-    record_action gh_token "$gh_hosts" remove reported "" "a GitHub App token is still there and may come from Omnigent; to remove it, run: gh auth logout --hostname github.com${login:+ --user $login}"
-  fi
 }
 
 cleanup_external_configs() {
@@ -890,7 +910,7 @@ if has_target cli; then
   cleanup_external_configs
 fi
 if has_target cli || { has_target state && [ "$PURGE" = true ]; }; then
-  # Before the state goes, because the ledger in it tells our token from the user's.
+  # Before the state goes, because the ledger in it says which files to look at.
   cleanup_github_credentials
 fi
 if has_target state; then

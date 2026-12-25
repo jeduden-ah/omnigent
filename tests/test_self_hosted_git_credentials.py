@@ -611,6 +611,18 @@ def test_uninstall_removes_every_app_token_for_github_and_no_other(
     assert [a["status"] for a in actions if a["artifact"] == "gh_token"] == ["done"]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_uninstall_says_which_file_it_could_not_read(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    opted_in_host.start()
+    opted_in_host.gh_hosts.chmod(0)
+    actions = _uninstall(opted_in_host, "--yes")
+    [report] = [action for action in actions if action["artifact"] == "gh_token"]
+    assert report["path"] == str(opted_in_host.gh_hosts)
+    assert (report["status"], report["detail"]) == ("skipped", "cannot read the file")
+
+
 @pytest.mark.parametrize("standalone", [False, True])
 def test_uninstall_finds_recorded_files_with_a_non_ascii_path(
     opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, standalone: bool
@@ -649,15 +661,15 @@ def test_purging_the_state_removes_the_helper_and_the_token_first(
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-@pytest.mark.parametrize("name", ["data", 'my "d\'ata" \\ \u00e9'])
+@pytest.mark.parametrize("name", ["data", "data//", 'my "d\'ata" \\ \u00e9'])
 def test_purging_the_state_keeps_the_helper_of_another_data_directory(
     opted_in_host: fixtures._SelfHostedHost,
     monkeypatch: pytest.MonkeyPatch,
     standalone: bool,
     name: str,
 ) -> None:
-    other_data_dir = opted_in_host.home / f"{name} 2"
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(opted_in_host.home / name))
+    other_data_dir = opted_in_host.home / f"{name.rstrip('/')} 2"
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", f"{opted_in_host.home}/{name}")
     opted_in_host.sign_in("login-1")
     _install_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, other_data_dir)
     opted_in_host.start()
@@ -834,8 +846,10 @@ def test_entry_stays_when_its_check_fails_for_another_reason(
 
     with monkeypatch.context() as while_busy:
         while_busy.setattr(subprocess, "run", run)
-        opted_in_host.start()
+        opted_in_host.github_token = "ghu_second"
+        assert h._sync_self_hosted(opted_in_host.url, _HOST)
     assert opted_in_host.gitconfig.read_text() == installed
+    assert opted_in_host.gh_token() == "ghu_second"
 
 
 def test_git_config_that_needs_no_change_is_not_locked(
@@ -925,6 +939,11 @@ def test_hosts_with_different_github_accounts_keep_each_others_login(
         "alice": {"oauth_token": "ghu_alice"},
         "bob": {"oauth_token": "ghu_bob"},
     }
+    # The two swap accounts: what a host used before is no longer its own to remove.
+    answers.update({_HOST: _BOB, _OTHER_HOST: {**_CONNECTED, "token": "ghu_alice"}})
+    for host_id in (_HOST, _OTHER_HOST, _HOST, _OTHER_HOST):
+        assert h.configure_host_gh("http://srv", host_id)
+    assert set(_hosts_yml(opted_in_host)["github.com"]["users"]) == {"alice", "bob"}
 
 
 _KILLED_AFTER_SIGN_IN = """

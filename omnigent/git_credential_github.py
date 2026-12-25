@@ -75,7 +75,6 @@ from omnigent.install_ledger import (
     GIT_CREDENTIAL_HELPER_FORMAT,
     ExternalConfigEntry,
     record_external_config,
-    recorded_external_config,
     sha256_text,
 )
 from omnigent.process_logging import DATA_DIR_ENV_VAR, data_dir
@@ -298,6 +297,27 @@ def _entry_lock(host_arguments: list[str]) -> FileLock:
     )
 
 
+def _gh_logins_file(host_arguments: list[str]) -> Path:
+    """Where a host notes the GitHub accounts it signs gh in to. Tokens do not go there."""
+    return Path(_entry_lock(host_arguments).lock_file).with_suffix(".gh-logins")
+
+
+def _noted_gh_logins(host_arguments: list[str]) -> set[str]:
+    try:
+        return set(_gh_logins_file(host_arguments).read_text(encoding="utf-8").splitlines())
+    except (OSError, ValueError):
+        return set()
+
+
+def _note_gh_logins(host_arguments: list[str], logins: set[str]) -> None:
+    if logins == _noted_gh_logins(host_arguments):
+        return
+    try:
+        _gh_logins_file(host_arguments).write_text("\n".join(sorted(logins)), encoding="utf-8")
+    except OSError as exc:
+        _logger.warning("Could not note which GitHub account gh is signed in to: %s", exc)
+
+
 def _claim_entry(host_arguments: list[str]) -> None:
     """Show other hosts of this installation that this one is running."""
     with contextlib.suppress(OSError):
@@ -401,7 +421,8 @@ def _replace_git_config(path: Path, edit: Callable[[str], str]) -> None:
 def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
     """The helper's command line, or ``None`` when it would not keep working.
 
-    :raises subprocess.TimeoutExpired: When the check took too long to tell.
+    :raises OSError: When the machine could not run the check at the moment.
+    :raises subprocess.SubprocessError: When the check took too long or was killed.
     """
     wrapper = (os.environ.get(WRAPPER_COMMAND_ENV) or "").strip()
     if wrapper:
@@ -425,8 +446,10 @@ def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
             stdin=subprocess.DEVNULL,
             timeout=_HELPER_CHECK_TIMEOUT_S,
         )
+        if done.returncode < 0:  # a signal, which says nothing about the helper
+            done.check_returncode()
         problem = done.stderr.strip()[-500:] if done.returncode else None
-    except OSError as exc:
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
         problem = str(exc)
     if problem is not None:
         _logger.warning(
@@ -457,7 +480,7 @@ def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
         return
     try:
         command = _self_hosted_helper_command(host_arguments) if data["connected"] else None
-    except subprocess.TimeoutExpired as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         _logger.warning("Left the git credential helper as it is: %s", exc)
         return
     if command is None:
@@ -598,7 +621,7 @@ def _sync_self_hosted(server_url: str, host_id: str, *, git: bool = True, gh: bo
         if git:
             _update_self_hosted_git(server_url, host_id, data)
         if gh:
-            _write_gh_login(data)
+            _write_gh_login(data, _host_arguments(server_url, host_id))
         return True
 
 
@@ -633,7 +656,11 @@ def _gh_config_dir() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "gh"
 
 
-def _write_gh_hosts(login: str, token: str) -> bool:
+# Only GitHub Apps issue these. gh's own login and personal tokens start differently.
+_APP_USER_TOKEN_PREFIX = "ghu_"
+
+
+def _write_gh_hosts(login: str, token: str, host_arguments: list[str] | None = None) -> bool:
     """Materialize the owner's ``github.com`` auth into gh's ``hosts.yml``.
 
     The gh CLI does not consult git's ``credential.helper`` for its own API
@@ -660,6 +687,7 @@ def _write_gh_hosts(login: str, token: str) -> bool:
 
     On a self-hosted host a file that exists but cannot be read or parsed is left
     alone, because writing it would drop the operator's other logins.
+    *host_arguments* names that host, ``None`` in a sandbox.
 
     :returns: ``True`` when written; ``False`` on any filesystem error, or when a
         self-hosted host's file was left alone.
@@ -668,7 +696,6 @@ def _write_gh_hosts(login: str, token: str) -> bool:
 
     # Replace the file a symlink points at, not the link.
     hosts_path = Path(os.path.realpath(_gh_config_dir() / "hosts.yml"))
-    self_hosted = self_hosted_opt_in()
     # Merge into the existing document so other hosts / accounts are preserved.
     # In a sandbox a missing, unreadable, or non-mapping file is treated as empty
     # (never a failure) — the worst case is starting a fresh map.
@@ -682,26 +709,32 @@ def _write_gh_hosts(login: str, token: str) -> bool:
     except FileNotFoundError:
         pass
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        if self_hosted:
+        if host_arguments is not None:
             _logger.warning("Left %s unchanged, gh is not signed in: %s", hosts_path, exc)
             return False
     entry = hosts.get("github.com")
     if not isinstance(entry, dict):
         entry = {}
     entry.update({"oauth_token": token, "user": login, "git_protocol": "https"})
-    if self_hosted:
+    if host_arguments is not None:
         # gh auth logout and switch only know the accounts listed under "users".
         users = entry.get("users")
         users = dict(users) if isinstance(users, dict) else {}
-        # The account linked before must not stay signed in with the token we wrote.
-        recorded = recorded_external_config(str(hosts_path), GH_TOKEN_FORMAT)
-        for name, other in list(users.items()):
+        # The account linked before must not stay signed in. Other hosts' accounts do.
+        noted = _noted_gh_logins(host_arguments)
+        for name in noted - {login}:
+            other = users.get(name)
             other_token = other.get("oauth_token") if isinstance(other, dict) else None
-            if recorded and sha256_text(str(other_token)) == recorded.block_sha256:
+            if str(other_token).startswith(_APP_USER_TOKEN_PREFIX):
                 del users[name]
         account = users.get(login)
         users[login] = {**(account if isinstance(account, dict) else {}), "oauth_token": token}
         entry["users"] = users
+        # Both before the token is written, so that a stop in between loses nothing.
+        _note_gh_logins(host_arguments, noted | {login})
+        _record_for_uninstall(
+            ExternalConfigEntry(path=str(hosts_path), marker="github.com", format=GH_TOKEN_FORMAT)
+        )
     hosts["github.com"] = entry
 
     tmp: str | None = None
@@ -720,16 +753,8 @@ def _write_gh_hosts(login: str, token: str) -> bool:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
         return False
-    if self_hosted:
-        _record_for_uninstall(
-            ExternalConfigEntry(
-                path=str(hosts_path),
-                marker="github.com",
-                format=GH_TOKEN_FORMAT,
-                # Tells our token from one the user signs in with later.
-                block_sha256=sha256_text(token),
-            )
-        )
+    if host_arguments is not None:
+        _note_gh_logins(host_arguments, {login})
     return True
 
 
@@ -757,20 +782,21 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
             return False
     elif self_hosted_opt_in():
         with _never_raises():
-            return _write_gh_login(_fetch(server_url, host_id, None))
+            data = _fetch(server_url, host_id, None)
+            return _write_gh_login(data, _host_arguments(server_url, host_id))
         return False
     else:
         return False
     return _write_gh_login(_fetch(server_url, host_id, token))
 
 
-def _write_gh_login(data: dict | None) -> bool:
+def _write_gh_login(data: dict | None, host_arguments: list[str] | None = None) -> bool:
     """Sign gh in with a vended credential; ``False`` when there is none to write."""
     if not data or not data.get("connected") or not data.get("token"):
         return False
     gh_token = str(data["token"])
     login = str(data.get("login") or data.get("username") or "x-access-token")
-    return _write_gh_hosts(login, gh_token)
+    return _write_gh_hosts(login, gh_token, host_arguments)
 
 
 # How often the background refresher re-materializes gh's hosts.yml, in seconds.

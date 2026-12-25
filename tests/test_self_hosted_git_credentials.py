@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import omnigent.git_credential_github as h
+from omnigent import install_ledger
+from omnigent.cli import _write_uninstall_manifest
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.host import connect as host_connect
 from omnigent.host.frames import HostHelloFrame, decode_host_frame
@@ -306,3 +311,182 @@ def test_identity_is_left_alone_when_git_cannot_say_whether_it_is_set(
     assert opted_in_host.git_password() == "ghu_first"
     identity = [line for line in opted_in_host.global_config() if line.startswith("user.")]
     assert identity == ["user.email=someone@example.com"]
+
+
+def _hosts_yml(host: fixtures._SelfHostedHost) -> dict[str, Any]:
+    return yaml.safe_load(host.gh_hosts.read_text())
+
+
+def test_gh_login_is_written_through_a_symlink(opted_in_host: fixtures._SelfHostedHost) -> None:
+    dotfile = opted_in_host.home / "dotfiles" / "hosts.yml"
+    dotfile.parent.mkdir()
+    dotfile.write_text("ghe.example.com:\n    oauth_token: work\n    user: someone\n")
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.symlink_to(dotfile)
+    opted_in_host.start()
+    assert opted_in_host.gh_hosts.is_symlink()
+    written = yaml.safe_load(dotfile.read_text())
+    assert written["github.com"]["oauth_token"] == "ghu_first"
+    assert written["ghe.example.com"]["oauth_token"] == "work"
+
+
+@pytest.mark.parametrize("content", [b"github.com: [unclosed\n", b"- a list\n", b"\xff\xfe\x00"])
+def test_gh_file_that_cannot_be_parsed_is_left_alone(
+    opted_in_host: fixtures._SelfHostedHost, content: bytes
+) -> None:
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_bytes(content)
+    opted_in_host.start()
+    assert opted_in_host.git_password() == "ghu_first"
+    assert opted_in_host.gh_hosts.read_bytes() == content
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
+def test_gh_file_that_cannot_be_read_is_left_alone(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    content = "ghe.example.com:\n    oauth_token: work\n"
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_text(content)
+    opted_in_host.gh_hosts.chmod(0)
+    opted_in_host.start()
+    opted_in_host.gh_hosts.chmod(0o600)
+    assert opted_in_host.gh_hosts.read_text() == content
+
+
+def test_gh_knows_the_account_it_is_signed_in_as(opted_in_host: fixtures._SelfHostedHost) -> None:
+    """`gh auth logout` and `gh auth switch` look accounts up under ``users``."""
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_text(
+        "github.com:\n    oauth_token: gho_me\n    user: me\n"
+        "    users:\n        me:\n            oauth_token: gho_me\n"
+    )
+    opted_in_host.start()
+    github = _hosts_yml(opted_in_host)["github.com"]
+    assert github["user"] == "alice"
+    assert github["users"] == {
+        "alice": {"oauth_token": "ghu_first"},
+        "me": {"oauth_token": "gho_me"},
+    }
+
+
+@pytest.mark.skipif(shutil.which("gh") is None, reason="needs the gh CLI")
+def test_gh_auth_logout_removes_the_brokered_login(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opted_in_host.start()
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")  # nothing may leave this machine
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+    done = subprocess.run(
+        ["gh", "auth", "logout", "--hostname", "github.com"], capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
+    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
+
+
+def _uninstall(host: fixtures._SelfHostedHost, *args: str) -> list[dict[str, Any]]:
+    ledger = install_ledger.resolve_uninstall_ledger()
+    assert ledger is not None
+    manifest = _write_uninstall_manifest(ledger)
+    fake_bin = host.home / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    (fake_bin / "uv").write_text("#!/bin/sh\nexit 0\n")
+    (fake_bin / "uv").chmod(0o755)
+    script = Path(__file__).parents[1] / "scripts" / "uninstall_oss.sh"
+    done = subprocess.run(
+        ["sh", str(script), "cli", "--json", *args],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "OMNIGENT_UNINSTALL_LEDGER_SOURCE": ledger.ledger_source,
+            "OMNIGENT_UNINSTALL_LEDGER_MANIFEST": str(manifest),
+        },
+    )
+    manifest.unlink()
+    assert done.returncode == 0, done.stdout + done.stderr
+    return json.loads(done.stdout)["actions"]
+
+
+def test_uninstall_removes_the_helper_and_the_brokered_token(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    before = (
+        _add_personal_helper(opted_in_host) + "[user]\n\tname = Me\n\temail = me@example.com\n"
+    )
+    opted_in_host.gitconfig.write_text(before)
+    opted_in_host.gitconfig.chmod(0o640)
+    opted_in_host.gh_hosts.parent.mkdir()
+    opted_in_host.gh_hosts.write_text("ghe.example.com:\n    oauth_token: work\n")
+    opted_in_host.start()
+    installed = opted_in_host.gitconfig.read_text()
+    opted_in_host.github_token = "ghu_second"  # the refresher replaced the first token
+    opted_in_host.start()
+    ledger_files = list((opted_in_host.home / "data").glob("install_ledger*"))
+    assert ledger_files
+    assert all("ghu_" not in path.read_text() for path in ledger_files)
+
+    _uninstall(opted_in_host, "--dry-run")
+    assert opted_in_host.gitconfig.read_text() == installed
+    assert opted_in_host.gh_token() == "ghu_second"
+
+    _uninstall(opted_in_host, "--yes")
+    assert opted_in_host.gitconfig.read_text() == before
+    assert opted_in_host.gitconfig.stat().st_mode & 0o777 == 0o640
+    assert opted_in_host.git_password() == "personal"
+    assert "ghu_second" not in opted_in_host.gh_hosts.read_text()
+    assert _hosts_yml(opted_in_host)["ghe.example.com"] == {"oauth_token": "work"}
+    leftovers = [*opted_in_host.home.rglob("*.lock"), *opted_in_host.home.rglob("*.omnigent.*")]
+    assert not [path for path in leftovers if "ghu_" in path.read_text() or path.suffix == ".lock"]
+
+    actions = _uninstall(opted_in_host, "--yes")
+    assert not [action for action in actions if action["status"] == "failed"]
+    assert opted_in_host.gitconfig.read_text() == before
+
+
+def test_uninstall_keeps_what_the_user_put_there_since(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    opted_in_host.start()
+    _add_personal_helper(opted_in_host)  # git adds it to our section
+    opted_in_host.gh_hosts.write_text("github.com:\n    oauth_token: gho_own\n    user: me\n")
+    _uninstall(opted_in_host, "--yes")
+    assert _helpers(opted_in_host) == [_PERSONAL]
+    assert opted_in_host.gh_token() == "gho_own"
+
+
+def test_uninstall_leaves_a_locked_git_config(opted_in_host: fixtures._SelfHostedHost) -> None:
+    opted_in_host.start()
+    config = opted_in_host.gitconfig.read_text()
+    lock = opted_in_host.gitconfig.with_name("gitconfig.lock")
+    lock.write_text("another git process")
+    with pytest.raises(AssertionError, match="gitconfig"):  # reported as failed, exit code 1
+        _uninstall(opted_in_host, "--yes")
+    assert opted_in_host.gitconfig.read_text() == config
+    assert lock.read_text() == "another git process"
+
+
+def test_ledger_entries_survive_later_cli_runs_and_a_reinstall(
+    opted_in_host: fixtures._SelfHostedHost,
+) -> None:
+    data = opted_in_host.home / "data"
+    (data / "installation_id").write_text("install-1\n")
+    opted_in_host.start()
+    recorded = {str(opted_in_host.gitconfig), str(opted_in_host.gh_hosts)}
+
+    def paths() -> set[str]:
+        ledger = install_ledger.resolve_uninstall_ledger()
+        assert ledger is not None
+        return {entry.path for entry in ledger.entries.injected_external_config}
+
+    assert paths() == recorded
+    install_ledger.backfill_install_ledger(deep=False)
+    assert paths() == recorded
+    install_ledger.write_install_ledger_from_env()
+    assert paths() == recorded
+    opted_in_host.github_token = "ghu_second"
+    opted_in_host.start()
+    assert paths() == recorded

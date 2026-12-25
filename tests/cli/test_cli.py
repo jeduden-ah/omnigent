@@ -95,6 +95,7 @@ from tests._helpers.credential_key import (
     ENC_KEY_ENV_VAR,
     KEY_BYTES,
     configure_credential_env,
+    configure_databricks_connect_env,
     configure_github_app_env,
     encode_key,
     key_fragments_in,
@@ -2767,6 +2768,41 @@ def test_server_wires_github_connect_from_the_env_key(
     shown = f"{result.output}{result.exception!r}"
     assert ENC_KEY_ENV_VAR in shown
     assert key_fragments_in(shown, key) == []
+
+
+def test_server_missing_key_messages_name_the_format(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import uvicorn.server
+
+    configure_github_app_env(monkeypatch)
+    configure_databricks_connect_env(monkeypatch)
+    configure_credential_env(monkeypatch)
+    config = tmp_path / "server.yaml"
+    config.write_text("{}\n")
+    monkeypatch.setattr(uvicorn.server.Server, "run", lambda self, **_: None)
+    monkeypatch.setattr(
+        "omnigent.cli._bind_server_listener",
+        Mock(return_value=contextlib.nullcontext(Mock())),
+    )
+    errors: list[str] = []
+    monkeypatch.setattr(
+        logging.getLogger("omnigent.cli"), "error", lambda message, *_: errors.append(message)
+    )
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            *("server", "--config", str(config), "--host", "127.0.0.1", "--port", "44769"),
+            *("--database-uri", f"sqlite:///{tmp_path / 'chat.db'}"),
+            *("--artifact-location", str(tmp_path / "artifacts"), "--no-open"),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    for feature in ("GitHub App is configured", "Databricks Connect is configured"):
+        (shown,) = [message for message in errors if feature in message]
+        assert "openssl rand -base64 32" in shown
 
 
 def test_server_with_explicit_db_does_not_reuse_canonical_server(

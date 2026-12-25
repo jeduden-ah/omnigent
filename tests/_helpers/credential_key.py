@@ -49,6 +49,13 @@ def configure_github_app_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OMNIGENT_GITHUB_APP_REDIRECT_URI", "https://omnigent.example.com/cb")
 
 
+def configure_databricks_connect_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure a fake Databricks Connect client, the other user of the credential store."""
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_CLIENT_ID", "client")
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_CLIENT_SECRET", "shh")
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_REDIRECT_URI", "https://omnigent.example.com/dbx")
+
+
 def key_fragments_in(text: str, key: str, *, size: int = 5) -> list[str]:
     """Return every *size*-character run of *key* that *text* contains."""
     runs = (key[start : start + size] for start in range(max(1, len(key) - size + 1)))

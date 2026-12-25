@@ -28,6 +28,7 @@ from tests._helpers.credential_key import (
     ENC_KEY_ENV_VAR,
     KEY_BYTES,
     configure_credential_env,
+    configure_databricks_connect_env,
     configure_github_app_env,
     encode_key,
     key_fragments_in,
@@ -359,6 +360,27 @@ def test_build_app_enables_github_connect_with_the_env_key(
     app = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
 
     assert TestClient(app).get("/v1/info").json()["enabled_connections"] == ["github"]
+
+
+def test_missing_key_messages_name_the_format(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_github_app_env(monkeypatch)
+    configure_databricks_connect_env(monkeypatch)
+    configure_credential_env(monkeypatch)
+
+    _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+
+    # Migrations replace the root log handlers, so look at stderr as well.
+    lines = (caplog.text + "".join(capsys.readouterr())).splitlines()
+    for feature in ("GitHub App is configured", "Databricks Connect is configured"):
+        shown = [line for line in lines if feature in line]
+        assert shown
+        assert all("openssl rand -base64 32" in line for line in shown)
 
 
 def test_main_stops_on_an_invalid_env_key_without_logging_it(

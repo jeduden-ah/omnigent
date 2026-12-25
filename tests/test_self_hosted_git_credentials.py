@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -22,6 +23,7 @@ from omnigent import install_ledger
 from omnigent.cli import _write_uninstall_manifest
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
 from omnigent.host import connect as host_connect
+from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.host.frames import HostHelloFrame, decode_host_frame
 from omnigent.host.identity import HostIdentity
 from tests import test_git_credential_github as fixtures
@@ -34,6 +36,7 @@ _OTHER_HOST = "44444444444444444444444444444444"
 _HELPER_KEY = fixtures._HELPER_KEY
 _PERSONAL = fixtures._PERSONAL_HELPER
 _CONNECTED = {"connected": True, "owner": "alice@example.com", "login": "alice", "token": "T"}
+_BOB = {**_CONNECTED, "login": "bob", "token": "ghu_bob"}
 
 
 @pytest.fixture
@@ -517,7 +520,7 @@ def test_uninstall_keeps_the_files_when_the_edit_fails_halfway(
     fake_awk.parent.mkdir()
     # Fails only on the two edits, the only programs that print whole files.
     fake_awk.write_text(
-        '#!/bin/sh\ncase "$*" in *"print line[i]"* | *BROKERED_TOKEN*) exit 2 ;; esac\n'
+        '#!/bin/sh\ncase "$*" in *"print line[i]"* | *ghu_*) exit 2 ;; esac\n'
         f'exec "{shutil.which("awk")}" "$@"\n'
     )
     fake_awk.chmod(0o755)
@@ -558,23 +561,71 @@ def test_standalone_uninstall_removes_the_helper_and_the_token(
     assert "ghu_first" not in gh_hosts.read_text()
 
 
-def test_standalone_uninstall_without_a_ledger_says_how_to_remove_the_token(
+def test_standalone_uninstall_without_a_ledger_removes_the_token(
     opted_in_host: fixtures._SelfHostedHost,
 ) -> None:
     opted_in_host.start()
     for ledger in (opted_in_host.home / "data").glob("install_ledger*"):
         ledger.unlink()
     _standalone_install(opted_in_host)
-    actions = _uninstall(opted_in_host, "--yes", standalone=True)
+    _uninstall(opted_in_host, "--yes", standalone=True)
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
-    assert opted_in_host.gh_token() == "ghu_first"  # it may be the user's own
-    [report] = [action for action in actions if action["artifact"] == "gh_token"]
-    assert report["path"] == str(opted_in_host.gh_hosts)
-    assert "gh auth logout --hostname github.com --user alice" in report["detail"]
+    assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
 
-    opted_in_host.gh_hosts.write_text("github.com:\n    oauth_token: gho_own\n    user: me\n")
-    actions = _uninstall(opted_in_host, "--yes", standalone=True)
-    assert not [action for action in actions if action["artifact"] == "gh_token"]
+    own_login = "github.com:\n    oauth_token: gho_own\n    user: me\n"
+    opted_in_host.gh_hosts.write_text(own_login)
+    _uninstall(opted_in_host, "--yes", standalone=True)
+    assert opted_in_host.gh_hosts.read_text() == own_login
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_uninstall_removes_every_app_token_for_github_and_no_other(
+    opted_in_host: fixtures._SelfHostedHost, standalone: bool
+) -> None:
+    opted_in_host.start()
+    _standalone_install(opted_in_host)
+    hosts = {
+        "ghe.example.com": {"oauth_token": "ghu_work", "user": "me"},
+        "github.com": {
+            "oauth_token": "ghu_unrecorded",
+            "user": "alice",
+            "users": {
+                "alice": {"oauth_token": "ghu_unrecorded"},
+                "bob": {"oauth_token": "ghu_earlier"},
+                "me": {"oauth_token": "gho_own"},
+                "work": {"oauth_token": "github_pat_own"},
+            },
+        },
+    }
+    opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
+    actions = _uninstall(opted_in_host, "--yes", standalone=standalone)
+    left = _hosts_yml(opted_in_host)
+    assert left["ghe.example.com"] == hosts["ghe.example.com"]
+    assert "oauth_token" not in left["github.com"]
+    assert left["github.com"]["users"] == {
+        "alice": None,
+        "bob": None,
+        "me": {"oauth_token": "gho_own"},
+        "work": {"oauth_token": "github_pat_own"},
+    }
+    assert [a["status"] for a in actions if a["artifact"] == "gh_token"] == ["done"]
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_uninstall_finds_recorded_files_with_a_non_ascii_path(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, standalone: bool
+) -> None:
+    folder = opted_in_host.home / "caf\u00e9 \u6771"
+    folder.mkdir()
+    with monkeypatch.context() as while_installing:
+        while_installing.setenv("GIT_CONFIG_GLOBAL", str(folder / "gitconfig"))
+        while_installing.setenv("GH_CONFIG_DIR", str(folder))
+        opted_in_host.start()
+    assert "ghu_first" in (folder / "hosts.yml").read_text()
+    _standalone_install(opted_in_host)
+    _uninstall(opted_in_host, "--yes", standalone=standalone)
+    assert "omnigent" not in (folder / "gitconfig").read_text()
+    assert "ghu_first" not in (folder / "hosts.yml").read_text()
 
 
 @pytest.mark.parametrize("standalone", [False, True])
@@ -595,6 +646,73 @@ def test_purging_the_state_removes_the_helper_and_the_token_first(
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
     assert "ghu_first" not in opted_in_host.gh_hosts.read_text()
     assert not [action for action in actions if action["artifact"] == "wheel"]
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize("name", ["data", 'my "d\'ata" \\ \u00e9'])
+def test_purging_the_state_keeps_the_helper_of_another_data_directory(
+    opted_in_host: fixtures._SelfHostedHost,
+    monkeypatch: pytest.MonkeyPatch,
+    standalone: bool,
+    name: str,
+) -> None:
+    other_data_dir = opted_in_host.home / f"{name} 2"
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(opted_in_host.home / name))
+    opted_in_host.sign_in("login-1")
+    _install_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, other_data_dir)
+    opted_in_host.start()
+    assert len(_helpers(opted_in_host)) == 4
+    _standalone_install(opted_in_host)
+    _uninstall(
+        opted_in_host, "--purge", "--no-backup", "--yes", target="state", standalone=standalone
+    )
+    [_, left] = _helpers(opted_in_host)
+    assert _OTHER_HOST in left
+
+    (opted_in_host.home / name).mkdir()
+    _uninstall(opted_in_host, "--yes", standalone=True)
+    assert "omnigent" not in opted_in_host.gitconfig.read_text()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["-m", "omnigent.host._daemon_entry", "--server", "http://srv"],
+        ["/opt/bin/omnigent", "host", "--server", "http://srv"],
+        ["/opt/bin/omni", "host"],
+        ["-m", "omnigent", "host"],
+    ],
+)
+def test_uninstall_stops_the_registered_hosts_first(
+    opted_in_host: fixtures._SelfHostedHost, command: list[str]
+) -> None:
+    opted_in_host.start()
+    data_dir = opted_in_host.home / "data"
+    sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+    host = subprocess.Popen([*sleeper, *command])
+    unrelated = subprocess.Popen([*sleeper, "omnigent", "hostname"])
+    try:
+        for process, target in ((host, "http://srv"), (unrelated, "http://gone")):
+            record = HostDaemonRecord(
+                pid=process.pid,
+                target=target,
+                mode="server",
+                server_url=target,
+                log_path=None,
+                started_at=0,
+            )
+            write_daemon_record(record, base_dir=data_dir)
+        _uninstall(opted_in_host, "--dry-run")
+        assert host.poll() is None
+        actions = _uninstall(opted_in_host, "--yes")
+        assert host.wait(timeout=10) == -signal.SIGTERM
+        assert unrelated.poll() is None  # its record outlived the host that had this pid
+    finally:
+        for process in (host, unrelated):
+            process.kill()
+            process.wait()
+    artifacts = [action["artifact"] for action in actions]
+    assert artifacts.index("process") < artifacts.index("gh_token")
 
 
 def test_profile_that_is_not_utf8_does_not_stop_the_host(
@@ -672,26 +790,52 @@ def test_entry_of_another_installation_is_kept_while_its_host_is_down(
     assert _OTHER_HOST in opted_in_host.gitconfig.read_text()
 
 
-@pytest.mark.parametrize("obstacle", ["wrapper", "interpreter-gone", "check-timed-out"])
+@pytest.mark.parametrize("obstacle", ["wrapper", "interpreter-gone"])
 def test_entry_is_removed_once_its_helper_no_longer_works(
     opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch, obstacle: str
 ) -> None:
     before = _add_personal_helper(opted_in_host)
     opted_in_host.start()
-    installed = opted_in_host.gitconfig.read_text()
     if obstacle == "wrapper":
         monkeypatch.setenv(WRAPPER_COMMAND_ENV, "omni-wrapper run")
-    elif obstacle == "interpreter-gone":
+    else:
         monkeypatch.setattr(sys, "executable", str(opted_in_host.home / "gone" / "python"))
-    else:
-        monkeypatch.setattr(h, "_HELPER_CHECK_TIMEOUT_S", 0.0001)
     opted_in_host.start()
-    if obstacle == "check-timed-out":  # a busy machine says nothing about the helper
-        assert opted_in_host.gitconfig.read_text() == installed
-    else:
-        assert opted_in_host.git_password() == "personal"
-        assert opted_in_host.gitconfig.read_text().startswith(before)
-        assert "omnigent" not in opted_in_host.gitconfig.read_text()
+    assert opted_in_host.git_password() == "personal"
+    assert opted_in_host.gitconfig.read_text().startswith(before)
+    assert "omnigent" not in opted_in_host.gitconfig.read_text()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        subprocess.TimeoutExpired("helper", 1),
+        OSError(errno.EAGAIN, "no more processes"),
+        OSError(errno.ENOMEM, "no memory"),
+        -signal.SIGKILL,
+    ],
+    ids=["timeout", "no-processes", "no-memory", "killed"],
+)
+def test_entry_stays_when_its_check_fails_for_another_reason(
+    opted_in_host: fixtures._SelfHostedHost,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Exception | int,
+) -> None:
+    opted_in_host.start()
+    installed = opted_in_host.gitconfig.read_text()
+    real_run = subprocess.run
+
+    def run(args: Any, *rest: Any, **kwargs: Any) -> Any:
+        if args[-1] != "erase":
+            return real_run(args, *rest, **kwargs)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return subprocess.CompletedProcess(args, outcome, "", "")
+
+    with monkeypatch.context() as while_busy:
+        while_busy.setattr(subprocess, "run", run)
+        opted_in_host.start()
+    assert opted_in_host.gitconfig.read_text() == installed
 
 
 def test_git_config_that_needs_no_change_is_not_locked(
@@ -751,15 +895,77 @@ def test_host_that_exits_finishes_a_running_git_config_edit(
 
 @pytest.mark.parametrize("own_login", [False, True])
 def test_linking_another_github_account_drops_the_earlier_token(
-    opted_in_host: fixtures._SelfHostedHost, own_login: bool
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    own_login: bool,
 ) -> None:
-    opted_in_host.start()
+    answers[_HOST] = {**_CONNECTED, "token": "ghu_alice"}
+    assert h.configure_host_gh("http://srv", _HOST)
     if own_login:  # the user signed in to that account again, with a token of their own
         hosts = _hosts_yml(opted_in_host)
         hosts["github.com"]["users"]["alice"]["oauth_token"] = "gho_own"
         opted_in_host.gh_hosts.write_text(yaml.safe_dump(hosts))
-    assert h._write_gh_login({**_CONNECTED, "login": "bob", "token": "ghu_bob"})
+    answers[_HOST] = _BOB
+    assert h.configure_host_gh("http://srv", _HOST)
     github = _hosts_yml(opted_in_host)["github.com"]
     assert (github["user"], github["oauth_token"]) == ("bob", "ghu_bob")
     kept = {"alice": {"oauth_token": "gho_own"}} if own_login else {}
     assert github["users"] == {"bob": {"oauth_token": "ghu_bob"}, **kept}
+
+
+def test_hosts_with_different_github_accounts_keep_each_others_login(
+    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
+) -> None:
+    answers.update({_HOST: {**_CONNECTED, "token": "ghu_alice"}, _OTHER_HOST: _BOB})
+    for host_id in (_HOST, _OTHER_HOST, _HOST):
+        assert h.configure_host_gh("http://srv", host_id)
+        github = _hosts_yml(opted_in_host)["github.com"]
+        assert github["user"] == ("alice" if host_id == _HOST else "bob")
+    assert github["users"] == {
+        "alice": {"oauth_token": "ghu_alice"},
+        "bob": {"oauth_token": "ghu_bob"},
+    }
+
+
+_KILLED_AFTER_SIGN_IN = """
+import os, sys
+import omnigent.git_credential_github as h
+
+real_replace = os.replace
+
+def replace(source, target):
+    real_replace(source, target)
+    if str(target).endswith("hosts.yml"):
+        os._exit(9)
+
+os.replace = replace
+h._fetch = lambda *args: {"connected": True, "login": "alice", "token": "ghu_alice"}
+h.configure_host_gh(*sys.argv[1:])
+"""
+
+
+def test_token_is_recognised_after_a_host_was_killed_right_after_writing_it(
+    opted_in_host: fixtures._SelfHostedHost, answers: dict[str, dict[str, Any] | None]
+) -> None:
+    killed = subprocess.run([sys.executable, "-c", _KILLED_AFTER_SIGN_IN, "http://srv", _HOST])
+    assert killed.returncode == 9
+    assert opted_in_host.gh_token() == "ghu_alice"
+    answers[_HOST] = _BOB
+    assert h.configure_host_gh("http://srv", _HOST)
+    assert list(_hosts_yml(opted_in_host)["github.com"]["users"]) == ["bob"]
+
+
+def test_unreadable_ledger_does_not_stop_the_gh_login(
+    opted_in_host: fixtures._SelfHostedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    opted_in_host.start()
+    ledgers = list((opted_in_host.home / "data").glob("install_ledger*.json"))
+    assert ledgers
+    for ledger in ledgers:
+        ledger.unlink()
+        ledger.mkdir()  # unreadable for root too
+    opted_in_host.github_token = "ghu_second"
+    with caplog.at_level(logging.WARNING, logger=h.__name__):
+        opted_in_host.start()
+    assert opted_in_host.gh_token() == "ghu_second"
+    assert "for uninstall" in caplog.text

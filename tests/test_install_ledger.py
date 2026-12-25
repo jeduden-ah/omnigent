@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from filelock import FileLock
 
 from omnigent import install_ledger
+from omnigent.cli import _maybe_fast_backfill_install_ledger
 
 
 def test_install_ledger_round_trip_and_mode(tmp_path: Path, monkeypatch) -> None:
@@ -245,26 +248,21 @@ def test_record_and_remove_launch_agent_preserves_other_entries(
     assert removed.entries.launch_agents == [unrelated]
 
 
-def _gh_entry(path: str, token_hash: str) -> install_ledger.ExternalConfigEntry:
+def _gh_entry(path: str, source: str = "recorded") -> install_ledger.ExternalConfigEntry:
     return install_ledger.ExternalConfigEntry(
-        path=path,
-        marker="github.com",
-        format=install_ledger.GH_TOKEN_FORMAT,
-        block_sha256=token_hash,
+        path=path, marker="github.com", format=install_ledger.GH_TOKEN_FORMAT, source=source
     )
 
 
-def test_reinstall_keeps_the_newer_token_hash(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_reinstall_keeps_the_newer_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     # Recorded before the installer ran, then by the installed version.
-    install_ledger.record_external_config(_gh_entry("/gh", "old"))
+    install_ledger.record_external_config(_gh_entry("/gh", "before-install"))
     install_ledger.write_install_ledger_from_env()
-    install_ledger.record_external_config(_gh_entry("/gh", "new"))
+    install_ledger.record_external_config(_gh_entry("/gh", "after-install"))
     ledger = install_ledger.write_install_ledger_from_env()
-    assert [e.block_sha256 for e in ledger.entries.injected_external_config] == ["new"]
+    assert [e.source for e in ledger.entries.injected_external_config] == ["after-install"]
 
 
 @pytest.mark.parametrize("installed", [False, True])
@@ -286,7 +284,7 @@ def test_concurrent_records_are_all_kept(
         elif index % 5 == 1:
             install_ledger.backfill_install_ledger(deep=False)
         else:
-            install_ledger.record_external_config(_gh_entry(f"/gh{index}", "hash"))
+            install_ledger.record_external_config(_gh_entry(f"/gh{index}"))
 
     with ThreadPoolExecutor(8) as pool:
         list(pool.map(record, range(40)))
@@ -297,3 +295,25 @@ def test_concurrent_records_are_all_kept(
     if installed:
         assert {e.label for e in ledger.entries.launch_agents} == {str(i) for i in range(0, 40, 5)}
     assert not list((tmp_path / "data").glob("*.tmp"))
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_cli_start_does_not_wait_for_a_busy_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(install_ledger, "_LOCK_TIMEOUT_S", 5.0)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "installation_id").write_text("install-1\n")
+    _maybe_fast_backfill_install_ledger(["run"])
+    before = install_ledger.backfill_ledger_path().read_text()
+    if changed:
+        (tmp_path / "data" / "installation_id").write_text("install-2\n")
+    with FileLock(str(tmp_path / "data" / "install_ledger.lock")):
+        started = time.monotonic()
+        _maybe_fast_backfill_install_ledger(["run"])
+        assert time.monotonic() - started < 3
+    assert install_ledger.backfill_ledger_path().read_text() == before
+    _maybe_fast_backfill_install_ledger(["run"])
+    assert ("install-2" in install_ledger.backfill_ledger_path().read_text()) is changed

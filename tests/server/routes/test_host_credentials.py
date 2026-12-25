@@ -19,7 +19,7 @@ from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.github_app import GitHubTokenSet
-from omnigent.server.oidc import OIDCConfig
+from omnigent.server.oidc import OIDCConfig, mint_session_cookie
 from omnigent.server.routes.device_auth import (
     LOGIN_GRANT_CLIENT_ID,
     hash_secret,
@@ -191,9 +191,7 @@ class _SignedInServer:
         return response.json()["access_token"]
 
     def login(self, user_id: str) -> str:
-        token = self.auth.mint_runner_token(user_id, 3600)
-        assert token is not None
-        return token
+        return mint_session_cookie(user_id, _COOKIE_SECRET, 8, "oidc")
 
     def bearer(self, user_id: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.login(user_id)}"}
@@ -228,7 +226,7 @@ def signed_in_server(db_uri: str, tmp_path: Path) -> _SignedInServer:
         ),
     )
     hosts = HostStore(db_uri)
-    hosts.upsert_on_connect(_SELF_HOSTED, "workstation", _OWNER)
+    hosts.upsert_on_connect(_SELF_HOSTED, "workstation", _OWNER, git_credentials_opt_in=True)
     hosts.register_managed_host(
         host_id=_MANAGED,
         name="managed-1",

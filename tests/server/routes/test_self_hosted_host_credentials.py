@@ -59,6 +59,8 @@ def test_opted_in_host_gets_its_owners_credential(
 
 
 def test_host_that_did_not_opt_in_is_refused(signed_in_server: fixtures._SignedInServer) -> None:
+    signed_in_server.hosts.delete_host(_SELF_HOSTED)
+    signed_in_server.hosts.upsert_on_connect(_SELF_HOSTED, "workstation", _OWNER)
     _assert_refused_like_unknown_host(signed_in_server, _login())
 
 

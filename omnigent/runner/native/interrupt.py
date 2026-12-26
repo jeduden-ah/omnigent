@@ -1031,15 +1031,10 @@ class NativeInterruptRunner:
         if self._has_live_turn is not None and self._has_live_turn(conv_id):
             return self._declined_for_newer_message(conv_id)
         declined: list[bool] = []
-        expected_conversation_id = state.conversation_id
 
         def _should_send() -> bool:
             current = read_bridge_state(bridge_dir)
-            if (
-                current is None
-                or current.session_id != conv_id
-                or current.conversation_id != expected_conversation_id
-            ):
+            if current is None or current.session_id != conv_id:
                 return False
             if self._has_live_turn is not None and self._has_live_turn(conv_id):
                 declined.append(True)

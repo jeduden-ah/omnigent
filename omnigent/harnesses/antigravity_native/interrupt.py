@@ -281,13 +281,20 @@ def _stop_with_lock(
                     # response, or a malformed entry, may hide this session's turn.
                     time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
                     continue
+                current = read_bridge_state(bridge_dir)
+                if current is None or current.session_id != session_id:
+                    return None
+                if current.conversation_id != conversation_id:
+                    # The old conversation says nothing about the one recorded meanwhile.
+                    conversation_id = current.conversation_id
+                    continue
                 # An input that registered during the RPC may still run, so idle is not a stop.
                 if should_cancel is not None and not should_cancel():
                     return None
                 stopped_sub_agents = _cancel_running_sub_agents(
                     port, summaries, deadline=deadline, still_owned=still_owned
                 )
-                if stopped_sub_agents is None:
+                if stopped_sub_agents is None or (stopped_sub_agents and not still_owned()):
                     return None
                 # An empty result distinguishes already idle from a cancelled cascade.
                 return conversation_id if stopped_sub_agents else ""

@@ -40,11 +40,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from starlette.requests import HTTPConnection
 
+from omnigent.connections import ConnectionStore
 from omnigent.server.auth import AuthProvider, auth_mode
 from omnigent.server.connections_registry import connection_providers
 from omnigent.server.oidc import RUNNER_TOKEN_CLAIM
@@ -84,7 +84,7 @@ def _bearer_login(request: Request, auth_provider: AuthProvider | None) -> tuple
     return user_id, not ({"scope", RUNNER_TOKEN_CLAIM} & claims.keys())
 
 
-async def _may_be_linked(store: Any, user_id: str) -> bool:
+async def _may_be_linked(store: ConnectionStore, user_id: str) -> bool:
     """Whether *user_id* linked this provider; ``True`` too when that is unknown."""
     try:
         return await asyncio.to_thread(store.get, user_id) is not None

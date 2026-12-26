@@ -6,12 +6,14 @@ import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 import omnigent.harnesses.antigravity_native.interrupt as interrupt_module
 import omnigent.harnesses.antigravity_native.rpc as rpc
+from omnigent.harnesses.antigravity_native import bridge
 from omnigent.harnesses.antigravity_native.bridge import (
     AntigravityNativeBridgeState,
     read_confirmed_agy_interrupt,
@@ -785,3 +787,47 @@ def test_an_unrelated_recorded_conversation_fails_the_stop(
     assert read_confirmed_agy_interrupt(tmp_path) is None
     sent = [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
     assert len(sent) == cancels
+
+
+@pytest.mark.parametrize("parent", ["RUNNING", "IDLE"], ids=["parent-runs", "parent-idle"])
+@pytest.mark.parametrize("ends", [True, False], ids=["stopped", "stop-fails"])
+def test_a_stop_marks_the_sub_agents_it_cancels_until_it_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str, ends: bool
+) -> None:
+    """The runner wakes the parent for a cancelled sub-agent, unless Stop cancelled both."""
+    _bridge(tmp_path)
+    child = _summary("RUNNING", "2026-06-01T12:00:00Z") | {
+        "trajectoryMetadata": {
+            "parentConversationId": _CONVERSATION_ID,
+            "rootConversationId": _CONVERSATION_ID,
+            "nestingDepth": 1,
+        },
+    }
+    finished = child | {"status": "CASCADE_RUN_STATUS_IDLE"}
+    idle = _summary("IDLE", "2026-06-01T12:00:00Z")
+    first = _summary(parent, "2026-06-01T12:00:00Z")
+    reads = [{_CONVERSATION_ID: first, _NEXT_CASCADE_ID: child}]
+    if parent == "RUNNING":
+        reads.append({_CONVERSATION_ID: idle, _NEXT_CASCADE_ID: child})
+    reads.append({_CONVERSATION_ID: idle, _NEXT_CASCADE_ID: finished if ends else child})
+    _install_transport(monkeypatch, [{"trajectorySummaries": read} for read in reads])
+    cancel = interrupt_module.cancel_cascade_invocation
+    marks_at_cancel: dict[str, str | None] = {}
+
+    def cancel_and_look(port: int, cascade_id: str, **kwargs: Any) -> bool:
+        marks_at_cancel[cascade_id] = bridge.read_sub_agent_stop(tmp_path, cascade_id)
+        return cancel(port, cascade_id, **kwargs)
+
+    monkeypatch.setattr(interrupt_module, "cancel_cascade_invocation", cancel_and_look)
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path, deadline=time.monotonic() + (2.0 if ends else 0.6), idle_stop_confirmed=True
+    )
+
+    assert (stopped is not None) is ends
+    # The sub-agent can end before Stop returns, so the mark comes before the cancel.
+    assert marks_at_cancel[_NEXT_CASCADE_ID], "no undecided mark before the cancel"
+    assert marks_at_cancel.get(_CONVERSATION_ID) is None
+    mark = bridge.read_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID)
+    assert mark == (bridge.SUB_AGENT_STOP_CONFIRMED if ends else None)
+    assert bridge.read_sub_agent_stop(tmp_path, _RUNNING_CASCADE_ID) is None

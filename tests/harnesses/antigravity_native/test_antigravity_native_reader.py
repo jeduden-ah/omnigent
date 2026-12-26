@@ -6904,3 +6904,56 @@ async def test_declined_permission_continues_to_mirrored_reply(
         )
         for rescan in state.interaction_rescans:
             rescan.cancel()
+
+
+@pytest.mark.parametrize("stop", ["confirmed", "confirmed-later", "failed-later", "expired", None])
+async def test_a_cancelled_sub_agent_says_whether_its_parent_was_stopped_too(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stop: str | None
+) -> None:
+    """A sub-agent may end while the Stop is undecided; its status waits for the outcome."""
+    child = "child-aaa"
+    planner = _done_planner("", step_index=9)
+    planner["status"] = "CORTEX_STEP_STATUS_ERROR"
+    planner["error"] = {"userErrorMessage": "The request was cancelled: context canceled"}
+    monkeypatch.setattr(reader, "_is_cancelled_planner_error", lambda step: step is planner)
+    monkeypatch.setattr(reader, "_subagent_turn_step", lambda step, _parent: step)
+    monkeypatch.setattr(
+        reader, "get_trajectory_steps", lambda _p, _c: [_load("user_input"), planner]
+    )
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    if stop is not None:
+        lifetime = timedelta(seconds=-1 if stop == "expired" else 20)
+        bridge.mark_sub_agent_stop(
+            tmp_path, child, expires_at=(datetime.now(UTC) + lifetime).isoformat()
+        )
+    if stop == "confirmed":
+        bridge.confirm_sub_agent_stop(tmp_path, child)
+
+    client, _captured = _subagent_client()
+    async with client:
+        mirror = asyncio.create_task(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id=child,
+                client=client,
+                child_session_id="conv_child_a",
+                parent_bridge_dir=tmp_path,
+            )
+        )
+        if stop in ("confirmed-later", "failed-later"):
+            await asyncio.sleep(0.3)
+            assert sink.statuses() == ["running"], "the status did not wait for the Stop"
+            settle = (
+                bridge.confirm_sub_agent_stop
+                if stop == "confirmed-later"
+                else bridge.clear_sub_agent_stop
+            )
+            settle(tmp_path, child)
+        await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
+
+    last = [data for kind, data in sink.posts if kind == "external_session_status"][-1]
+    assert last["turn_outcome"] == "cancelled"
+    assert last.get("stopped_with_parent", False) is (stop in ("confirmed", "confirmed-later"))
+    assert bridge.read_sub_agent_stop(tmp_path, child) is None, "the mark outlived its sub-agent"

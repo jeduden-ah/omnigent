@@ -1599,3 +1599,78 @@ async def test_child_question_queues_and_wakes_without_completing_child(
             assert inbox.empty() and len(notices) == 1
         finally:
             release_resolver.set()
+
+
+@pytest.mark.parametrize(
+    ("status", "stopped_with_parent", "expects_wake"),
+    [
+        ("cancelled", True, False),
+        ("cancelled", False, True),
+        ("failed", True, True),
+        ("completed", True, False),
+    ],
+)
+def test_stranded_wake_rescue_leaves_a_stopped_parent_alone(
+    status: str, stopped_with_parent: bool, expects_wake: bool
+) -> None:
+    child = _wake_candidate(
+        "conv_native",
+        wrapper_label="antigravity-native-ui-subagent",
+        status=status,
+        completed_at=200.0,
+    )
+    child.stopped_with_parent = stopped_with_parent
+
+    picked = subagent_work.latest_wake_eligible_subagent_work([child])
+
+    assert picked is (child if expects_wake else None)
+
+
+@pytest.mark.asyncio
+async def test_a_sub_agent_stopped_with_its_parent_does_not_wake_it(
+    _clean_subagent_registry: None,
+) -> None:
+    """Its result waits in the inbox; one that ends on its own still wakes the parent."""
+    labels = {WRAPPER_LABEL_KEY: "antigravity-native-ui-subagent"}
+    child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
+    child_body["labels"] = labels
+    wakes: list[str] = []
+
+    class WakeClient(_SnapshotServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                wakes.append(kwargs["json"]["data"]["content"][0]["text"])
+            return await super().post(url, **kwargs)
+
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            if url.rstrip("/").endswith("conv_next"):
+                return self._Resp({**child_body, "id": "conv_next"})
+            return await super().get(url, **kwargs)
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=WakeClient(child_body),  # type: ignore[arg-type]
+    )
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_SESSION_ID] = inbox
+
+    async def end(client: httpx.AsyncClient, child_id: str, **data: Any) -> None:
+        response = await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {"status": "idle", "turn_outcome": "cancelled", **data},
+            },
+        )
+        assert response.status_code == 204, response.text
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    async with _runner_client(app) as client:
+        await end(client, CHILD_SESSION_ID, stopped_with_parent=True)
+        assert wakes == [], "Stop woke the parent"
+        assert inbox.qsize() == 1, "the person's next message must find the result"
+
+        await end(client, "conv_next")  # a sub-agent of the next turn, cancelled alone
+        assert len(wakes) == 1
+        assert inbox.qsize() == 2

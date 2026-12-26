@@ -541,6 +541,23 @@ def test_stop_reaches_a_running_agy(start_agy: StartAgy, listeners: tuple[str, .
     assert [c["cascadeId"] for c in agy.calls("CancelCascadeInvocation")] == [_CASCADE_ID]
 
 
+def test_stop_does_not_wait_for_another_sessions_agy(start_agy: StartAgy) -> None:
+    """A stop has a few seconds at most, and other sessions' agys may be busy."""
+    agy = start_agy(("HTTP",), running=True)
+    agy.bind()
+    start_agy(
+        ("HTTP",),
+        cascade_id=_OTHER_CASCADE_ID,
+        faults={"Heartbeat": {"delay": 5, "body": "{}"}},
+    )
+
+    stopped = interrupt.stop_running_agy_turn(
+        agy.bridge_dir, deadline=time.monotonic() + 1.5, idle_stop_confirmed=True
+    )
+
+    assert stopped == _CASCADE_ID
+
+
 @pytest.fixture
 def agy_pane_exists(monkeypatch: pytest.MonkeyPatch) -> None:
     """The runner's own agy launch is replaced: ``start_agy`` already started this session's."""

@@ -158,6 +158,10 @@ _IDLE_WATCHDOG_MARGIN_FRACTION = 0.25
 _TURN_READ_GRACE_S = 0.5
 _INTERRUPT_CONFIRM_TIMEOUT_S = 2.5
 _STOP_STATUS_READ_TIMEOUT_S = 0.5
+# Idle reads in a row after which agy starts no message queued behind a cancelled turn.
+# agy 1.5.25 and 1.6.1 start it 7 to 15 ms after the cancel.
+_STOP_IDLE_READS = 3
+_STOP_IDLE_READ_INTERVAL_S = 0.1
 _CANCEL_FENCE_TIMEOUT_S = _RPC_CALL_TIMEOUT_S + 1.0
 
 
@@ -527,10 +531,18 @@ class AntigravityNativeExecutor(Executor):
                     turn.typed_at is not None
                     and cancelled_input_at is not None
                     and cancelled_input_at < turn.typed_at
-                    # An older turn ended, and agy may have started the message right after.
-                    and stop(idle_stop_confirmed=True) is None
                 ):
-                    return None
+                    # That was an older turn. The message, which this stop is for, was typed
+                    # into it, or agy starts it after a moment in which it looks idle.
+                    idle_reads = 0
+                    while idle_reads < _STOP_IDLE_READS:
+                        if time.monotonic() >= deadline or turn.outcome.done():
+                            return None
+                        started = stop(idle_stop_confirmed=True)
+                        if started:
+                            break
+                        idle_reads = idle_reads + 1 if started == "" else 0
+                        time.sleep(_STOP_IDLE_READ_INTERVAL_S)
                 return stopped
         return stop(
             expected_cascade_id=turn.running_cascade_id,

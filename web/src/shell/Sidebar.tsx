@@ -180,6 +180,7 @@ import { useProjectOrder, useSaveProjectOrder } from "@/hooks/useProjectOrder";
 import { useIsMutating, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   PIN_WRITE_MUTATION_KEY,
+  effectivePinScope,
   pinProjectKey,
   pinScopeOf,
   type PinScope,
@@ -2486,7 +2487,9 @@ function ProjectFolder({
             ids: windowConversations
               .filter(
                 (c) =>
-                  isPinOrderUnit(c) && isSessionPinned(c, pinnedSet) && pinScopeOf(c) === "project",
+                  isPinOrderUnit(c) &&
+                  isSessionPinned(c, pinnedSet) &&
+                  effectivePinScope(c) === "project",
               )
               .map((c) => c.id),
             group: projectPinGroup(name),
@@ -2525,7 +2528,9 @@ function ProjectFolder({
         (c.archived === true) === archived &&
         (shared ||
           sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns)) &&
-        (archived || !isSessionPinned(c, pinnedSet) || (!shared && pinScopeOf(c) === "project")),
+        (archived ||
+          !isSessionPinned(c, pinnedSet) ||
+          (!shared && effectivePinScope(c) === "project")),
     );
     const isPinnedHere = (c: Conversation) => !archived && isSessionPinned(c, pinnedSet);
     const sorted = sortConversations(members, activeOverride, frozenSortKeys, sortBy, customOrder);
@@ -3703,7 +3708,7 @@ function ConversationList({
       const pinnedInProject =
         activeTab === "archived"
           ? []
-          : allPinned.filter((c) => pinScopeOf(c) === "project" && inFolder(c));
+          : allPinned.filter((c) => effectivePinScope(c) === "project" && inFolder(c));
       inProject.forEach((c) => filedIds.add(c.id));
       pinnedInProject.forEach((c) => filedIds.add(c.id));
       return {
@@ -4316,7 +4321,7 @@ function ConversationList({
           : (
               sections.projectGroups.find((g) => projectPinGroup(g.name) === pinGroup)
                 ?.conversations ?? []
-            ).filter((c) => isSessionPinned(c, pinnedSet) && pinScopeOf(c) === "project");
+            ).filter((c) => isSessionPinned(c, pinnedSet) && effectivePinScope(c) === "project");
       const pinScope: PinScope = pinGroup === "global" ? "global" : "project";
       if (action.kind === "reorder-pin") {
         const writes = pinOrderWrites(pinList, dragged.id, action.targetId, below);
@@ -8163,10 +8168,10 @@ function ConversationRowImpl({
       project: currentProject,
       // Only a global pin sits in the Pinned section; a project pin drags like
       // any session in its project (and can be dropped on Pinned to pin globally).
-      isPinned: isPinned && pinScopeOf(conversation) === "global",
+      isPinned: isPinned && effectivePinScope(conversation) === "global",
       pinGroup: !isPinned
         ? null
-        : pinScopeOf(conversation) === "project" && currentProject
+        : effectivePinScope(conversation) === "project" && currentProject
           ? projectPinGroup(currentProject)
           : "global",
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),

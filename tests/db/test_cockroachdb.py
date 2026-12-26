@@ -28,6 +28,7 @@ from omnigent.db.utils import (
     is_cockroachdb,
 )
 from tests._helpers.migrations import migration_connection
+from tests.db.test_migration_scheduled_tasks import _GIT_CREDENTIALS_BRANCH
 
 
 @pytest.mark.parametrize(
@@ -125,6 +126,8 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
 
     with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
+        # The opt-in is a branch of its own, so leaving it applied adds a third version row.
+        command.downgrade(config, _GIT_CREDENTIALS_BRANCH)
         command.downgrade(config, "086cb9e32408")
     assert _get_current_db_revision(engine) == ("086cb9e32408", "8e1a06fad781")
     _initialize_or_verify_schema(engine, db_uri)

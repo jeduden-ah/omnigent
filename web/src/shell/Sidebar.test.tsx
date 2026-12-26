@@ -7686,6 +7686,33 @@ describe("sidebar_grouping_ui release flag", () => {
     for (const run of SHARED_RUNS) expect(screen.getByText(run.id)).toBeInTheDocument();
   });
 
+  it("pins a session filed in someone else's project globally", () => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("viewer@example.com");
+    onTestFinished(() => viewer.mockRestore());
+    projectsMock.push("Omnigent Automation");
+    mockScopedConversations([
+      SHARED_RUNS[0]!,
+      conv("conv_pinned_run", "Claude Code", {
+        owner: ALICE,
+        project_id: "p_Alpha",
+        labels: { ...RUN_LABELS, "omnigent.pinned": "project:1" },
+      }),
+    ]);
+    renderGroupingSidebar();
+    selectSessionFilter("all");
+    fireEvent.click(screen.getByRole("button", { name: /^Omnigent Automation/ }));
+
+    // An earlier project pin shows where it counts, in Pinned.
+    const pinned = screen.getByText("Pinned").closest("section")!;
+    expect(within(pinned).getByText("conv_pinned_run")).toBeInTheDocument();
+    expect(within(automationFolder()).queryByText("conv_pinned_run")).toBeNull();
+
+    const row = within(automationFolder()).getByText("conv_shared_run").closest("li")!;
+    fireEvent.pointerDown(within(row).getByTestId("conversation-actions"), { button: 0 });
+    expect(screen.getByTestId("pin-conversation")).toHaveTextContent("Pin");
+    expect(screen.queryByTestId("pin-conversation-project")).toBeNull();
+  });
+
   it("names a shared run's own project in the automation folder when Project is shown", () => {
     localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["project"] }));
     projectsMock.push("Alpha", "Omnigent Automation");

@@ -67,6 +67,10 @@ REVIEW_SELECTION_LABEL_KEYS: tuple[str, ...] = (
 # mode Omnigent enforces, such as Pi's ``ask``, and never without one.
 _HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
+# Harnesses whose automatic mode never reviews Omnigent's tools: Genie's reviewer does not
+# see them, and the settings Omnigent gives Antigravity always allow them.
+_AUTOMATIC_WITHOUT_TOOL_REVIEW: frozenset[str] = frozenset({"genie", "antigravity-native"})
+
 INHERITED_APPROVAL_SKIPPING_MESSAGE = (
     "The agent's spec sets permission mode {mode!r}, which skips approval, and an automation "
     "cannot inherit it; set a mode in the agent spec that asks for approval or uses the auto "
@@ -472,9 +476,10 @@ def scheduled_task_review(
             return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
-    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
     automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
-    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (not automatic or harness == "genie"):
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (
+        not automatic or harness in _AUTOMATIC_WITHOUT_TOOL_REVIEW
+    ):
         return "ask"
     # Other adapters recognize flags by presence, without parsing conflicts or option values.
     if mode == "dontAsk" or (

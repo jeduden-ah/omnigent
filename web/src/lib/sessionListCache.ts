@@ -12,6 +12,7 @@
 import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-query";
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
+import { getCurrentUserId } from "@/lib/identity";
 import type { Session } from "@/lib/types";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 
@@ -62,19 +63,27 @@ export function rowPinValue(
   return row?.family?.pinned_at ?? row?.labels?.[PINNED_LABEL_KEY] ?? undefined;
 }
 
-/** The project a row's project pin counts against: the one it is filed in. */
-export function pinProjectKey(
-  row: Pick<Conversation, "labels" | "project_id"> | undefined,
-): string | undefined {
-  return row?.project_id ?? undefined;
+/** The row fields that decide which project, if any, can hold its pin. */
+export type PinProjectRow = Pick<
+  Conversation,
+  "labels" | "project_id" | "owner" | "permission_level"
+>;
+
+/**
+ * The project a row's project pin counts against: the one it is filed in, when the
+ * session is the viewer's. Someone else's project has no folder that shows the pin.
+ */
+export function pinProjectKey(row: PinProjectRow | undefined): string | undefined {
+  if (!row?.project_id || sessionVisibility(row, getCurrentUserId()) === "shared") return undefined;
+  return row.project_id;
 }
 
 /**
  * Where a row's pin actually shows: a project pin on a session that has left
- * its project shows (and counts) in the global Pinned section.
+ * its project, or isn't the viewer's, shows (and counts) in the global Pinned section.
  */
 export function effectivePinScope(
-  row: Pick<Conversation, "labels" | "family" | "project_id"> | undefined,
+  row: (PinProjectRow & Pick<Conversation, "family">) | undefined,
 ): PinScope {
   return pinScopeOf(row) === "project" && pinProjectKey(row) ? "project" : "global";
 }

@@ -17,10 +17,10 @@ from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from tests.server.helpers import create_test_session, start_session_stream_collector
 
 
-@pytest.mark.parametrize("persist, digit", [("session", "2"), ("always", "3")])
+@pytest.mark.parametrize("persist, choice", [("session", "session"), ("always", "persist")])
 @pytest.mark.parametrize("changed_command", [False, True])
 async def test_permission_consent_through_reader_and_server(
-    client: httpx.AsyncClient, persist: str, digit: str, changed_command: bool
+    client: httpx.AsyncClient, persist: str, choice: str, changed_command: bool
 ) -> None:
     """Only an unchanged retry may use the answer returned over the hook transport."""
     session = await create_test_session(client, "agy-consent-bridge")
@@ -104,7 +104,8 @@ async def test_permission_consent_through_reader_and_server(
             assert response.status_code == 202, response.text
         await asyncio.wait_for(task, timeout=5)
         assert delivered == ([{"permission": {"allow": False}}] if changed_command else [])
-        assert typed == [["4" if changed_command else digit, "Enter"]]
+        # The bridge presses the menu row with this label; agy's row numbers differ by release.
+        assert typed == [[f"agy-permission:{'reject' if changed_command else choice}"]]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

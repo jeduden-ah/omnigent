@@ -591,6 +591,25 @@ def _validate_session_approval_edit(
     return skips_approval
 
 
+def _live_permission_mode_labels(session: Conversation, mode: str) -> dict[str, str]:
+    """
+    The labels that record the permission mode a session's terminal is in.
+
+    :param session: The session, as stored.
+    :param mode: The mode the runner reported, e.g. ``"accept-edits"``.
+    :returns: The mode with a new revision, and a Factory role's mode on the role's own session.
+    """
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+
+    labels = {
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode,
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16),
+    }
+    if PROJECT_IDENTITY_LABEL_KEY in session.labels and session.parent_conversation_id is None:
+        labels[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
+    return labels
+
+
 async def _require_role_sessions_stay(
     factory: Any,
     project_store: ProjectStore | None,
@@ -6638,7 +6657,7 @@ def register_core_routes(
                     await asyncio.to_thread(
                         conversation_store.set_labels,
                         session_id,
-                        {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: _settled_on_refusal},
+                        _live_permission_mode_labels(updated, _settled_on_refusal),
                     )
                     _publish_permission_mode(session_id, _settled_on_refusal)
                     if antigravity_native:
@@ -6663,17 +6682,7 @@ def register_core_routes(
                 # No runner bound yet (sandbox still starting): no pane is
                 # running, and the spawn reads the mode pinned into launch args below.
                 _confirmed_permission_mode = requested_permission_mode
-            labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
-            if (
-                PROJECT_IDENTITY_LABEL_KEY in updated.labels
-                and updated.parent_conversation_id is None
-            ):
-                from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
-
-                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
-            labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
-                16
-            )
+            labels_to_set.update(_live_permission_mode_labels(updated, _confirmed_permission_mode))
             # The launcher restores the mode from terminal_launch_args, not the
             # label above, so pin the confirmed mode there too — otherwise a
             # relaunch reopens in the launch mode, which is Claude's default

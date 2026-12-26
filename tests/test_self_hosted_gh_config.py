@@ -477,6 +477,85 @@ def test_login_that_gh_renews_itself_is_not_copied(
     assert "ghr_once" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("active", "left"), [("plain", {"plain": {"oauth_token": "gho_plain"}}), ("renewed", None)]
+)
+def test_only_the_accounts_that_gh_renews_itself_are_left_out(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    active: str,
+    left: dict[str, Any] | None,
+) -> None:
+    accounts = {
+        "plain": {"oauth_token": "gho_plain"},
+        "renewed": {"refreshable_oauth_token": {"access_token": "a", "refresh_token": "ghr_once"}},
+    }
+    _write_users_gh(
+        opted_in_host, yaml.safe_dump({"two.example.com": {"user": active, "users": accounts}})
+    )
+    answers[_HOST] = _ALICE
+    assert h.configure_host_gh("http://srv", _HOST)
+    copied = _hosts(_session_gh_dir()).get("two.example.com")
+    assert copied == (left and {"user": active, "users": left})
+
+
+@pytest.mark.parametrize("answer", [_DISCONNECTED, _ALICE])
+def test_token_goes_when_sessions_can_no_longer_have_their_own_config(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+    answer: dict[str, Any],
+) -> None:
+    answers[_HOST] = _ALICE
+    assert h.configure_host_gh("http://srv", _HOST)
+    session_gh = _session_gh_dir()
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(h, "_link", fail)
+    answers[_HOST] = answer
+    assert not h.configure_host_gh("http://srv", _HOST)
+    assert not (session_gh / "hosts.yml").exists()
+
+
+def test_launch_during_a_refresh_does_not_break_the_sessions_config(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    users_gh = _write_users_gh(opted_in_host)
+    real_replace = os.replace
+    launched: list[Path] = []
+
+    def replace(source: Any, target: Any) -> None:
+        if not launched:  # the other thread gets in between our two steps
+            launched.append(Path())
+            launched[0] = _session_gh_dir()
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    session_gh = _session_gh_dir()
+    assert launched == [session_gh]
+    assert session_gh != users_gh
+    assert Path(os.readlink(session_gh / "config.yml")) == users_gh / "config.yml"
+    assert [path.name for path in session_gh.iterdir()] == ["config.yml"]
+
+
+def test_failed_relink_keeps_the_link_that_is_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = tmp_path / "config.yml"
+    link.symlink_to(tmp_path / "earlier")
+
+    def fail(*args: object) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="no"):
+        h._link(link, tmp_path / "now")
+    assert Path(os.readlink(link)) == tmp_path / "earlier"
+    assert list(tmp_path.iterdir()) == [link]
+
+
 def test_users_config_is_where_gh_looks_for_it_on_this_platform(
     opted_in_host: fixtures._SelfHostedHost,
     answers: dict[str, dict[str, Any] | None],

@@ -624,6 +624,7 @@ def test_uninstall_removes_the_gh_logins_of_every_data_directory_it_finds(
     write_daemon_record(record, base_dir=other)
     [warning] = _host_warnings(_uninstall(opted_in_host, "--yes", standalone=True))
     assert warning["path"].startswith(str(other))
+    assert f"delete {other}/run/gh" in warning["detail"]
     assert not left.exists()
     assert (unrelated / "hosts.yml").read_text() == "mine"
 
@@ -640,9 +641,11 @@ def test_uninstall_follows_no_link_to_a_gh_login(
     (other / linked).rename(moved)
     (other / linked).symlink_to(moved)
     _standalone_install(opted_in_host)
-    _uninstall(opted_in_host, "--yes", standalone=True)
+    actions = _uninstall(opted_in_host, "--yes", standalone=True)
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
     assert (left / "hosts.yml").read_text() == "ghu_left"
+    [skipped] = [action for action in actions if action["artifact"] == "gh_token"]
+    assert (skipped["path"], skipped["status"]) == (str(other / linked), "skipped")
 
 
 @pytest.mark.parametrize("spelling", ["data", "./data", "~/data"])

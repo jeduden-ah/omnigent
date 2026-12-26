@@ -43,6 +43,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import (
     _build_alembic_config,
     _get_current_db_revision,
+    _get_head_db_revision,
     _is_serialization_failure,
     clear_engine_cache,
     get_or_create_engine,
@@ -74,6 +75,8 @@ _OWNER_TEAM_PREVIOUS = "oe1a2b3c4d5f"
 _OWNER_TEAM_REVISION = "0bd57760efae"
 _POLICIES_PREVIOUS = "b06f7f99c355"
 _POLICIES_REVISION = "c41f7a92d5b6"
+# Alembic's target for taking back only c7e1a94d2b60, down to where it branched off.
+_GIT_CREDENTIALS_BRANCH = "c7e1a94d2b60@bf30d7cbda61"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -1800,11 +1803,16 @@ def _migrate_on_one_connection(engine: Engine, revision: str, *, downgrade: bool
     The timer-kind migration commits part way on CockroachDB, which a connection
     opened with ``engine.begin()`` refuses.
     """
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    uri = engine.url.render_as_string(hide_password=False)
+    config = _build_alembic_config(uri)
+    leaves_head = downgrade and _get_current_db_revision(engine) == _get_head_db_revision(uri)
     with engine.connect() as connection:
         if engine.dialect.name == "cockroachdb":
             _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
         config.attributes["connection"] = connection
+        if leaves_head:
+            # The opt-in is a branch of its own, so leaving it applied adds a second version row.
+            command.downgrade(config, _GIT_CREDENTIALS_BRANCH)
         (command.downgrade if downgrade else command.upgrade)(config, revision)
         connection.commit()
 

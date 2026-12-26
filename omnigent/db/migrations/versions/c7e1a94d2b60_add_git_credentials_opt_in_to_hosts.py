@@ -1,7 +1,7 @@
 """add git_credentials_opt_in to hosts
 
 Revision ID: c7e1a94d2b60
-Revises: 3fd1939f09ed
+Revises: bf30d7cbda61
 Create Date: 2026-12-25 12:00:00.000000
 
 Adds ``hosts.git_credentials_opt_in``: whether a self-hosted host declared, when
@@ -18,7 +18,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "c7e1a94d2b60"
-down_revision: str | None = "3fd1939f09ed"
+down_revision: str | None = "bf30d7cbda61"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

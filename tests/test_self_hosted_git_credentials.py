@@ -260,6 +260,8 @@ def test_helper_withholds_the_servers_encryption_key_from_the_databricks_cli(
     # The SDK takes a small file for the old CLI, which it does not use.
     cli.write_text(f'#!/bin/sh\nenv >> "{seen}"\nexit 1\n' + "#" * 1024 * 1024)
     cli.chmod(0o755)
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config))
     monkeypatch.setenv("PATH", f"{cli.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv(ENC_KEY_ENV_VAR, encode_key(KEY_BYTES))

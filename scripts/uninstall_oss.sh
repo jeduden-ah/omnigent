@@ -8,6 +8,7 @@ set -u
 MARKER_BEGIN="# >>> Omnigent installer >>>"
 MARKER_END="# <<< Omnigent installer <<<"
 TAB=$(printf '\t')
+GIT_HELPER_MODULE="omnigent.git_credential_github"
 TARGETS=""
 DRY_RUN=false
 YES=false
@@ -131,12 +132,15 @@ if [ "$DESTRUCTIVE_FLAG" != true ]; then
   DRY_RUN=true
 fi
 
+# The data directory as Omnigent spells it: absolute, without empty and "." parts.
 state_home() {
-  if [ -n "${OMNIGENT_DATA_DIR:-}" ]; then
-    printf '%s\n' "$OMNIGENT_DATA_DIR"
-  else
-    printf '%s/.omnigent\n' "$HOME"
-  fi
+  case "${OMNIGENT_DATA_DIR:-}" in
+    "") dir="$HOME/.omnigent" ;;
+    "~" | "~/"*) dir="$HOME${OMNIGENT_DATA_DIR#"~"}" ;;
+    /*) dir="$OMNIGENT_DATA_DIR" ;;
+    *) dir="$(pwd -P)/$OMNIGENT_DATA_DIR" ;;
+  esac
+  printf '%s/\n' "$dir" | sed -e 's#//*#/#g' -e ':dot' -e 's#/\./#/#' -e 't dot' -e 's#\(.\)/$#\1#'
 }
 
 is_pid_alive() {
@@ -489,10 +493,230 @@ PY
   fi
 }
 
+# Replace file $1, in one step, with what the function $3 prints for it and $4. It is
+# staged in $2, which must not exist yet, privately until it has the file's mode.
+replace_file() {
+  (umask 077 && set -C && : >"$2") 2>/dev/null || return 1
+  mode="$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null)"
+  if "$3" "$1" "$4" >"$2" && [ -n "$mode" ] && chmod "$mode" "$2" && mv -f "$2" "$1"; then
+    return 0
+  fi
+  rm -f "$2"
+  return 1
+}
+
+# Print file $1 without our helpers whose line ends with $2, or all of them if it is empty.
+print_without_helper() {
+  HELPER_END="$2" awk -v marker=" -m $GIT_HELPER_MODULE " '
+    function is_ours(text) {
+      if (text !~ /^[ \t]*helper[ \t]*=/ || !index(text, marker)) return 0
+      wanted = ENVIRON["HELPER_END"]
+      return substr(text, length(text) - length(wanted) + 1) == wanted
+    }
+    { line[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (!is_ours(line[i])) continue
+        drop[i] = 1
+        first = i
+        if (line[i - 1] ~ /^[ \t]*helper[ \t]*=[ \t]*$/) { first = i - 1; drop[first] = 1 }
+        next_line = i + 1
+        while (next_line <= NR && line[next_line] ~ /^[ \t]*$/) next_line++
+        if (line[first - 1] == "[credential \"https://github.com\"]" \
+            && (next_line > NR || line[next_line] ~ /^[ \t]*\[/)) drop[first - 1] = 1
+      }
+      for (i = 1; i <= NR; i++) if (!drop[i]) print line[i]
+    }
+  ' "$1"
+}
+
+# How the helper of data directory $1 ends in a git config file: quoted for sh, then for git.
+helper_end_for() {
+  case "$1" in
+    *[!A-Za-z0-9_@%+=:,./-]*) quoted="'$(printf '%s' "$1" | sed "s/'/'\"'\"'/g")'" ;;
+    *) quoted="$1" ;;
+  esac
+  printf ' --data-dir %s"\n' "$(printf '%s' "$quoted" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
+# Remove the credential helpers Omnigent wrote that end with $2, and nothing the user added.
+remove_git_credential_helper() {
+  path="$1"
+  if [ "$(print_without_helper "$path" "$2" 2>/dev/null)" = "$(cat "$path" 2>/dev/null)" ]; then
+    return 0
+  fi
+  HOST_WAS_OPTED_IN=true
+  if [ "$DRY_RUN" = true ]; then
+    record_action git_credential_helper "$path" remove reported "" "would remove the git credential helper"
+    return 0
+  fi
+  # git takes the same lock before it edits this file.
+  if replace_file "$path" "$path.lock" print_without_helper "$2"; then
+    record_action git_credential_helper "$path" remove done "" "removed the git credential helper"
+  else
+    record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $GIT_HELPER_MODULE by hand"
+  fi
+}
+
+# What to tell about link $1. Its target too, as a purge deletes the link. macOS before
+# 12.3 has no readlink -f, so the target can be one step only there.
+linked_gh_login() {
+  target="$(readlink -f "$1" 2>/dev/null || readlink "$1")"
+  printf 'is a symbolic link; delete the GitHub token of the sessions by hand in %s\n' "$target"
+}
+
+# Remove the GitHub logins the hosts of data directory $1 gave gh in their sessions. The
+# path can come from a git config, so follow no link and delete only what a host makes.
+remove_session_gh_logins() {
+  [ -d "$1/run/gh" ] || return 0
+  for path in "$1/run" "$1/run/gh"; do
+    [ -L "$path" ] || continue
+    record_action gh_token "$path" remove skipped "" "$(linked_gh_login "$path")"
+    return 0
+  done
+  for path in "$1"/run/gh/*; do
+    [ -d "$path" ] || continue
+    printf '%s\n' "${path##*/}" | grep -Eqx '[0-9a-f]{32}' || continue
+    if [ -L "$path" ]; then
+      record_action gh_token "$path" remove skipped "" "$(linked_gh_login "$path")"
+      continue
+    fi
+    HOST_WAS_OPTED_IN=true
+    if [ "$DRY_RUN" = true ]; then
+      record_action gh_token "$path" remove reported "" "would remove the GitHub token of the sessions"
+    elif rm -rf "$path"; then
+      record_action gh_token "$path" remove done "" "removed the GitHub token of the sessions"
+    else
+      record_action gh_token "$path" remove failed "" "could not delete the directory"
+    fi
+  done
+}
+
+# Print the data directory of each credential helper in file $1. Undoes the quoting that
+# helper_end_for describes.
+helper_data_dirs() {
+  awk -v marker=" -m $GIT_HELPER_MODULE " '
+    /^[ \t]*helper[ \t]*=/ && index($0, marker) && match($0, / --data-dir .*"$/) {
+      dir = substr($0, RSTART + 12, RLENGTH - 13)
+      gsub(/\\"/, "\"", dir); gsub(/\\\\/, "\\", dir)
+      if (dir ~ /^\047.*\047$/) dir = substr(dir, 2, length(dir) - 2)
+      gsub(/\047"\047"\047/, "\047", dir)
+      if (dir ~ /^\//) print dir
+    }
+  ' "$1"
+}
+
+# The file `git config --global` writes, as Omnigent resolves it.
+global_git_config() {
+  if [ "${GIT_CONFIG_GLOBAL+set}" = set ]; then
+    printf '%s\n' "$GIT_CONFIG_GLOBAL"
+  elif [ ! -e "$HOME/.gitconfig" ] && [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" ]; then
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/git/config"
+  else
+    printf '%s\n' "$HOME/.gitconfig"
+  fi
+}
+
+resolve_link() {
+  if [ -L "$1" ]; then readlink -f "$1"; else printf '%s\n' "$1"; fi
+}
+
+# Print the path of each git config with a recorded credential helper.
+recorded_git_configs() {
+  if [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ]; then
+    awk -F "$TAB" '
+      $1 == "external_config" && $4 == "git_credential_helper" { print $2 }
+    ' "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST"
+    return 0
+  fi
+  # Run without the CLI: read the ledgers, which hold one sorted JSON key per line.
+  for ledger in "$(state_home)/install_ledger.json" "$(state_home)/install_ledger.backfill.json"; do
+    [ -f "$ledger" ] || continue
+    awk '
+      function value(line) {
+        sub(/^[^:]*:[ ]*"?/, "", line); sub(/"?,?$/, "", line)
+        gsub(/\\"/, "\"", line); gsub(/\\\\/, "\\", line)
+        return line
+      }
+      /^ *"format":/ { format = value($0) }
+      /^ *"path":/ {
+        if (format == "git_credential_helper") print value($0)
+        format = ""
+      }
+    ' "$ledger"
+  done
+}
+
+# Remove what gives git and gh the owner's GitHub token. No gate: without Omnigent the
+# helper only breaks git, and the token would stay usable.
+cleanup_github_credentials() {
+  HOST_WAS_OPTED_IN=false
+  data_dir="$(state_home)"
+  helper_end=""
+  if ! has_target cli; then # only this data directory goes, so other hosts keep their helper
+    helper_end="$(helper_end_for "$data_dir")"
+  fi
+  git_configs="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  data_dirs="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  printf '%s\n' "$data_dir" >"$data_dirs"
+  recorded_git_configs >"$git_configs"
+  if [ -s "$git_configs" ]; then
+    HOST_WAS_OPTED_IN=true
+  fi
+  # The usual place too, in case a host could not record it.
+  resolve_link "$(global_git_config)" >>"$git_configs"
+  sort -u -o "$git_configs" "$git_configs"
+  while IFS= read -r path; do
+    [ -f "$path" ] || continue
+    if [ -r "$path" ]; then
+      [ -n "$helper_end" ] || helper_data_dirs "$path" >>"$data_dirs"
+      remove_git_credential_helper "$path" "$helper_end"
+    else
+      record_action git_credential_helper "$path" remove skipped "" "cannot read the file"
+    fi
+  done <"$git_configs"
+  sort -u -o "$data_dirs" "$data_dirs"
+  while IFS= read -r path; do
+    remove_session_gh_logins "$path"
+  done <"$data_dirs"
+  if [ "$HOST_WAS_OPTED_IN" = true ]; then
+    while IFS= read -r path; do
+      warn_about_running_hosts "$path"
+    done <"$data_dirs"
+  fi
+  rm -f "$git_configs" "$data_dirs"
+}
+
+# Only a warning: the pid in a record can belong to another process by now.
+warn_about_running_hosts() {
+  for record in "$1"/daemons/*.json; do
+    [ -f "$record" ] || continue
+    pid="$(awk -F '[:,]' '/^ *"pid":/ { print $2 + 0; exit }' "$record" 2>/dev/null)"
+    if [ "${pid:-0}" -gt 0 ] && is_pid_alive "$pid"; then
+      record_action host "$record" stop reported "" "pid $pid may be an Omnigent host that is still running and would write the GitHub token back; stop it, run the uninstall again and delete $1/run/gh"
+    fi
+  done
+}
+
+# Only a report: without the ledger, whose service this is cannot be told for sure.
+report_remaining_host_service() {
+  unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omnigent-host.service"
+  if [ -f "$unit" ]; then
+    record_action launch_agent "$unit" unload reported "" "a host service is still installed; to remove it, run: systemctl --user disable --now omnigent-host.service; rm '$unit'"
+  fi
+  unit="$HOME/Library/LaunchAgents/ai.omnigent.host.plist"
+  if [ -f "$unit" ]; then
+    record_action launch_agent "$unit" unload reported "" "a host service is still installed; to remove it, run: launchctl bootout gui/$(id -u)/ai.omnigent.host; rm '$unit'"
+  fi
+}
+
 cleanup_external_configs() {
   [ -n "${OMNIGENT_UNINSTALL_LEDGER_MANIFEST:-}" ] && [ -f "$OMNIGENT_UNINSTALL_LEDGER_MANIFEST" ] || return 0
   while IFS="$TAB" read -r artifact path marker format expected_sha source confidence rest; do
     [ "$artifact" = external_config ] || continue
+    case "$format" in
+      git_credential_helper) continue ;; # see cleanup_github_credentials
+    esac
     if [ "$MODIFY_EXTERNAL_CONFIG" != true ]; then
       record_action external_config "$path" remove skipped "--modify-external-config" "gate not provided"
       continue
@@ -718,6 +942,10 @@ if has_target cli; then
   fi
   cleanup_external_configs
 fi
+if has_target cli || { has_target state && [ "$PURGE" = true ]; }; then
+  # Before the state goes, because the ledger in it says which files to look at.
+  cleanup_github_credentials
+fi
 if has_target state; then
   if [ "$PURGE" = true ]; then
     purge_state
@@ -731,6 +959,9 @@ fi
 report_shared_deps
 if has_target cli; then
   uninstall_wheel
+  if [ "$DRY_RUN" = false ]; then # which leaves a recorded service in place too
+    report_remaining_host_service
+  fi
 fi
 
 if [ "$JSON" = true ]; then

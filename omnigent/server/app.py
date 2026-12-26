@@ -5793,7 +5793,7 @@ def create_app(
         from omnigent.server.routes.host_credentials import create_host_credentials_router
 
         app.include_router(
-            create_host_credentials_router(host_store),
+            create_host_credentials_router(host_store, auth_provider),
             prefix="/v1",
             tags=["hosts"],
         )

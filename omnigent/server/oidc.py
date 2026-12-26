@@ -92,6 +92,10 @@ def derive_code_challenge(code_verifier: str) -> str:
 # ── Session cookie helpers ───────────────────────────────────────
 
 
+# Present only on a bearer minted for a runner, never on a person's own login.
+RUNNER_TOKEN_CLAIM = "runner"
+
+
 def mint_session_token(
     user_id: str,
     cookie_secret: bytes,
@@ -100,6 +104,7 @@ def mint_session_token(
     *,
     account_generation: str | None = None,
     cli_login_ticket: str | None = None,
+    for_runner: bool = False,
 ) -> str:
     """
     Mint a signed session JWT with a second-granularity lifetime.
@@ -118,6 +123,8 @@ def mint_session_token(
         ``"accounts"``. Stored as an informational claim.
     :param cli_login_ticket: Ticket authenticated by the browser callback,
         never included in runner, refresh, or CLI-issued credentials.
+    :param for_runner: Mark the token as handed to a runner. It keeps the owner's
+        authority, but routes that need the owner's own login can refuse it.
     :returns: An HS256-signed JWT string.
     """
     now = int(time.time())
@@ -131,6 +138,8 @@ def mint_session_token(
         payload["account_generation"] = account_generation
     if cli_login_ticket is not None:
         payload["cli_login_ticket"] = cli_login_ticket
+    if for_runner:
+        payload[RUNNER_TOKEN_CLAIM] = True
     return jwt.encode(payload, cookie_secret, algorithm="HS256")
 
 

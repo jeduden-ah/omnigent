@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import sys
@@ -641,6 +642,15 @@ def _stub_untracked_cache_start(
     if "untracked_cache_start" in request.fixturenames:
         return
     monkeypatch.setattr(GitFilesystemRegistry, "start", lambda self: None)
+
+
+@pytest.fixture(autouse=True)
+def _restore_omnigent_log_level() -> Generator[None, None, None]:
+    """Undo the level that starting a real host sets, which hides later tests' debug logs."""
+    logger = logging.getLogger("omnigent")
+    level = logger.level
+    yield
+    logger.setLevel(level)
 
 
 @pytest.fixture(autouse=True)

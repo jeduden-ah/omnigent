@@ -4001,6 +4001,7 @@ def _build_host_daemon_env(
         HOST_NAME_ENV_VAR,
         HOST_TOKEN_ENV_VAR,
     )
+    from omnigent.host.identity_env import HOST_GIT_CREDENTIALS_ENV_VAR
     from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
 
     forwarded_names = {
@@ -4056,6 +4057,7 @@ def _build_host_daemon_env(
             if key in _RUNNER_ENV_ALLOWLIST
             or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
             or key in identity_env_vars
+            or key == HOST_GIT_CREDENTIALS_ENV_VAR
             or key in forwarded_names
             or key.startswith(daemon_env_prefixes)
         }
@@ -5883,7 +5885,7 @@ def uninstall(
     assume_inferred: bool,
 ) -> None:
     """Uninstall Omnigent from this machine."""
-    from omnigent.install_ledger import resolve_uninstall_ledger
+    from omnigent.install_ledger import resolve_uninstall_ledger, state_dir
 
     ledger = resolve_uninstall_ledger()
     destructive_flag = any(
@@ -5938,6 +5940,7 @@ def uninstall(
     from omnigent.runner.identity import strip_server_secrets
 
     env = strip_server_secrets(os.environ)
+    env["OMNIGENT_DATA_DIR"] = str(state_dir().absolute())
     env["OMNIGENT_UNINSTALL_LEDGER_SOURCE"] = ledger.ledger_source
     manifest = _write_uninstall_manifest(ledger)
     env["OMNIGENT_UNINSTALL_LEDGER_MANIFEST"] = str(manifest)

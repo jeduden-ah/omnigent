@@ -1071,6 +1071,11 @@ def _build_runner_env(
     # Runners start in the session workspace, so resolve a relative override here.
     if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
         env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
+    if host_id:
+        from omnigent.git_credential_github import session_gh_config_dir
+
+        if gh_config_dir := session_gh_config_dir(server_url, host_id):
+            env["GH_CONFIG_DIR"] = gh_config_dir
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
@@ -5918,6 +5923,8 @@ class HostProcess:
         self._start_capability_discovery()
         if self._capability_init_task is not None:
             await asyncio.shield(self._capability_init_task)
+        from omnigent.git_credential_github import self_hosted_opt_in, start_self_hosted_setup
+
         _tel_opt_out = False
         try:
             from omnigent.telemetry.client import is_disabled as _tel_disabled
@@ -5949,12 +5956,14 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            git_credentials_opt_in=self_hosted_opt_in(),
         )
         try:
             encoded_hello = self._encode_frame(hello)
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
         await self._send_text(ws, encoded_hello)
+        start_self_hosted_setup(self._server_url, self._identity.host_id)
         # A completed failed boot probe gets another best-effort chance only
         # after registration reaches the server. Keeping this out of the outer
         # connection-attempt loop avoids repeatedly spawning native probes while
@@ -6690,8 +6699,7 @@ def _serve_host_until_exit(
 
     # Executor-agnostic GitHub setup: point git at the server's credential
     # broker and attribute commits to the owner. Best-effort; the host runs in
-    # every executor and holds the launch token, so no launcher needs to inject
-    # anything GitHub-specific.
+    # every executor and can authenticate, so no launcher injects anything.
     from omnigent.git_credential_github import (
         configure_host_gh,
         configure_host_git,
@@ -6703,9 +6711,10 @@ def _serve_host_until_exit(
     # materialize the owner's brokered token into gh's hosts.yml, then keep it
     # fresh: git re-fetches per op via the broker, but gh reads a static
     # hosts.yml, so a background thread re-writes it before the GitHub token
-    # expires (~8h). All three are no-ops outside a managed sandbox; the refresher
-    # runs regardless of the startup write (its ticks re-fetch, so a transient
-    # broker blip at startup can't strand a connected owner for the whole session).
+    # expires (~8h). All three are no-ops on a self-hosted host without the
+    # OMNIGENT_HOST_GIT_CREDENTIALS opt-in; the refresher runs regardless of the
+    # startup write (its ticks re-fetch, so a transient broker blip at startup
+    # can't strand a connected owner for the whole session).
     configure_host_gh(server_url, identity.host_id)
     start_host_gh_refresh(server_url, identity.host_id)
 

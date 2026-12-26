@@ -31,7 +31,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
@@ -51,6 +51,7 @@ from omnigent.server.passwords import (
     needs_rehash,
     verify_password,
 )
+from omnigent.server.routes._auth_helpers import refuse_runner_token
 from omnigent.stores.permission_store import PermissionStore
 
 if TYPE_CHECKING:
@@ -266,6 +267,7 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
+    own_login_only = [Depends(refuse_runner_token(auth_provider))]
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -423,7 +425,7 @@ def create_accounts_auth_router(
 
     # ── Invite + register (admin-issued, self-serve) ──────────────
 
-    @router.post("/invite")
+    @router.post("/invite", dependencies=own_login_only)
     async def invite(request: Request, body: InviteRequest) -> Response:
         """Mint a single-use invite URL (admin only)."""
         admin_id = auth_provider.get_user_id(request)
@@ -644,7 +646,7 @@ def create_accounts_auth_router(
 
     # ── Magic link (CLI → web UI handoff) ─────────────────────────
 
-    @router.post("/magic")
+    @router.post("/magic", dependencies=own_login_only)
     async def magic_mint(request: Request) -> Response:
         """Mint a short-TTL magic-login token for the current user.
 
@@ -800,7 +802,7 @@ def create_accounts_auth_router(
         auth_provider.revoke_user_sessions(user_id)
         return Response(status_code=204)
 
-    @router.post("/users/{user_id}/reset")
+    @router.post("/users/{user_id}/reset", dependencies=own_login_only)
     async def reset_user_password(request: Request, user_id: str) -> Response:
         """Admin-initiated password reset.
 
@@ -838,7 +840,7 @@ def create_accounts_auth_router(
             _reissue_session_cookie(resp, admin_id, generation)
         return resp
 
-    @router.post("/users/me/password")
+    @router.post("/users/me/password", dependencies=own_login_only)
     async def change_own_password(request: Request, body: ChangePasswordRequest) -> Response:
         """Self-serve password change (requires old password).
 

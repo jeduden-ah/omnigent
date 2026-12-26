@@ -34,6 +34,9 @@ class ConnectionProvider:
         managed-sandbox launcher whose ``owner_credential_provider`` is this
         provider (e.g. Databricks Sandboxes created and driven as their owner).
         ``None`` when the provider cannot back an owner identity.
+    :param self_hosted: Whether an opted-in self-hosted host may fetch the
+        credential with its owner's login. Its ``store.get(user_id)`` must return
+        ``None`` only for an owner who has not linked the provider.
     """
 
     name: str
@@ -41,6 +44,7 @@ class ConnectionProvider:
     router_factory: Callable[..., Any]
     credential_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
     owner_identity_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
+    self_hosted: bool = False
 
 
 def connection_providers() -> list[ConnectionProvider]:
@@ -71,6 +75,7 @@ def connection_providers() -> list[ConnectionProvider]:
             client_factory=GitHubAppClient,
             router_factory=create_connections_github_router,
             credential_resolver=resolve_github_credential,
+            self_hosted=True,
         ),
         ConnectionProvider(
             name="databricks",

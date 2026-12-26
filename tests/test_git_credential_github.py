@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import io
+import json
+import os
+import shutil
+import subprocess
 import sys
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Literal
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import yaml
 
 import omnigent.git_credential_github as h
+from omnigent.cli_auth import store_token
+from omnigent.host import connect as host_connect
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+from tests._helpers.polling import poll_until
 
 
 @pytest.fixture(autouse=True)
@@ -410,3 +425,528 @@ def test_start_host_gh_refresh_rewrites_hosts_on_tick(
     assert t is not None
     assert refreshed.wait(timeout=5), "refresher never re-materialized hosts.yml"
     assert calls == [("http://srv", "host1")]
+
+
+_OPT_IN_ENV_VAR = "OMNIGENT_HOST_GIT_CREDENTIALS"
+_SELF_HOSTED_ID = "11111111111111111111111111111111"
+_HELPER_KEY = "credential.https://github.com.helper"
+
+
+@dataclass
+class _SelfHostedHost:
+    """A self-hosted host with its own home, signed in to a loopback credential server.
+
+    The server answers only the current login, so a helper that remembered an
+    earlier one is refused.
+    """
+
+    home: Path
+    url: str = ""
+    login: str = ""
+    github_token: str = "ghu_first"
+    requests: list[str] = field(default_factory=list)
+    refresh_now: threading.Event = field(default_factory=threading.Event)
+    connected: bool = True
+    # Replaces every answer while set; "stall" holds requests until the test ends.
+    outage: tuple[int, dict[str, str]] | Literal["stall"] | None = None
+
+    @property
+    def gitconfig(self) -> Path:
+        return self.home / "gitconfig"
+
+    @property
+    def gh_hosts(self) -> Path:
+        return self.home / "gh" / "hosts.yml"
+
+    def sign_in(self, login: str) -> None:
+        self.login = login
+        store_token(self.url, login, "alice@example.com", time.time() + 3600)
+
+    def start(self) -> None:
+        host_connect.run_host_process(self.url, self.home / "config" / "config.yaml")
+
+    @property
+    def session_gh_hosts(self) -> Path:
+        """gh's hosts.yml for the sessions of this host. ``gh_hosts`` is the user's own."""
+        gh_dirs = list((self.home / "data" / "run" / "gh").glob("*"))
+        assert len(gh_dirs) == 1, gh_dirs
+        return gh_dirs[0] / "hosts.yml"
+
+    def gh_token(self) -> str | None:
+        return yaml.safe_load(self.session_gh_hosts.read_text())["github.com"]["oauth_token"]
+
+    def git(
+        self, *args: str, stdin: str = "", cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            input=stdin,
+            cwd=cwd or self.home,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+
+    def git_credential(self, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        return self.git("credential", "fill", stdin="protocol=https\nhost=github.com\n\n", cwd=cwd)
+
+    def git_password(self) -> str | None:
+        """The password git ends up with for https://github.com."""
+        for line in self.git_credential().stdout.splitlines():
+            if line.startswith("password="):
+                return line.removeprefix("password=")
+        return None
+
+    def global_config(self) -> list[str]:
+        return self.git("config", "--global", "--list").stdout.splitlines()
+
+    def run_installed_helper(self, request: str) -> str:
+        """Run the helper as git does, but with a request git's URL scoping would withhold."""
+        helper = self.git("config", "--global", "--get-all", _HELPER_KEY).stdout.strip()
+        assert helper.startswith("!"), "no credential helper installed for https://github.com"
+        return subprocess.run(
+            ["sh", "-c", f"{helper[1:]} get"],
+            input=request,
+            cwd=self.home,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        ).stdout
+
+
+@pytest.fixture
+def self_hosted_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_SelfHostedHost]:
+    host = _SelfHostedHost(tmp_path)
+    test_ended = threading.Event()
+
+    class CredentialServer(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            host.requests.append(self.path)
+            allowed = (
+                self.path == f"/v1/hosts/{_SELF_HOSTED_ID}/credentials/github"
+                and self.headers.get("Authorization") == f"Bearer {host.login}"
+            )
+            body = {
+                "connected": True,
+                "owner": "alice@example.com",
+                "login": "alice",
+                "username": "x-access-token",
+                "token": host.github_token,
+            }
+            if host.outage == "stall":
+                test_ended.wait()
+                return
+            if host.outage is not None:
+                status, answer = host.outage
+            elif not allowed:
+                status, answer = 401, {"detail": "no"}
+            else:
+                status, answer = 200, body if host.connected else {"connected": False}
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(answer).encode())
+
+    for name in (
+        "IS_SANDBOX",
+        HOST_TOKEN_ENV_VAR,
+        _OPT_IN_ENV_VAR,
+        h._GH_REFRESH_INTERVAL_ENV_VAR,
+        "OMNIGENT_RUNNER_DELEGATED_AUTH",
+        "OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN",
+        "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN",
+        "OMNIGENT_PROXY_BEARER_FILE",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+        "GH_CONFIG_DIR": str(host.gh_hosts.parent),
+        "GIT_CONFIG_GLOBAL": str(host.gitconfig),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "OMNIGENT_DATA_DIR": str(tmp_path / "data"),
+        "OMNIGENT_CONFIG_HOME": str(tmp_path / "config"),
+        "OMNIGENT_HOST_ID": _SELF_HOSTED_ID,
+        "OMNIGENT_HOST_NAME": "workstation",
+        "NO_PROXY": "127.0.0.1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(host_connect.HostProcess, "run", AsyncMock())
+
+    # The refresher's first wait ends on demand; later ones park its daemon thread.
+    waits = iter([host.refresh_now])
+
+    def wait(_seconds: float) -> None:
+        next(waits, threading.Event()).wait()
+
+    monkeypatch.setattr(h, "time", SimpleNamespace(**{**vars(time), "sleep": wait}))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host.url = f"http://127.0.0.1:{server.server_port}"
+    host.sign_in("login-first")
+    try:
+        yield host
+    finally:
+        test_ended.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_opted_in_self_hosted_startup_gives_git_the_owner_token(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    filled = self_hosted_host.git_credential().stdout.splitlines()
+    assert "username=x-access-token" in filled
+    assert "password=ghu_first" in filled
+
+
+def test_opted_in_self_hosted_startup_signs_gh_in_and_keeps_it_fresh(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    assert self_hosted_host.gh_token() == "ghu_first"
+    self_hosted_host.github_token = "ghu_second"
+    self_hosted_host.refresh_now.set()
+    poll_until(lambda: self_hosted_host.gh_token() == "ghu_second", timeout_s=15, interval_s=0.05)
+
+
+@pytest.mark.parametrize("opt_in", [None, "", "0", "true", "yes", "11", "1 "])
+def test_self_hosted_startup_without_exact_opt_in_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost, opt_in: str | None
+) -> None:
+    if opt_in is not None:
+        monkeypatch.setenv(_OPT_IN_ENV_VAR, opt_in)
+    gitconfig = '[user]\n\tname = Someone\n[credential "https://github.com"]\n\thelper = store\n'
+    gh_hosts = "github.com:\n    oauth_token: personal\n    user: someone\n"
+    self_hosted_host.gitconfig.write_text(gitconfig)
+    self_hosted_host.gh_hosts.parent.mkdir()
+    self_hosted_host.gh_hosts.write_text(gh_hosts)
+
+    self_hosted_host.start()
+
+    assert self_hosted_host.gitconfig.read_text() == gitconfig
+    assert self_hosted_host.gh_hosts.read_text() == gh_hosts
+    assert self_hosted_host.requests == []
+    assert h.start_host_gh_refresh(self_hosted_host.url, _SELF_HOSTED_ID) is None
+
+
+def test_self_hosted_helper_uses_the_login_current_when_git_calls_it(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    self_hosted_host.sign_in("login-renewed")
+    self_hosted_host.github_token = "ghu_second"
+    assert "password=ghu_second" in self_hosted_host.git_credential().stdout.splitlines()
+
+
+def test_self_hosted_helper_keeps_tokens_out_of_git_config_and_argv(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    # GIT_TRACE prints the command line git runs for the helper.
+    monkeypatch.setenv("GIT_TRACE", "1")
+    filled = self_hosted_host.git_credential()
+    assert "password=ghu_first" in filled.stdout.splitlines()
+    assert _SELF_HOSTED_ID in filled.stderr
+    for secret in ("login-first", "ghu_first"):
+        assert secret not in self_hosted_host.gitconfig.read_text()
+        assert secret not in filled.stderr
+
+
+def test_self_hosted_helper_answers_only_https_github_com(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    answer = self_hosted_host.run_installed_helper("protocol=https\nhost=github.com\n\n")
+    assert "password=ghu_first" in answer.splitlines()
+    asked = len(self_hosted_host.requests)
+    for request in (
+        "protocol=http\nhost=github.com\n\n",
+        "protocol=https\nhost=gitlab.com\n\n",
+        "protocol=https\nhost=github.com.example.com\n\n",
+        "protocol=https\n\n",
+    ):
+        assert self_hosted_host.run_installed_helper(request) == ""
+    assert len(self_hosted_host.requests) == asked  # declined before asking the server
+
+
+_PERSONAL_HELPER = "!f() { echo username=someone; echo password=personal; }; f"
+
+
+@pytest.mark.parametrize(
+    "own_helpers",
+    [[], [_PERSONAL_HELPER], ["", _PERSONAL_HELPER]],
+    ids=["none", "helper", "reset-then-helper"],
+)
+def test_self_hosted_disconnect_restores_the_git_config_the_user_had(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost, own_helpers: list[str]
+) -> None:
+    # `gh auth setup-git` writes the reset-then-helper shape.
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.git("config", "--global", "user.name", "Someone")
+    self_hosted_host.git("config", "--global", "user.email", "someone@example.com")
+    for helper in own_helpers:
+        self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, helper)
+    before = self_hosted_host.global_config()
+
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    assert self_hosted_host.global_config() == before
+    assert self_hosted_host.git_password() == ("personal" if own_helpers else None)
+
+
+def test_self_hosted_startup_keeps_an_existing_git_identity(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.git("config", "--global", "user.name", "Someone")
+    self_hosted_host.git("config", "--global", "user.email", "someone@example.com")
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    config = self_hosted_host.global_config()
+    assert [line for line in config if line.startswith("user.")] == [
+        "user.name=Someone",
+        "user.email=someone@example.com",
+    ]
+
+
+def test_self_hosted_startup_sets_the_git_identity_when_unset(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    config = self_hosted_host.global_config()
+    assert "user.name=alice" in config
+    assert "user.email=alice@example.com" in config
+
+
+@pytest.mark.parametrize("planted_in", ["cwd", "PYTHONPATH", "PATH"])
+def test_self_hosted_helper_runs_no_code_from_the_session_environment(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost, planted_in: str
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+
+    checkout = self_hosted_host.home / "checkout"
+    planted = checkout if planted_in == "cwd" else self_hosted_host.home / "planted"
+    marker = self_hosted_host.home / "planted-code-ran"
+    (planted / "omnigent").mkdir(parents=True)
+    (planted / "omnigent" / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    for name in ("python", "python3"):
+        (planted / name).write_text(f"#!/bin/sh\n: > '{marker}'\nexit 1\n")
+        (planted / name).chmod(0o755)
+    self_hosted_host.git("init", str(checkout))
+    if planted_in != "cwd":
+        monkeypatch.setenv(planted_in, str(planted), prepend=os.pathsep)
+
+    filled = self_hosted_host.git_credential(cwd=checkout)
+    assert not marker.exists()
+    assert "password=ghu_first" in filled.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "outage",
+    ["stall", (500, {"detail": "boom"}), (404, {"detail": "host not found"})],
+    ids=["timeout", "server-error", "host-not-found"],
+)
+def test_self_hosted_restart_during_an_outage_keeps_the_helper(
+    monkeypatch: pytest.MonkeyPatch,
+    self_hosted_host: _SelfHostedHost,
+    outage: tuple[int, dict[str, str]] | Literal["stall"],
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, _PERSONAL_HELPER)
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    installed = self_hosted_host.global_config()
+
+    monkeypatch.setattr(h, "_TIMEOUT_S", 1.0)
+    self_hosted_host.outage = outage
+    asked = len(self_hosted_host.requests)
+    self_hosted_host.start()
+    assert len(self_hosted_host.requests) > asked
+    assert self_hosted_host.global_config() == installed
+
+    self_hosted_host.outage = None
+    assert self_hosted_host.git_password() == "ghu_first"
+
+
+def test_managed_sandbox_git_config_is_taken_over_and_cleared_whole(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    # A managed sandbox is disposable: no user config to keep, unlike a self-hosted host.
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    answer = {"connected": True, "owner": "alice@example.com", "login": "alice", "token": "T"}
+    monkeypatch.setattr(h, "_fetch", lambda *a, **k: answer)
+    self_hosted_host.git("config", "--global", "user.name", "Someone")
+    self_hosted_host.git("config", "--global", "user.email", "someone@example.com")
+    self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, _PERSONAL_HELPER)
+
+    h.configure_host_git("http://srv", "host1")
+    identity = ["user.name=alice", "user.email=alice@example.com"]
+    assert self_hosted_host.global_config() == [
+        *identity,
+        f"{_HELPER_KEY}=",
+        f"{_HELPER_KEY}=!python3 -m omnigent.git_credential_github "
+        "--server http://srv --host-id host1 --host-token launch-tok",
+    ]
+
+    answer["connected"] = False
+    h.configure_host_git("http://srv", "host1")
+    assert self_hosted_host.global_config() == identity
+
+
+def test_self_hosted_startup_never_leaves_the_users_helper_out_of_git_config(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    """A host killed after any one git command still leaves the user's helper in place."""
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, _PERSONAL_HELPER)
+    wrapper_dir = self_hosted_host.home / "wrapper"
+    snapshots = self_hosted_host.home / "snapshots"
+    wrapper_dir.mkdir()
+    snapshots.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        f'#!/bin/sh\n"{shutil.which("git")}" "$@"\nstatus=$?\n'
+        f"cp '{self_hosted_host.gitconfig}' \"$(mktemp '{snapshots}/XXXXXX')\"\nexit $status\n"
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(wrapper_dir), prepend=os.pathsep)
+
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "personal"
+
+    taken = list(snapshots.iterdir())
+    assert taken
+    for snapshot in taken:
+        helpers = self_hosted_host.git(
+            "config", "--file", str(snapshot), "--get-all", _HELPER_KEY
+        ).stdout.splitlines()
+        assert _PERSONAL_HELPER in helpers
+
+
+@pytest.mark.parametrize("obstacle", ["replace-fails", "locked"])
+def test_self_hosted_startup_survives_a_git_config_it_cannot_write(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost, obstacle: str
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    gitconfig = self_hosted_host.gitconfig
+    lock = gitconfig.with_name("gitconfig.lock")  # the lock file git itself uses
+    original = (
+        "[user]\n\tname = Someone\n\temail = someone@example.com\n"
+        '[credential "https://github.com"]\n\thelper = store\n'
+    )
+    gitconfig.write_text(original)
+    real_replace = os.replace
+
+    def replace(source: str | Path, target: str | Path) -> None:
+        if Path(target) == gitconfig:
+            raise OSError("disk full")
+        real_replace(source, target)
+
+    with monkeypatch.context() as patched:
+        if obstacle == "locked":
+            lock.write_text("someone else's edit")
+        else:
+            patched.setattr(os, "replace", replace)
+        self_hosted_host.start()
+    assert gitconfig.read_text() == original
+    assert lock.exists() == (obstacle == "locked")
+
+    lock.unlink(missing_ok=True)
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+
+
+def test_self_hosted_edits_leave_the_rest_of_the_git_config_byte_for_byte(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    # A dotfiles checkout, with a later section that clears every earlier helper.
+    dotfile = self_hosted_host.home / "dotfiles" / "gitconfig"
+    dotfile.parent.mkdir()
+    original = (
+        "# mine\n[user]\n\tname = Someone ; me\n\temail = someone@example.com\n"
+        '[credential "https://github.com"]\n\thelper = store # keep\n'
+        "[credential]\n\thelper =\n\thelper = cache\n"
+    )
+    dotfile.write_text(original)
+    dotfile.chmod(0o600)
+    self_hosted_host.gitconfig.symlink_to(dotfile)
+
+    self_hosted_host.start()
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    assert self_hosted_host.gitconfig.is_symlink()
+    assert dotfile.stat().st_mode & 0o777 == 0o600
+    assert dotfile.read_text().count("omnigent.git_credential_github") == 1
+
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    assert self_hosted_host.gitconfig.is_symlink()
+    assert dotfile.read_text() == original
+
+
+def test_self_hosted_disconnect_keeps_a_helper_added_while_connected(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    self_hosted_host.git("config", "--global", "--add", _HELPER_KEY, _PERSONAL_HELPER)
+
+    self_hosted_host.connected = False
+    self_hosted_host.start()
+    helpers = self_hosted_host.git("config", "--global", "--get-all", _HELPER_KEY).stdout
+    assert helpers.splitlines() == [_PERSONAL_HELPER]
+
+
+def test_self_hosted_startup_sees_a_git_identity_set_in_an_included_file(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    included = self_hosted_host.home / "identity"
+    included.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n")
+    self_hosted_host.git("config", "--global", "include.path", str(included))
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    assert not [line for line in self_hosted_host.global_config() if line.startswith("user.")]
+
+
+def test_self_hosted_startup_leaves_a_per_directory_git_identity_in_charge(
+    monkeypatch: pytest.MonkeyPatch, self_hosted_host: _SelfHostedHost
+) -> None:
+    """An identity we appended would win over one the user includes per directory."""
+    monkeypatch.setenv(_OPT_IN_ENV_VAR, "1")
+    work = self_hosted_host.home / "work"
+    self_hosted_host.git("init", "--quiet", str(work))
+    included = self_hosted_host.home / "work-identity"
+    included.write_text("[user]\n\tname = Someone\n\temail = someone@example.com\n")
+    self_hosted_host.git("config", "--global", f"includeIf.gitdir:{work}/.path", str(included))
+    self_hosted_host.start()
+    assert self_hosted_host.git_password() == "ghu_first"
+    email = self_hosted_host.git("-C", str(work), "config", "--get", "user.email").stdout
+    assert email.strip() == "someone@example.com"

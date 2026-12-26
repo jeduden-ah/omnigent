@@ -98,6 +98,8 @@ class Host:
         ``{"claude-sdk": True, "codex": False}``. ``None`` when the
         host has never reported it (older host build) — unknown, not
         "nothing configured".
+    :param git_credentials_opt_in: Whether a self-hosted host declared, when it
+        last connected, that it may fetch its owner's git credentials.
     """
 
     host_id: str
@@ -112,6 +114,7 @@ class Host:
     terminating_sandbox_id: str | None = None
     deleted_at: int | None = None
     account_generation: str | None = None
+    git_credentials_opt_in: bool = False
 
 
 ManagedSandboxScanCursor = tuple[str, int, str]
@@ -187,6 +190,7 @@ def _row_to_host(row: SqlHost) -> Host:
         deleted_at=row.deleted_at,
         account_generation=row.account_generation,
         configured_harnesses=_parse_configured_harnesses(row.configured_harnesses),
+        git_credentials_opt_in=bool(row.git_credentials_opt_in),  # None until flushed
     )
 
 
@@ -333,6 +337,7 @@ class HostStore:
         allow_host_id_reown: bool = False,
         configured_harnesses: dict[str, HarnessAvailability] | None = None,
         managed_token: str | None = None,
+        git_credentials_opt_in: bool = False,
     ) -> Host:
         """
         Register or update a host on WebSocket connect.
@@ -375,6 +380,9 @@ class HostStore:
         :param managed_token: Raw launch token for a managed host. When set,
             registration atomically revalidates the current credential instead
             of performing the external-host upsert path.
+        :param git_credentials_opt_in: Whether an external host declared that it may
+            fetch its owner's git credentials. Written on every connect, so a
+            host that stops declaring it loses access.
         :returns: The upserted :class:`Host`.
         """
         now = now_epoch()
@@ -436,6 +444,7 @@ class HostStore:
                 row.status = encode_host_status("online")
                 row.updated_at = now
                 row.configured_harnesses = harnesses_json
+                row.git_credentials_opt_in = git_credentials_opt_in
                 return _row_to_host(row)
 
             # host_id is new — check whether (workspace_id, user_id, name)
@@ -452,6 +461,7 @@ class HostStore:
                     generation=generation,
                     now=now,
                     configured_harnesses_json=harnesses_json,
+                    git_credentials_opt_in=git_credentials_opt_in,
                 )
                 if reowned is not None:
                     return reowned
@@ -476,6 +486,7 @@ class HostStore:
                     now,
                     harnesses_json,
                 )
+                row.git_credentials_opt_in = git_credentials_opt_in
                 return _row_to_host(row)
 
             # Genuinely new host: plain INSERT.
@@ -488,6 +499,7 @@ class HostStore:
                 created_at=now,
                 updated_at=now,
                 configured_harnesses=harnesses_json,
+                git_credentials_opt_in=git_credentials_opt_in,
             )
             session.add(row)
             return _row_to_host(row)
@@ -611,6 +623,7 @@ class HostStore:
         user_id: str,
         generation: str | None,
         now: int,
+        git_credentials_opt_in: bool,
         configured_harnesses_json: str | None = None,
     ) -> Host | None:
         """Re-own an existing host_id row under a new ``(user_id, name)``.
@@ -636,6 +649,7 @@ class HostStore:
             ``'{"claude-sdk": true}'``, or ``None`` when unreported.
             Written like the normal connect paths so a re-owned row
             carries fresh (not stale) readiness.
+        :param git_credentials_opt_in: As in :meth:`upsert_on_connect`.
         :returns: The re-owned :class:`Host`, or ``None`` if no row holds
             *host_id* (caller falls through to a normal insert).
         """
@@ -663,6 +677,7 @@ class HostStore:
                 status=encode_host_status("online"),
                 updated_at=now,
                 configured_harnesses=configured_harnesses_json,
+                git_credentials_opt_in=git_credentials_opt_in,
             )
         )
         return Host(
@@ -672,6 +687,7 @@ class HostStore:
             status="online",
             created_at=created_at,
             updated_at=now,
+            git_credentials_opt_in=git_credentials_opt_in,
             account_generation=generation,
             sandbox_provider=existing.sandbox_provider,
             sandbox_id=existing.sandbox_id,

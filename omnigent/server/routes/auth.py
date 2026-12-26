@@ -38,7 +38,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 import jwt
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from starlette.datastructures import URL
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
@@ -57,6 +57,7 @@ from omnigent.server.oidc import (
     mint_session_cookie,
 )
 from omnigent.server.oidc_access import OidcAdmissionPolicy, resolve_allowed_domains_path
+from omnigent.server.routes._auth_helpers import refuse_runner_token
 from omnigent.server.routes._oauth import NO_STORE_HEADERS, oauth_error
 from omnigent.server.routes.device_auth import (
     _generate_user_code,
@@ -670,7 +671,7 @@ def create_auth_router(
 
     if invite_store is not None:
 
-        @router.post("/invite")
+        @router.post("/invite", dependencies=[Depends(refuse_runner_token(auth_provider))])
         async def oidc_invite(request: Request) -> Response:
             """Mint a single-use OIDC invite URL (admin only).
 

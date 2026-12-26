@@ -169,6 +169,9 @@ def _fake_tmux(
             if then is not None and switch_after_captures == state["captures"]:
                 state["pane"] = then
             return SimpleNamespace(returncode=0, stdout=captured, stderr="")
+        if "-l" in cmd:  # agy draws typed text in its input box
+            above, prompt, below = state["pane"].rpartition("> \n")
+            state["pane"] = f"{above}> {cmd[-1]}\n{below}" if prompt else state["pane"]
         if then is not None and switch_when is not None and switch_when(cmd):
             state["pane"] = then
         return SimpleNamespace(returncode=0, stdout="", stderr="")

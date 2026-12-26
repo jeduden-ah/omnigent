@@ -346,3 +346,52 @@ def test_an_open_sub_agent_view_gets_no_text(
     with pytest.raises(RuntimeError, match="input box is not"):
         call(bridge_dir)
     assert (agy.keys, agy.draft) == ([], "")
+
+
+_TRUST_MENU = (
+    "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n"
+)
+
+
+@pytest.mark.parametrize(
+    "view",
+    [_SUB_AGENT_VIEW, _SUB_AGENT_DETAILS, _TRUST_MENU, "a screen of a later agy"],
+    ids=["sub-agent-menu", "sub-agent-details", "trust-menu", "unknown"],
+)
+@pytest.mark.parametrize("call", [_model, _effort], ids=_name)
+def test_a_screen_opened_while_a_command_is_typed_gets_no_enter(
+    agy: _FakeAgy, bridge_dir: Path, call: Callable[[Path], None], view: str
+) -> None:
+    """The person may press Alt+J between the typed command and its Enter."""
+
+    def open_view() -> None:
+        if agy.draft:
+            agy.view = view
+
+    agy.clock.on_sleep = open_view
+    with pytest.raises(RuntimeError, match="Enter was not sent") as refused:
+        call(bridge_dir)
+    assert agy.keys == []
+    assert not agy.approved, "Omnigent answered for the person"
+    assert str(refused.value).startswith(bridge.AGY_CONTROL_REFUSALS)
+
+
+@pytest.mark.parametrize("call", [_model, _effort], ids=_name)
+def test_text_the_person_adds_to_a_typed_command_is_not_sent(
+    agy: _FakeAgy, bridge_dir: Path, call: Callable[[Path], None]
+) -> None:
+    def type_more() -> None:
+        if agy.draft and not agy.draft.endswith("mine"):
+            agy.draft += " and mine"
+
+    agy.clock.on_sleep = type_more
+    with pytest.raises(RuntimeError, match="Enter was not sent"):
+        call(bridge_dir)
+    assert (agy.keys, agy.submitted) == ([], [])
+
+
+def test_a_command_that_a_narrow_terminal_wraps_is_sent(agy: _FakeAgy, bridge_dir: Path) -> None:
+    show = agy.screen
+    agy.screen = lambda: show().replace("gemini-4-neon-low", "gemini-4-n\n  eon-low")  # type: ignore[method-assign]
+    _model(bridge_dir)
+    assert agy.submitted == ["/model gemini-4-neon-low"]

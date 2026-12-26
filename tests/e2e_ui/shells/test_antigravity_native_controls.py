@@ -12,6 +12,7 @@ not only what Omnigent reports.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.harnesses.antigravity_native import bridge
 from omnigent.harnesses.antigravity_native.bridge import (
     _AGY_IDLE_MARKER,
     read_bridge_state,
@@ -738,6 +740,33 @@ def test_a_waiting_sub_agent_is_not_approved_by_omnigent(
     assert not marker.exists(), "Omnigent approved the sub-agent's command"
     assert "needs approval" in _pane(session), "the sub-agent no longer waits"
     _press(session, "C-k")  # the person approves it, so the marker does show an approval
+    _wait_until(marker.exists, "the approved command did not run", 30)
+
+
+def test_a_sub_agent_view_opened_while_a_switch_is_typed_is_not_answered(
+    session: AntigravitySession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The person presses Alt+J after the command is typed and before its Enter."""
+    marker = tmp_path / "the-sub-agent-ran-this"
+    _send(session, f"Delegate {marker}.")
+    _wait_until(lambda: "needs approval" in _pane(session), "the sub-agent never asked", 90)
+    _wait_until(lambda: "Command settled." in _chat_text(session), "the parent never replied", 60)
+    type_keys = bridge._type_into_agy
+
+    def type_then_open_the_view(bridge_dir: Path, socket_path: str, *args: str) -> None:
+        type_keys(bridge_dir, socket_path, *args)
+        if "-l" in args:
+            _press(session, "M-j")
+            _wait_until(lambda: "1. Yes, approve" in _pane(session), "the view did not open", 10)
+
+    monkeypatch.setattr(bridge, "_type_into_agy", type_then_open_the_view)
+
+    with contextlib.suppress(RuntimeError):
+        bridge.inject_effort_command(session.bridge_dir, effort="high")
+
+    time.sleep(3)
+    assert not marker.exists(), "Omnigent approved the sub-agent's command"
+    _press(session, "Enter")  # the person approves it, so the marker does show an approval
     _wait_until(marker.exists, "the approved command did not run", 30)
 
 

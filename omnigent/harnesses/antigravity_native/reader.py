@@ -666,6 +666,19 @@ def _typed_root_cascade(summaries: dict[str, object]) -> str | None:
     return best_id
 
 
+def _running_sub_agent_ids(summaries: dict[str, object]) -> set[str]:
+    """Return the sub-agents agy reports running; cancelling their root leaves them running."""
+    return {
+        cascade_id
+        for cascade_id, summary in summaries.items()
+        if cascade_id.strip()
+        and isinstance(summary, dict)
+        and summary.get("trajectoryType") == _TRAJECTORY_TYPE_CASCADE
+        and summary.get("status") == _CASCADE_RUN_STATUS_RUNNING
+        and _summary_is_child_trajectory(cascade_id, summary)
+    }
+
+
 def _running_root_cascade_id(summaries: dict[str, object]) -> str | None:
     """Return the most recently active root cascade agy currently reports running."""
     selected_id: str | None = None

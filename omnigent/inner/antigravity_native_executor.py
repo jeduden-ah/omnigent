@@ -68,6 +68,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TypeVar
 
@@ -91,6 +92,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_completed_agy_turn,
 )
 from omnigent.harnesses.antigravity_native.interrupt import (
+    agy_has_exited,
     stop_running_agy_turn,
 )
 from omnigent.harnesses.antigravity_native.reader import (
@@ -101,6 +103,7 @@ from omnigent.harnesses.antigravity_native.reader import (
     _is_user_turn_step,
     _parse_activity_timestamp,
     _running_root_cascade_id,
+    _running_sub_agent_ids,
     _step_is_error_planner,
     _typed_root_cascade,
 )
@@ -189,6 +192,7 @@ class _AgyRunStatus:
     cascade_id: str = ""
     running_root_id: str | None = None
     running_root_input_at: datetime | None = None
+    sub_agent_running: bool = False
 
 
 def _turn_error(steps: list[dict[str, object]]) -> str | None:
@@ -380,6 +384,21 @@ class AntigravityNativeExecutor(Executor):
         """Stop the registered turn or confirm it finished on its own."""
         del session_key
         turn = self._turn_interrupt
+        outcome = await self._interrupt_registered_turn(turn)
+        if outcome is InterruptOutcome.FAILED:
+            with contextlib.suppress(_ReadOutlastedBudget):
+                read_until = time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S
+                if await _read_within(read_until, agy_has_exited, self._bridge_dir):
+                    # Nothing runs anymore, whatever became of the turn.
+                    return (
+                        InterruptOutcome.ALREADY_FINISHED
+                        if turn is None
+                        else InterruptOutcome.INTERRUPTED
+                    )
+        return outcome
+
+    async def _interrupt_registered_turn(self, turn: _TurnInterrupt | None) -> InterruptOutcome:
+        """Stop *turn* and wait for agy's confirmation, or confirm that agy is idle."""
         if turn is None:
             return await self._confirm_finished_turn(None)
         deadline = time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
@@ -428,10 +447,28 @@ class AntigravityNativeExecutor(Executor):
             return InterruptOutcome.FAILED
         if status is None or status.running or status.running_root_id is not None:
             return InterruptOutcome.FAILED
+        if status.sub_agent_running:
+            # Its parent finished the turn, but Stop ends everything agy runs.
+            stop_deadline = deadline or time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
+            stopped = await asyncio.to_thread(
+                stop_running_agy_turn,
+                self._bridge_dir,
+                deadline=stop_deadline,
+                expected_session_id=self._request_session_id,
+                idle_stop_confirmed=True,
+                should_cancel=lambda: self._turn_generation == generation,
+            )
+            if stopped is None:
+                return InterruptOutcome.FAILED
         return InterruptOutcome.ALREADY_FINISHED
 
-    async def _stop_agy_turn(self, turn: _TurnInterrupt) -> str | None:
-        """Return the cancelled root, an empty string for natural idle, or None."""
+    async def _stop_agy_turn(self, turn: _TurnInterrupt, *, submitted: bool = True) -> str | None:
+        """
+        Return the cancelled root, an empty string for natural idle, or None.
+
+        :param submitted: Whether agy got the turn's message. Without it only what agy
+            already ran can be stopped.
+        """
         deadline = turn.deadline
         if deadline is None or time.monotonic() >= deadline:
             return None
@@ -439,20 +476,7 @@ class AntigravityNativeExecutor(Executor):
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 async with self._send_lock:
                     worker = asyncio.ensure_future(
-                        asyncio.to_thread(
-                            stop_running_agy_turn,
-                            self._bridge_dir,
-                            deadline=deadline,
-                            expected_session_id=self._request_session_id,
-                            expected_cascade_id=turn.running_cascade_id,
-                            expected_input_at=turn.running_input_at,
-                            not_before=turn.typed_at,
-                            should_cancel=lambda: (
-                                self._turn_interrupt is turn and not turn.outcome.done()
-                            ),
-                            wait_for_running=turn.running_cascade_id is None,
-                            interrupted_at=turn.interrupted_at,
-                        )
+                        asyncio.to_thread(self._stop_agy_turn_blocking, turn, deadline, submitted)
                     )
                     try:
                         stopped = await asyncio.shield(worker)
@@ -462,6 +486,38 @@ class AntigravityNativeExecutor(Executor):
         except TimeoutError:
             return None
         return stopped
+
+    def _stop_agy_turn_blocking(
+        self, turn: _TurnInterrupt, deadline: float, submitted: bool
+    ) -> str | None:
+        """Stop *turn*, and first an older one that agy still runs before its message."""
+        stop = partial(
+            stop_running_agy_turn,
+            self._bridge_dir,
+            deadline=deadline,
+            expected_session_id=self._request_session_id,
+            should_cancel=lambda: self._turn_interrupt is turn and not turn.outcome.done(),
+        )
+        if not submitted:
+            # Only a turn older than the withheld message is this stop's to end.
+            typed_at = turn.typed_at.isoformat() if turn.typed_at is not None else None
+            return stop(interrupted_at=typed_at, idle_stop_confirmed=True)
+        if turn.running_cascade_id is None:
+            stopped = stop(interrupted_at=turn.interrupted_at, idle_stop_confirmed=True)
+            if stopped:
+                # agy may have started the message as soon as the older turn ended.
+                while again := stop(idle_stop_confirmed=True):
+                    pass
+                return stopped if again == "" else None
+            if stopped != "":
+                return None
+        return stop(
+            expected_cascade_id=turn.running_cascade_id,
+            expected_input_at=turn.running_input_at,
+            not_before=turn.typed_at,
+            wait_for_running=turn.running_cascade_id is None,
+            interrupted_at=turn.interrupted_at,
+        )
 
     async def run_turn(
         self,
@@ -521,6 +577,7 @@ class AntigravityNativeExecutor(Executor):
             try:
                 outcome, delivery = await self._deliver(text, stop=interrupt.typing_stop)
             except AgyDeliveryStoppedWithDraftError as exc:
+                await self._stop_agy_turn(interrupt, submitted=False)
                 if not interrupt.outcome.done():
                     interrupt.outcome.set_result(InterruptOutcome.FAILED)
                 yield ExecutorError(
@@ -532,6 +589,7 @@ class AntigravityNativeExecutor(Executor):
                 )
                 return
             except AgyDeliveryStoppedError:
+                await self._stop_agy_turn(interrupt, submitted=False)
                 if not interrupt.outcome.done():
                     interrupt.outcome.set_result(InterruptOutcome.FAILED)
                 yield ExecutorError(
@@ -921,6 +979,7 @@ class AntigravityNativeExecutor(Executor):
             cascade_id=cascade_id,
             running_root_id=running_root_id,
             running_root_input_at=running_input_at,
+            sub_agent_running=bool(_running_sub_agent_ids(summaries)),
         )
 
     def _read_agy_steps(self, cascade_id: str) -> list[dict[str, object]] | None:

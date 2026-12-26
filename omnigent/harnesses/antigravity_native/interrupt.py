@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import psutil
 from filelock import Timeout
 
 from omnigent.harnesses.antigravity_native.bridge import (
@@ -15,6 +17,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     clear_pending_agy_interrupt,
     is_placeholder_conversation_id,
     read_bridge_state,
+    read_tmux_info,
     record_confirmed_agy_interrupt,
     record_pending_agy_interrupt,
 )
@@ -22,9 +25,12 @@ from omnigent.harnesses.antigravity_native.reader import (
     _cascade_is_idle,
     _parse_activity_timestamp,
     _running_root_cascade_id,
+    _running_sub_agent_ids,
     _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
+    _flag_value,
+    _list_agy_pids,
     cancel_cascade_invocation,
     get_all_cascade_trajectories,
     resolve_language_server_port,
@@ -33,6 +39,46 @@ from omnigent.harnesses.antigravity_native.rpc import (
 _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
 _CASCADE_RUN_STATUS_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
 _STOP_POLL_INTERVAL_S = 0.1
+_TMUX_QUERY_TIMEOUT_S = 1.0
+
+
+def agy_has_exited(bridge_dir: Path) -> bool:
+    """
+    Return whether it is certain that this session's agy no longer runs.
+
+    tmux starts agy as the pane's process, so agy is gone once tmux reports the pane
+    dead or missing. tmux says the same when only its socket was deleted, so then no
+    live agy may be logging into this session's bridge directory either.
+
+    :param bridge_dir: Native Antigravity bridge directory, where its agy logs.
+    :returns: ``False`` when agy runs or when that cannot be told.
+    """
+    from omnigent.inner.terminal import _tmux_reports_target_gone
+
+    pane = read_tmux_info(bridge_dir)
+    if pane is None:
+        return False
+    try:
+        completed = subprocess.run(
+            [
+                *("tmux", "-S", pane["socket_path"]),
+                *("display-message", "-p", "-t", pane["tmux_target"], "#{pane_dead}"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_QUERY_TIMEOUT_S,
+            check=False,
+        )
+        if completed.returncode == 0:
+            return completed.stdout.strip() == "1"
+        if not _tmux_reports_target_gone(completed.stderr.strip()):
+            return False
+        logs = [
+            _flag_value(psutil.Process(pid).cmdline(), "--log-file") for pid in _list_agy_pids()
+        ]
+    except (OSError, subprocess.SubprocessError, psutil.Error):
+        return False
+    return not any(log and Path(log).parent == bridge_dir for log in logs)
 
 
 def stop_running_agy_turn(
@@ -51,6 +97,10 @@ def stop_running_agy_turn(
 ) -> str | None:
     """Return the cancelled cascade id, an empty string for already idle, or None on failure.
 
+    An agy that has certainly exited counts as idle. A stop also cancels every running
+    sub-agent. A message agy had queued starts in the same cascade right after the
+    cancel and is left running: the turn before it is over.
+
     A pending turn waits for a RUNNING cascade; idle or unreadable state alone
     cannot establish that a newly submitted turn was stopped. The lock prevents
     two concurrent callers from overwriting the reader's pending marker.
@@ -67,9 +117,12 @@ def stop_running_agy_turn(
     if (
         state is None
         or not state.conversation_id.strip()
-        or is_placeholder_conversation_id(state.conversation_id)
         or (expected_session_id is not None and state.session_id != expected_session_id)
     ):
+        return None
+    if agy_has_exited(bridge_dir):
+        return "" if should_cancel is None or should_cancel() else None
+    if is_placeholder_conversation_id(state.conversation_id):
         return None
     if expected_cascade_id is not None and not expected_cascade_id.strip():
         return None
@@ -91,6 +144,47 @@ def stop_running_agy_turn(
             )
     except (OSError, Timeout):
         return None
+
+
+def _cancel_running_sub_agents(
+    port: int,
+    summaries: dict[str, object],
+    *,
+    deadline: float,
+    still_owned: Callable[[], bool],
+) -> bool | None:
+    """
+    Cancel each running sub-agent once and wait until none runs.
+
+    :param port: agy's connect-RPC port.
+    :param summaries: agy's latest ``trajectorySummaries``.
+    :param deadline: When to give up, on :func:`time.monotonic`.
+    :param still_owned: Whether this session still owns agy, asked before each cancel.
+    :returns: Whether any was cancelled, or ``None`` when one may still run.
+    """
+    cancelled: set[str] = set()
+    while running := _running_sub_agent_ids(summaries):
+        for cascade_id in running - cancelled:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not cancel_cascade_invocation(
+                port, cascade_id, timeout_s=remaining, deadline=deadline, should_send=still_owned
+            ):
+                return None
+            cancelled.add(cascade_id)
+        while True:
+            time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                body = get_all_cascade_trajectories(port, timeout_s=remaining)
+            except (httpx.HTTPError, ValueError):
+                continue
+            answer = body.get("trajectorySummaries") if isinstance(body, dict) else None
+            if isinstance(answer, dict) and cancelled <= answer.keys():
+                summaries = answer
+                break
+    return bool(cancelled)
 
 
 def _stop_with_lock(
@@ -126,6 +220,17 @@ def _stop_with_lock(
     stop_time = _parse_activity_timestamp(interrupted_at)
     if stop_time is None:
         return None
+
+    def still_owned() -> bool:
+        current = read_bridge_state(bridge_dir)
+        return bool(
+            current is not None
+            and current.session_id == session_id
+            # The reader may find the first turn's cascade, the one being stopped, meanwhile.
+            and current.conversation_id in (conversation_id, target_cascade_id)
+            and (should_cancel is None or should_cancel())
+        )
+
     try:
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
@@ -157,8 +262,13 @@ def _stop_with_lock(
                 # An input that registered during the RPC may still run, so idle is not a stop.
                 if should_cancel is not None and not should_cancel():
                     return None
+                stopped_sub_agents = _cancel_running_sub_agents(
+                    port, summaries, deadline=deadline, still_owned=still_owned
+                )
+                if stopped_sub_agents is None:
+                    return None
                 # An empty result distinguishes already idle from a cancelled cascade.
-                return ""
+                return conversation_id if stopped_sub_agents else ""
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
             status = summary.get("status") if isinstance(summary, dict) else None
             if (
@@ -170,7 +280,6 @@ def _stop_with_lock(
                 and expected_input_at is not None
             ):
                 observed_input = _parse_activity_timestamp(summary.get("lastUserInputTime"))
-                current = read_bridge_state(bridge_dir)
                 if (
                     observed_input == expected_input_at
                     and observed_input is not None
@@ -179,27 +288,33 @@ def _stop_with_lock(
                     and _typed_root_cascade(summaries) == expected_cascade_id
                     and _running_root_cascade_id(summaries) is None
                     and time.monotonic() < deadline
-                    and current is not None
-                    and current.session_id == session_id
-                    and current.conversation_id == conversation_id
-                    and (should_cancel is None or should_cancel())
+                    and still_owned()
                 ):
-                    return ""
+                    stopped_sub_agents = _cancel_running_sub_agents(
+                        port, summaries, deadline=deadline, still_owned=still_owned
+                    )
+                    return None if stopped_sub_agents is None else ""
                 return None
-            if status == _CASCADE_RUN_STATUS_IDLE and cancel_sent:
-                observed_input = (
-                    summary.get("lastUserInputTime") if isinstance(summary, dict) else None
-                )
-                if observed_input != input_time or target_cascade_id is None or input_time is None:
-                    return None
-                current = read_bridge_state(bridge_dir)
+            cancelled_input = _parse_activity_timestamp(input_time)
+            observed_input = (
+                summary.get("lastUserInputTime") if isinstance(summary, dict) else None
+            )
+            latest_input = _parse_activity_timestamp(observed_input)
+            # Newer input means the cancelled turn is over and agy started a queued message.
+            queued_started = (
+                cancel_sent
+                and cancelled_input is not None
+                and latest_input is not None
+                and latest_input > cancelled_input
+            )
+            if cancel_sent and (status == _CASCADE_RUN_STATUS_IDLE or queued_started):
                 if (
-                    time.monotonic() >= deadline
-                    or current is None
-                    or current.session_id != session_id
-                    or current.conversation_id != conversation_id
-                    or (should_cancel is not None and not should_cancel())
+                    (observed_input != input_time and not queued_started)
+                    or target_cascade_id is None
+                    or input_time is None
                 ):
+                    return None
+                if time.monotonic() >= deadline or not still_owned():
                     return None
                 if not record_confirmed_agy_interrupt(
                     bridge_dir,
@@ -208,11 +323,11 @@ def _stop_with_lock(
                     interrupted_at=interrupted_at,
                 ):
                     return None
-                return target_cascade_id
-            if status == _CASCADE_RUN_STATUS_RUNNING and not cancel_sent:
-                observed_input = (
-                    summary.get("lastUserInputTime") if isinstance(summary, dict) else None
+                stopped_sub_agents = _cancel_running_sub_agents(
+                    port, summaries, deadline=deadline, still_owned=still_owned
                 )
+                return None if stopped_sub_agents is None else target_cascade_id
+            if status == _CASCADE_RUN_STATUS_RUNNING and not cancel_sent:
                 if not isinstance(observed_input, str) or not observed_input:
                     return None
                 parsed_input = _parse_activity_timestamp(observed_input)
@@ -246,16 +361,6 @@ def _stop_with_lock(
                 )
                 if not marker_written:
                     return None
-
-                def still_owned() -> bool:
-                    current = read_bridge_state(bridge_dir)
-                    return bool(
-                        current is not None
-                        and current.session_id == session_id
-                        and current.conversation_id == conversation_id
-                        and (should_cancel is None or should_cancel())
-                    )
-
                 if not still_owned():
                     return None
                 remaining = deadline - time.monotonic()

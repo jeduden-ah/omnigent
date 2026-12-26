@@ -4428,6 +4428,17 @@ def _agy_box_holds_draft(pane: str) -> bool:
     return bool(_agy_draft_candidate_lines(_agy_input_box_rows(pane) or ""))
 
 
+def _agy_box_holds_command(pane: str, command: str) -> bool:
+    """Whether agy's input box, with or without its picker, shows exactly *command*.
+
+    Blanks are ignored, since a narrow terminal wraps the command anywhere.
+    """
+    if not _agy_box_holds_draft(pane):
+        return False
+    shown = "".join(_agy_draft_candidate_lines(_agy_input_box_rows(pane) or ""))
+    return "".join(shown.split()) == "".join(command.split())
+
+
 def _agy_footer_mode(pane: str) -> str | None:
     """The permission mode agy's footer POSITIVELY shows (``"auto ·"`` and the like).
 
@@ -4895,11 +4906,17 @@ def inject_slash_command(
             f"{AGY_INPUT_NOT_READY}: its terminal could not be read after {command!r} was "
             "typed, so Enter was not sent. Clear it in the Terminal, then retry"
         )
-    if _agy_menu_open(pane):
+    if _agy_menu_open(pane) or _agy_trust_prompt_shown(pane):
         raise RuntimeError(
             f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal while {command!r} was "
             "typed; typed text may have reached the menu, and Enter was not sent. Answer it, "
             "clear any typed text left in the input box, then retry"
+        )
+    # Any other screen, such as a sub-agent's approval, may take Enter as an answer too.
+    if not _agy_box_holds_command(pane, command):
+        raise RuntimeError(
+            f"{AGY_INPUT_NOT_READY}: it does not show just the typed {command!r}, so Enter was "
+            "not sent. Clear it in the Terminal, then retry"
         )
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
 

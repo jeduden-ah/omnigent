@@ -1,7 +1,6 @@
 import { createContext } from "react";
 import { appConfig } from "@/appConfig";
-import type { Conversation } from "@/hooks/useConversations";
-import { pinProjectKey, type PinScope } from "@/lib/sessionListCache";
+import { pinProjectKey, type PinProjectRow, type PinScope } from "@/lib/sessionListCache";
 
 export type { SidebarConfig } from "@/appConfig";
 
@@ -11,13 +10,10 @@ export const SidebarConfigContext = createContext(sidebarConfig);
  * Whether pinning `row` in `scope` would go over that scope's pin limit: the
  * global Pinned section and each project have separate limits.
  */
-export type PinCapacityCheck = (
-  row: Pick<Conversation, "labels" | "project_id">,
-  scope: PinScope,
-) => boolean;
+export type PinCapacityCheck = (row: PinProjectRow, scope: PinScope) => boolean;
 export const PinCapacityContext = createContext<PinCapacityCheck>(() => false);
 
-/** The scope a plain "Pin" uses: the session's project when it has one, else global. */
-export function defaultPinScope(row: Pick<Conversation, "labels" | "project_id">): PinScope {
+/** The scope a plain "Pin" uses: the viewer's own project the session is in, else global. */
+export function defaultPinScope(row: PinProjectRow): PinScope {
   return pinProjectKey(row) ? "project" : "global";
 }

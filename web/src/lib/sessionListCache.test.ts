@@ -1,6 +1,8 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
+import * as identity from "@/lib/identity";
+import { defaultPinScope } from "@/lib/sidebarConfig";
 import type { Session } from "@/lib/types";
 import {
   type ConversationsInfiniteData,
@@ -20,8 +22,10 @@ import {
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
+  effectivePinScope,
   encodePinValue,
   parsePinValue,
+  pinProjectKey,
   pinScopeOf,
   PINNED_LABEL_KEY,
 } from "./sessionListCache";
@@ -966,5 +970,24 @@ describe("pin values", () => {
         family: { pinned_at: "project:1" },
       } as never),
     ).toBe("project");
+  });
+
+  // Someone else's project has no folder of the viewer's that could show the pin.
+  it.each([
+    ["the viewer's session", "viewer@example.com", 4, "project"],
+    ["a session in someone else's shared project", "owner@example.com", 1, "global"],
+    ["someone else's session an admin can manage", "owner@example.com", 4, "global"],
+    ["a session of a server without owners", undefined, null, "project"],
+  ] as const)("pins %s to the right place", (_name, owner, level, scope) => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("viewer@example.com");
+    try {
+      const row = conv("filed", { project_id: "p1", owner, permission_level: level });
+      expect(defaultPinScope(row)).toBe(scope);
+      expect(pinProjectKey(row)).toBe(scope === "project" ? "p1" : undefined);
+      const pinned = { ...row, labels: { [PINNED_LABEL_KEY]: "project:1" } };
+      expect(effectivePinScope(pinned)).toBe(scope);
+    } finally {
+      viewer.mockRestore();
+    }
   });
 });

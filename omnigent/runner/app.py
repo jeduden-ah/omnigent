@@ -10461,6 +10461,8 @@ def create_runner_app(
                 _native_interrupt_runner.clear_pending_interrupt(conversation_id)
                 if terminal_status == "cancelled":
                     output = output or "[System: sub-agent interrupted]"
+                    if recovered_entry is not None and data.get("stopped_with_parent") is True:
+                        recovered_entry.stopped_with_parent = True
                 elif terminal_status == "failed":
                     output = output or "Error: native sub-agent turn failed"
                 delivery_ack = _mark_subagent_terminal_and_wake(

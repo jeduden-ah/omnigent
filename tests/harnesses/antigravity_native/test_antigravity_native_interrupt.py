@@ -831,3 +831,10 @@ def test_a_stop_marks_the_sub_agents_it_cancels_until_it_fails(
     mark = bridge.read_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID)
     assert mark == (bridge.SUB_AGENT_STOP_CONFIRMED if ends else None)
     assert bridge.read_sub_agent_stop(tmp_path, _RUNNING_CASCADE_ID) is None
+
+
+def test_a_new_launch_drops_the_marks_of_the_last_one(tmp_path: Path) -> None:
+    _bridge(tmp_path)
+    bridge.mark_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID, expires_at="2026-06-01T12:00:00Z")
+    bridge.clear_bridge_state(tmp_path)
+    assert bridge.read_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID) is None

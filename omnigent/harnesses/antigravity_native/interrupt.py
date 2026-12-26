@@ -15,7 +15,10 @@ from filelock import Timeout
 from omnigent.harnesses.antigravity_native.bridge import (
     agy_interrupt_lock,
     clear_pending_agy_interrupt,
+    clear_sub_agent_stop,
+    confirm_sub_agent_stop,
     is_placeholder_conversation_id,
+    mark_sub_agent_stop,
     read_bridge_state,
     read_tmux_info,
     record_confirmed_agy_interrupt,
@@ -148,20 +151,29 @@ def stop_running_agy_turn(
         return None
     try:
         with agy_interrupt_lock(bridge_dir, timeout=0):
-            return _stop_with_lock(
-                bridge_dir,
-                conversation_id=state.conversation_id,
-                session_id=state.session_id,
-                deadline=deadline,
-                expected_cascade_id=expected_cascade_id,
-                expected_input_at=expected_input_at,
-                not_before=not_before,
-                port=port,
-                wait_for_running=wait_for_running,
-                interrupted_at=interrupted_at,
-                should_cancel=should_cancel,
-                idle_stop_confirmed=idle_stop_confirmed,
-            )
+            stopped: str | None = None
+            sub_agents: set[str] = set()
+            try:
+                stopped = _stop_with_lock(
+                    bridge_dir,
+                    sub_agents=sub_agents,
+                    conversation_id=state.conversation_id,
+                    session_id=state.session_id,
+                    deadline=deadline,
+                    expected_cascade_id=expected_cascade_id,
+                    expected_input_at=expected_input_at,
+                    not_before=not_before,
+                    port=port,
+                    wait_for_running=wait_for_running,
+                    interrupted_at=interrupted_at,
+                    should_cancel=should_cancel,
+                    idle_stop_confirmed=idle_stop_confirmed,
+                )
+            finally:
+                settle = clear_sub_agent_stop if stopped is None else confirm_sub_agent_stop
+                for cascade_id in sub_agents:
+                    settle(bridge_dir, cascade_id)
+            return stopped
     except (OSError, Timeout):
         return None
 
@@ -172,6 +184,7 @@ def _cancel_running_sub_agents(
     *,
     deadline: float,
     still_owned: Callable[[], bool],
+    mark: Callable[[str], None],
 ) -> bool | None:
     """
     Cancel each running sub-agent once and wait until none runs.
@@ -180,11 +193,13 @@ def _cancel_running_sub_agents(
     :param summaries: agy's latest ``trajectorySummaries``.
     :param deadline: When to give up, on :func:`time.monotonic`.
     :param still_owned: Whether this session still owns agy, asked before each cancel.
+    :param mark: Notes a sub-agent as stopped with its parent, before its cancel.
     :returns: Whether any was cancelled, or ``None`` when one may still run.
     """
     cancelled: set[str] = set()
     while running := _running_sub_agent_ids(summaries):
         for cascade_id in running - cancelled:
+            mark(cascade_id)
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not cancel_cascade_invocation(
                 port, cascade_id, timeout_s=remaining, deadline=deadline, should_send=still_owned
@@ -210,6 +225,7 @@ def _cancel_running_sub_agents(
 def _stop_with_lock(
     bridge_dir: Path,
     *,
+    sub_agents: set[str],
     conversation_id: str,
     session_id: str,
     deadline: float,
@@ -253,6 +269,12 @@ def _stop_with_lock(
             and (should_cancel is None or should_cancel())
         )
 
+    def mark(cascade_id: str) -> None:
+        sub_agents.add(cascade_id)
+        # The outcome is settled right after the deadline.
+        expires = datetime.now(UTC) + timedelta(seconds=deadline - time.monotonic() + 1)
+        mark_sub_agent_stop(bridge_dir, cascade_id, expires_at=expires.isoformat())
+
     try:
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
@@ -292,7 +314,7 @@ def _stop_with_lock(
                 if should_cancel is not None and not should_cancel():
                     return None
                 stopped_sub_agents = _cancel_running_sub_agents(
-                    port, summaries, deadline=deadline, still_owned=still_owned
+                    port, summaries, deadline=deadline, still_owned=still_owned, mark=mark
                 )
                 if stopped_sub_agents is None or (stopped_sub_agents and not still_owned()):
                     return None
@@ -320,7 +342,7 @@ def _stop_with_lock(
                     and still_owned()
                 ):
                     stopped_sub_agents = _cancel_running_sub_agents(
-                        port, summaries, deadline=deadline, still_owned=still_owned
+                        port, summaries, deadline=deadline, still_owned=still_owned, mark=mark
                     )
                     return None if stopped_sub_agents is None else ""
                 return None
@@ -353,7 +375,7 @@ def _stop_with_lock(
                 ):
                     return None
                 stopped_sub_agents = _cancel_running_sub_agents(
-                    port, summaries, deadline=deadline, still_owned=still_owned
+                    port, summaries, deadline=deadline, still_owned=still_owned, mark=mark
                 )
                 return None if stopped_sub_agents is None else target_cascade_id
             if status == _CASCADE_RUN_STATUS_RUNNING and not cancel_sent:

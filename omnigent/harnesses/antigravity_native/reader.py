@@ -73,12 +73,15 @@ import httpx
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+    SUB_AGENT_STOP_CONFIRMED,
     AntigravityNativeBridgeState,
     agy_conversation_db,
+    clear_sub_agent_stop,
     is_placeholder_conversation_id,
     read_bridge_state,
     read_confirmed_agy_interrupt,
     read_pending_agy_interrupt,
+    read_sub_agent_stop,
     read_tmux_info,
     record_completed_agy_turn,
     update_conversation_id,
@@ -840,7 +843,9 @@ def _is_turn_close_step(step: dict[str, object], *, close_on_reply: bool = True)
     return step.get("status") == _STATUS_ERROR
 
 
-def _status_event(status: str, *, cancelled: bool = False) -> OutboundEvent:
+def _status_event(
+    status: str, *, cancelled: bool = False, stopped_with_parent: bool = False
+) -> OutboundEvent:
     """
     Build an ``external_session_status`` edge.
 
@@ -850,11 +855,17 @@ def _status_event(status: str, *, cancelled: bool = False) -> OutboundEvent:
     with the transcript path.
 
     :param status: Session status, e.g. ``"running"`` or ``"idle"``.
+    :param stopped_with_parent: A Stop of the parent cancelled this sub-agent, so the
+        runner must not wake the parent for it.
     :returns: One ``external_session_status`` event.
     """
     return OutboundEvent(
         event_type="external_session_status",
-        data={"status": status, **({"turn_outcome": "cancelled"} if cancelled else {})},
+        data={
+            "status": status,
+            **({"turn_outcome": "cancelled"} if cancelled else {}),
+            **({"stopped_with_parent": True} if stopped_with_parent else {}),
+        },
         step_index=0,
     )
 
@@ -1732,6 +1743,7 @@ class _ReaderState:
     :param active_turn_input_at: Its USER_INPUT step's ``createdAt`` for completion correlation.
     :param turn_completion_recorder: Callback that records a cleanly completed root turn.
     :param bridge_dir: Bridge directory used to correlate a confirmed interrupt with a turn.
+    :param parent_bridge_dir: In a sub-agent's mirror, the bridge of the session it runs in.
     """
 
     seen: set[_StepKey]
@@ -1744,6 +1756,7 @@ class _ReaderState:
     active_turn_input_at: str | None = None
     turn_completion_recorder: Callable[[str, str], None] | None = None
     bridge_dir: Path | None = None
+    parent_bridge_dir: Path | None = None
     planner_seen_for_turn: bool = False
     cancelled_tool_for_turn: bool = False
     interrupt_resolution_in_progress: bool = False
@@ -1953,6 +1966,18 @@ async def _needs_standalone_cancel_marker(cascade_id: str, state: _ReaderState) 
     return confirmed is None or confirmed[:2] != turn
 
 
+async def _stopped_with_parent(bridge_dir: Path, cascade_id: str) -> bool:
+    """Whether a Stop of the parent cancelled this sub-agent; waits for an undecided Stop."""
+    while True:
+        stop = await asyncio.to_thread(read_sub_agent_stop, bridge_dir, cascade_id)
+        expires = None if stop is None else _parse_activity_timestamp(stop)
+        if expires is None or datetime.now(UTC) >= expires:
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.to_thread(clear_sub_agent_stop, bridge_dir, cascade_id)
+    return stop == SUB_AGENT_STOP_CONFIRMED
+
+
 async def _process_committed_step(
     step: dict[str, object],
     *,
@@ -2042,6 +2067,11 @@ async def _process_committed_step(
                 prefixes=state.prefixes,
                 delta_chunks=state.delta_chunks,
             )
+            stopped_with_parent = (
+                interrupted
+                and state.parent_bridge_dir is not None
+                and await _stopped_with_parent(state.parent_bridge_dir, cascade_id)
+            )
             state.turn_active = await _emit_step(
                 step,
                 client=client,
@@ -2052,6 +2082,7 @@ async def _process_committed_step(
                 interrupted=interrupted,
                 standalone_cancel=standalone_cancel,
                 suppress_running=suppress_running,
+                stopped_with_parent=stopped_with_parent,
             )
         finally:
             if interrupted or cancelled_tool:
@@ -2287,6 +2318,7 @@ async def _mirror_subagent_cascade(
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
+    parent_bridge_dir: Path | None = None,
 ) -> None:
     """
     Mirror one sub-agent cascade into its Omnigent child session until it ends.
@@ -2306,6 +2338,7 @@ async def _mirror_subagent_cascade(
     :param child_cascade_id: The sub-agent's agy conversation id.
     :param client: HTTP client for Omnigent event posts.
     :param child_session_id: The Omnigent child conversation to mirror into.
+    :param parent_bridge_dir: Bridge of the session this sub-agent runs in.
     :returns: None.
     """
 
@@ -2313,7 +2346,9 @@ async def _mirror_subagent_cascade(
         """Only the parent session has an interaction bridge."""
         return
 
-    child_state = _ReaderState(seen=set(), interacted=set(), port=port)
+    child_state = _ReaderState(
+        seen=set(), interacted=set(), port=port, parent_bridge_dir=parent_bridge_dir
+    )
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
@@ -2458,6 +2493,7 @@ async def _maybe_mirror_subagents(
                 child_cascade_id=child_cascade_id,
                 client=client,
                 child_session_id=child_session_id,
+                parent_bridge_dir=state.bridge_dir or state.parent_bridge_dir,
             )
         )
         state.subagent_mirrors[child_cascade_id] = task
@@ -2856,6 +2892,7 @@ async def _emit_step(
     interrupted: bool = False,
     standalone_cancel: bool = False,
     suppress_running: bool = False,
+    stopped_with_parent: bool = False,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2873,6 +2910,7 @@ async def _emit_step(
     :param close_on_reply: Whether a text reply can close the turn without a status check.
     :param interrupted: Whether this step ended in a user cancellation.
     :param suppress_running: Whether this turn was already confirmed interrupted.
+    :param stopped_with_parent: Whether the interruption was a Stop of the parent session.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
@@ -2902,7 +2940,13 @@ async def _emit_step(
         close_status = (
             _STATUS_FAILED if _step_is_error_planner(step) and not interrupted else _STATUS_IDLE
         )
-        await _post_event(client, session_id, _status_event(close_status, cancelled=interrupted))
+        await _post_event(
+            client,
+            session_id,
+            _status_event(
+                close_status, cancelled=interrupted, stopped_with_parent=stopped_with_parent
+            ),
+        )
 
     return turn_active
 

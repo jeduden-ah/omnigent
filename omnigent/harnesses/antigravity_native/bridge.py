@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -44,6 +45,9 @@ _STATE_FILE = "state.json"
 _TURN_COMPLETION_FILE = "turn_completion.json"
 _INTERRUPT_CONFIRMATION_FILE = "interrupt_confirmation.json"
 _INTERRUPT_PENDING_FILE = "interrupt_pending.json"
+# One file per sub-agent that a Stop of its parent cancels; two processes write here.
+_SUB_AGENT_STOPS_DIR = "sub_agent_stops"
+SUB_AGENT_STOP_CONFIRMED = "confirmed"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
 # the tmux/TUI section at the end of this module). Written by the runner after
@@ -1632,6 +1636,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
         ):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
+        shutil.rmtree(bridge_dir / _SUB_AGENT_STOPS_DIR, ignore_errors=True)
 
 
 def read_bridge_state(bridge_dir: Path) -> AntigravityNativeBridgeState | None:
@@ -1786,6 +1791,56 @@ def clear_pending_agy_interrupt(bridge_dir: Path) -> None:
     """Finish a pending cancellation after its result has been recorded."""
     with contextlib.suppress(FileNotFoundError):
         (bridge_dir / _INTERRUPT_PENDING_FILE).unlink()
+
+
+def _sub_agent_stop_file(bridge_dir: Path, cascade_id: str) -> Path:
+    name = hashlib.sha256(cascade_id.encode()).hexdigest()
+    return bridge_dir / _SUB_AGENT_STOPS_DIR / f"{name}.json"
+
+
+def mark_sub_agent_stop(bridge_dir: Path, cascade_id: str, *, expires_at: str) -> None:
+    """
+    Note that a Stop of the parent is about to cancel this sub-agent.
+
+    The runner wakes a parent whose sub-agent was cancelled, but a parent that was
+    stopped along with it must stay stopped. A note that cannot be written costs only
+    that: the parent is woken.
+
+    :param cascade_id: The sub-agent's agy conversation id.
+    :param expires_at: ISO time by which the Stop has confirmed or cleared the note.
+    """
+    path = _sub_agent_stop_file(bridge_dir, cascade_id)
+    try:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        _write_private_json(path, {"state": expires_at})
+    except OSError:
+        _logger.warning("Could not note a stopped agy sub-agent in %s", bridge_dir, exc_info=True)
+
+
+def confirm_sub_agent_stop(bridge_dir: Path, cascade_id: str) -> None:
+    """Keep the note once the Stop has succeeded, unless the sub-agent already used it."""
+    if read_sub_agent_stop(bridge_dir, cascade_id) is not None:
+        mark_sub_agent_stop(bridge_dir, cascade_id, expires_at=SUB_AGENT_STOP_CONFIRMED)
+
+
+def clear_sub_agent_stop(bridge_dir: Path, cascade_id: str) -> None:
+    """Drop the note: the Stop failed, or the sub-agent has ended."""
+    with contextlib.suppress(OSError):
+        _sub_agent_stop_file(bridge_dir, cascade_id).unlink()
+
+
+def read_sub_agent_stop(bridge_dir: Path, cascade_id: str) -> str | None:
+    """
+    Return a sub-agent's note, or ``None`` when no Stop of its parent cancelled it.
+
+    :returns: :data:`SUB_AGENT_STOP_CONFIRMED`, or the ISO time by which the Stop decides.
+    """
+    try:
+        data = _read_owned_json_object(_sub_agent_stop_file(bridge_dir, cascade_id))
+    except OSError:
+        return None
+    state = data.get("state") if data is not None else None
+    return state if isinstance(state, str) and state else None
 
 
 def read_confirmed_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str] | None:

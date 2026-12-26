@@ -232,6 +232,8 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
+    :param stopped_with_parent: Whether a Stop of the parent cancelled this child, so its
+        cancellation must not start the parent again.
     """
 
     parent_session_id: str
@@ -253,6 +255,7 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    stopped_with_parent: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -798,6 +801,8 @@ def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
     :returns: Whether the parent needs a separate Omnigent wake.
     """
     if entry.wrapper_label == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE:
+        if entry.stopped_with_parent and entry.status == "cancelled":
+            return False  # the result waits in the inbox for the person's next message
         # agy resumes its own parent when a native child cascade completes.
         return entry.status != "completed"
     return not is_codex_native_subagent_wrapper(entry.wrapper_label)

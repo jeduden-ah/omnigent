@@ -489,7 +489,7 @@ def test_users_config_is_where_gh_looks_for_it_on_this_platform(
     assert Path(os.readlink(_session_gh_dir() / "config.yml")) == users_gh / "config.yml"
 
 
-@pytest.mark.parametrize("obstacle", ["no links", "no directory"])
+@pytest.mark.parametrize("obstacle", ["no links", "no directory", "no home"])
 def test_sessions_use_the_users_gh_when_their_own_config_cannot_be_made(
     opted_in_host: fixtures._SelfHostedHost,
     answers: dict[str, dict[str, Any] | None],
@@ -505,6 +505,8 @@ def test_sessions_use_the_users_gh_when_their_own_config_cannot_be_made(
 
     if obstacle == "no links":
         monkeypatch.setattr(Path, "symlink_to", fail)
+    elif obstacle == "no home":
+        monkeypatch.setattr(h, "gh_config_dir", lambda: Path("~nobody-here").expanduser())
     else:
         (opted_in_host.home / "data").mkdir(exist_ok=True)
         (opted_in_host.home / "data" / "run").write_text("in the way")
@@ -535,7 +537,7 @@ def test_credential_command_of_a_sandboxed_agent_gets_the_sessions_gh_config(
     source = (
         CredentialSourceSpec(kind="command", command=command)
         if command
-        else CredentialSourceSpec(kind="env", env="HOME")
+        else CredentialSourceSpec(kind="file", path="/token")
     )
     entry = CredentialProxyEntry(host="github.com", scheme="bearer", source=source)
     helper_env = {"PATH": os.environ["PATH"]}  # what an active sandbox lets through

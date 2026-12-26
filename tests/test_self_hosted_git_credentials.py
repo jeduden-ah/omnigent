@@ -613,7 +613,17 @@ def test_uninstall_removes_the_gh_logins_of_every_data_directory_it_finds(
     purge_one = ("--purge", "--no-backup", "--yes")
     _uninstall(opted_in_host, *purge_one, target="state", standalone=standalone)
     assert left.exists()  # its host keeps its helper too
-    _uninstall(opted_in_host, "--yes", standalone=True)
+    record = HostDaemonRecord(
+        pid=os.getpid(),
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=None,
+        started_at=0,
+    )
+    write_daemon_record(record, base_dir=other)
+    [warning] = _host_warnings(_uninstall(opted_in_host, "--yes", standalone=True))
+    assert warning["path"].startswith(str(other))
     assert not left.exists()
     assert (unrelated / "hosts.yml").read_text() == "mine"
 

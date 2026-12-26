@@ -68,6 +68,7 @@ import yaml
 from filelock import FileLock
 
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
+from omnigent.git_providers.github import gh_config_dir
 from omnigent.host.identity import HOST_TOKEN_ENV_VAR as _HOST_TOKEN_ENV_VAR
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.host.identity_env import HOST_GIT_CREDENTIALS_ENV_VAR, in_managed_sandbox
@@ -646,18 +647,6 @@ def start_self_hosted_setup(server_url: str, host_id: str) -> None:
     threading.Thread(target=_setup, name="self-hosted-git-setup", daemon=True).start()
 
 
-def _gh_config_dir() -> Path:
-    """The gh CLI config dir (``GH_CONFIG_DIR`` override, else ``~/.config/gh``)."""
-    override = (os.environ.get("GH_CONFIG_DIR") or "").strip()
-    if override:
-        return Path(override)
-    return _default_gh_config_dir()
-
-
-def _default_gh_config_dir() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "gh"
-
-
 def _session_gh_dir(host_arguments: list[str]) -> Path:
     """The gh config dir of one self-hosted host's sessions, named like its entry's lock."""
     return data_dir().absolute() / "run" / "gh" / _entry_lock_path(host_arguments).stem
@@ -667,23 +656,42 @@ def session_gh_config_dir(server_url: str, host_id: str) -> str | None:
     """``GH_CONFIG_DIR`` for the sessions of this host, ``None`` to leave it alone.
 
     An opted-in self-hosted host always sets it, connected or not, because a session
-    keeps its environment while the owner connects and disconnects GitHub.
+    keeps its environment while the owner connects and disconnects GitHub. The
+    exception is a machine where that directory cannot be made.
     """
     if not self_hosted_opt_in():
         return None
-    return str(_session_gh_dir(_host_arguments(server_url, host_id)))
+    directory = _prepare_session_gh_dir(_host_arguments(server_url, host_id))
+    return str(directory) if directory else None
 
 
-def _users_gh_dir() -> Path:
-    """The gh config dir of the user who runs a self-hosted host."""
-    directory = _gh_config_dir().absolute()
-    if not re.fullmatch(r".*/run/gh/[0-9a-f]{32}", directory.as_posix()):
-        return directory
-    # This host was started inside a session. That one's config links to the user's.
+def _leave_session_gh_config() -> None:
+    """Point a host that was started inside a session back at the user's gh config.
+
+    Done once at startup, because the outer session's directory can go at any time.
+    """
+    inherited = Path(os.environ.get("GH_CONFIG_DIR", ""))
+    if not re.fullmatch(r".*/run/gh/[0-9a-f]{32}", inherited.as_posix()):
+        return
+    del os.environ["GH_CONFIG_DIR"]
+    with contextlib.suppress(OSError):  # its config links to the user's
+        os.environ["GH_CONFIG_DIR"] = os.path.dirname(os.readlink(inherited / "config.yml"))
+
+
+def _prepare_session_gh_dir(host_arguments: list[str]) -> Path | None:
+    """The sessions' gh config dir with the user's settings, ``None`` if that fails."""
+    directory = _session_gh_dir(host_arguments)
     try:
-        return Path(os.readlink(directory / "config.yml")).parent
-    except OSError:
-        return _default_gh_config_dir().absolute()
+        users_dir = Path(gh_config_dir()).absolute()
+        with contextlib.suppress(OSError):  # gh cannot save through a link into no directory
+            users_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)
+        _link(directory / "config.yml", users_dir / "config.yml")
+    except (OSError, RuntimeError) as exc:  # RuntimeError: the home directory is unknown
+        _logger.warning("Sessions use your own gh login, not the owner's: %s", exc)
+        return None
+    return directory
 
 
 def _link(path: Path, target: Path) -> None:
@@ -695,14 +703,14 @@ def _link(path: Path, target: Path) -> None:
         staged.unlink(missing_ok=True)
         staged.symlink_to(target)
         os.replace(staged, path)
-    except OSError as exc:
-        _logger.warning("Could not link %s to %s: %s", path, target, exc)
+    except OSError:
         path.unlink(missing_ok=True)
+        raise
 
 
-def _delete_stopped_session_gh_dirs(own: Path) -> None:
+def _delete_stopped_session_gh_dirs(own: Path | None = None) -> None:
     """Delete the gh logins of this data directory's hosts that no longer run."""
-    for directory in own.parent.glob("*"):
+    for directory in (data_dir() / "run" / "gh").absolute().glob("*"):
         if directory == own:
             continue
         lock = _take_if_stopped(_entry_lock_dir() / f"{directory.name}.lock")
@@ -712,14 +720,19 @@ def _delete_stopped_session_gh_dirs(own: Path) -> None:
 
 
 def _users_gh_hosts(hosts_path: Path) -> dict:
-    """The user's gh logins by host, empty if they are unreadable."""
+    """The user's gh logins by host that can be copied, empty if they are unreadable."""
     try:
-        return dict(yaml.safe_load(hosts_path.read_text(encoding="utf-8")) or {})
+        hosts = dict(yaml.safe_load(hosts_path.read_text(encoding="utf-8")) or {})
     except FileNotFoundError:
         return {}
     except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         _logger.warning("Sessions get no other gh logins from %s: %s", hosts_path, exc)
         return {}
+    # gh renews such a login with a token that works once, so a copy would break it.
+    renewed = {host for host in hosts if "'refreshable_oauth_token'" in repr(hosts[host])}
+    if others := renewed - {"github.com"}:
+        _logger.warning("Sessions get no gh login for %s: gh renews it itself", sorted(others))
+    return {host: entry for host, entry in hosts.items() if host not in renewed}
 
 
 def _update_session_gh(host_arguments: list[str], data: dict | None) -> bool:
@@ -730,20 +743,20 @@ def _update_session_gh(host_arguments: list[str], data: dict | None) -> bool:
 
     :returns: ``True`` when sessions were signed in as the owner.
     """
-    users_dir, directory = _users_gh_dir(), _session_gh_dir(host_arguments)
-    _delete_stopped_session_gh_dirs(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    directory.chmod(0o700)
-    _link(directory / "config.yml", users_dir / "config.yml")
+    _delete_stopped_session_gh_dirs(_session_gh_dir(host_arguments))
+    directory = _prepare_session_gh_dir(host_arguments)
+    if directory is None:
+        return False
     hosts_path = directory / "hosts.yml"
+    users_hosts = Path(gh_config_dir()).absolute() / "hosts.yml"
     if vended := _vended_login(data):
         login, token = vended
         # gh auth logout and switch only know the accounts listed under "users".
         entry = {**_active_login(login, token), "users": {login: {"oauth_token": token}}}
-        hosts = {**_users_gh_hosts(users_dir / "hosts.yml"), "github.com": entry}
+        hosts = {**_users_gh_hosts(users_hosts), "github.com": entry}
         return _replace_gh_hosts(hosts_path, hosts)
     if (data and data.get("connected") is False) or not os.path.lexists(hosts_path):
-        _link(hosts_path, users_dir / "hosts.yml")
+        _link(hosts_path, users_hosts)
     return False
 
 
@@ -773,7 +786,7 @@ def _write_gh_hosts(login: str, token: str) -> bool:
 
     :returns: ``True`` when written; ``False`` on any filesystem error.
     """
-    hosts_path = _gh_config_dir() / "hosts.yml"
+    hosts_path = Path(gh_config_dir()) / "hosts.yml"
     # Merge into the existing document so other hosts / accounts are preserved. A
     # missing, unreadable, or non-mapping file is treated as empty (never a
     # failure) — the worst case is starting a fresh map.
@@ -837,7 +850,7 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     re-fetched on each host launch, so a long-lived session should relaunch to
     refresh it.
 
-    Best-effort: a no-op when credentials are not enabled for this host (see
+    Best-effort: signs nobody in when credentials are not enabled for this host (see
     :func:`self_hosted_opt_in`), the broker is
     unreachable, or the owner hasn't linked GitHub (any ambient gh auth is left
     untouched). Never raises.
@@ -848,13 +861,15 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
         token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip() or None
         if token is None:
             return False
-    elif self_hosted_opt_in():
+    else:
         with _never_raises():
+            _leave_session_gh_config()
+            if not self_hosted_opt_in():
+                _delete_stopped_session_gh_dirs()
+                return False
             host_arguments = _host_arguments(server_url, host_id)
             _claim_entry(host_arguments)
             return _update_session_gh(host_arguments, _fetch(server_url, host_id, None))
-        return False
-    else:
         return False
     vended = _vended_login(_fetch(server_url, host_id, token))
     return vended is not None and _write_gh_hosts(*vended)

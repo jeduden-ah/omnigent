@@ -558,18 +558,36 @@ remove_git_credential_helper() {
   fi
 }
 
-# Remove the GitHub logins the hosts of data directory $1 gave gh in their sessions.
+# Remove the GitHub logins the hosts of data directory $1 gave gh in their sessions. The
+# path can come from a git config, so follow no link and delete only what a host makes.
 remove_session_gh_logins() {
-  path="$1/run/gh"
-  [ -d "$path" ] || return 0
-  HOST_WAS_OPTED_IN=true
-  if [ "$DRY_RUN" = true ]; then
-    record_action gh_token "$path" remove reported "" "would remove the GitHub token of the sessions"
-  elif rm -rf "$path"; then
-    record_action gh_token "$path" remove done "" "removed the GitHub token of the sessions"
-  else
-    record_action gh_token "$path" remove failed "" "could not delete the directory"
-  fi
+  [ ! -L "$1/run" ] && [ ! -L "$1/run/gh" ] || return 0
+  for path in "$1"/run/gh/*; do
+    [ -d "$path" ] && [ ! -L "$path" ] || continue
+    printf '%s\n' "${path##*/}" | grep -Eqx '[0-9a-f]{32}' || continue
+    HOST_WAS_OPTED_IN=true
+    if [ "$DRY_RUN" = true ]; then
+      record_action gh_token "$path" remove reported "" "would remove the GitHub token of the sessions"
+    elif rm -rf "$path"; then
+      record_action gh_token "$path" remove done "" "removed the GitHub token of the sessions"
+    else
+      record_action gh_token "$path" remove failed "" "could not delete the directory"
+    fi
+  done
+}
+
+# Print the data directory of each credential helper in file $1. Undoes the quoting that
+# helper_end_for describes.
+helper_data_dirs() {
+  awk -v marker=" -m $GIT_HELPER_MODULE " '
+    /^[ \t]*helper[ \t]*=/ && index($0, marker) && match($0, / --data-dir .*"$/) {
+      dir = substr($0, RSTART + 12, RLENGTH - 13)
+      gsub(/\\"/, "\"", dir); gsub(/\\\\/, "\\", dir)
+      if (dir ~ /^\047.*\047$/) dir = substr(dir, 2, length(dir) - 2)
+      gsub(/\047"\047"\047/, "\047", dir)
+      if (dir ~ /^\//) print dir
+    }
+  ' "$1"
 }
 
 # The file `git config --global` writes, as Omnigent resolves it.
@@ -623,6 +641,8 @@ cleanup_github_credentials() {
     helper_end="$(helper_end_for "$data_dir")"
   fi
   git_configs="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  data_dirs="$(mktemp "${TMPDIR:-/tmp}/omnigent-uninstall-github.XXXXXX")" || return 1
+  printf '%s\n' "$data_dir" >"$data_dirs"
   recorded_git_configs >"$git_configs"
   if [ -s "$git_configs" ]; then
     HOST_WAS_OPTED_IN=true
@@ -633,16 +653,22 @@ cleanup_github_credentials() {
   while IFS= read -r path; do
     [ -f "$path" ] || continue
     if [ -r "$path" ]; then
+      [ -n "$helper_end" ] || helper_data_dirs "$path" >>"$data_dirs"
       remove_git_credential_helper "$path" "$helper_end"
     else
       record_action git_credential_helper "$path" remove skipped "" "cannot read the file"
     fi
   done <"$git_configs"
-  rm -f "$git_configs"
-  remove_session_gh_logins "$data_dir"
+  sort -u -o "$data_dirs" "$data_dirs"
+  while IFS= read -r path; do
+    remove_session_gh_logins "$path"
+  done <"$data_dirs"
   if [ "$HOST_WAS_OPTED_IN" = true ]; then
-    warn_about_running_hosts "$data_dir"
+    while IFS= read -r path; do
+      warn_about_running_hosts "$path"
+    done <"$data_dirs"
   fi
+  rm -f "$git_configs" "$data_dirs"
 }
 
 # Only a warning: the pid in a record can belong to another process by now.

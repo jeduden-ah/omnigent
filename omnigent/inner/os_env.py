@@ -278,8 +278,9 @@ def _build_credential_proxy_parent_env(
     ``file:`` / ``command:`` sources run against the same filtered
     baseline the sandbox helper gets (so a ``command`` source can't
     enumerate the parent's full secret-bearing environment), with the
-    one narrow addition that ``env:`` sources need: their referenced
-    variable, lifted from the real parent environment.
+    narrow additions they need: the variable an ``env:`` source references
+    and, for ``command:`` sources such as ``gh auth token``, the session's
+    ``GH_CONFIG_DIR``, both lifted from the real parent environment.
 
     :param helper_env: The filtered helper environment from
         :func:`build_helper_env`.
@@ -295,6 +296,8 @@ def _build_credential_proxy_parent_env(
             value = parent_env.get(entry.source.env)
             if value is not None:
                 resolved[entry.source.env] = value
+        elif entry.source.kind == "command" and "GH_CONFIG_DIR" in parent_env:
+            resolved["GH_CONFIG_DIR"] = parent_env["GH_CONFIG_DIR"]
     return resolved
 
 

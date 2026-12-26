@@ -243,12 +243,21 @@ as you everywhere else, for example in your own terminal. In a session:
 - gh uses your own settings and aliases. A change made with `gh config set` or
   `gh alias set` changes your own `config.yml`.
 - Your logins for other hosts, such as GitHub Enterprise, work too. They are copied
-  from your `hosts.yml` every 30 minutes. A `gh auth login` for another host inside
-  a session lasts only until the next copy, so do it in your own terminal.
+  from your `hosts.yml` every 30 minutes, so a new login shows up in sessions only at
+  the next copy. A `gh auth login` for another host inside a session lasts only until
+  then, so do it in your own terminal.
 - Your own accounts on `github.com` are not available while the owner is connected.
   If the owner is not connected, gh uses your own logins.
 - `GH_CONFIG_DIR`, `GH_TOKEN` or `GITHUB_TOKEN` still win if you set them inside the
   session or forward them with `OMNIGENT_SESSION_ENV_PASSTHROUGH`.
+
+Do not run `gh auth logout`, `gh auth login` or `gh auth refresh` in a session. The
+system keyring is shared, and so are the copied logins. A logout in a session removes
+your own keyring login for the same account and host, and revokes its token on GitHub
+if gh created it. The other two replace your own login.
+
+If your gh config directory does not exist yet, the host creates it, empty, so that gh
+can save settings there. It changes nothing else in it.
 
 If gh keeps its config somewhere else, set `GH_CONFIG_DIR` for the host process. The
 host then reads your settings and logins from there.
@@ -260,18 +269,34 @@ Omnigent to a version with this feature, keep their old environment. Restart the
 
 - If your `hosts.yml` exists but cannot be read or parsed, sessions get the owner's
   login without your logins for other hosts. The host logs a warning.
+- A login for another host that gh renews by itself (`refreshable_oauth_token` in
+  `hosts.yml`) is not available in sessions while the owner is connected. Its refresh
+  token works only once, so two copies would break each other. The host logs a warning.
+- If the host cannot create the directory or its symbolic links, for example on Windows
+  without the right to create links, sessions use your own gh login. The host logs a
+  warning.
+- `gh auth token --user <login>` and `gh auth token --secure-storage` look in your
+  system keyring first, so in a session they can print your own token. Other gh
+  commands use the owner's token.
+- If you chose another `github.com` account for a repository in the pull request panel
+  and its login is not in the system keyring, the panel uses the owner's account
+  without saying so.
 - An MCP server that runs as a command and has no `env` in its configuration does not
   get `GH_CONFIG_DIR`. If it runs gh, gh uses your own login. To change that, add an
   `env` entry to the server; it then gets the whole environment of the session.
 - Agents in an active sandbox get neither `GH_CONFIG_DIR` nor access to the
-  directory, so gh is not signed in there.
+  directory, so gh is not signed in there. A `credential_proxy` command such as
+  `gh auth token` runs outside the sandbox and gets the owner's token.
 - The Copilot harness falls back to the `gh` login when no Copilot token is
   configured, and then gets the token of your GitHub App. The permissions in
   [Step 4](#step-4--permissions) do not include Copilot. Store your own token with `omnigent setup`, or set
   `COPILOT_GITHUB_TOKEN`.
 - Disconnecting does not revoke a token that a session already read. It can work for
   up to 8 hours. The token of a stopped host stays in the data directory until
-  another host of that directory starts, or you uninstall.
+  another host of that directory starts, with or without the variable, or you
+  uninstall.
+- The uninstaller finds other data directories through the credential helpers in your
+  git config. If a data directory has no helper there, delete its `run/gh` by hand.
 - The uninstaller does not stop every running host, and a host that keeps running
   writes the GitHub token back. Stop your hosts first with `omnigent host stop`, and
   a host service with `omnigent host disable`. The uninstaller warns if a process

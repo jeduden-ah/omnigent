@@ -640,11 +640,14 @@ def test_uninstall_follows_no_link_to_a_gh_login(
     moved = opted_in_host.home / "elsewhere"
     (other / linked).rename(moved)
     (other / linked).symlink_to(moved)
+    sibling = left.with_name("b" * 32)
+    sibling.mkdir()
     _standalone_install(opted_in_host)
     actions = _uninstall(opted_in_host, "--yes", standalone=True)
     assert "omnigent" not in opted_in_host.gitconfig.read_text()
     assert (left / "hosts.yml").read_text() == "ghu_left"
-    [skipped] = [action for action in actions if action["artifact"] == "gh_token"]
+    skipped, *others = [action for action in actions if action["artifact"] == "gh_token"]
+    assert sibling.exists() == (linked in ("run", "run/gh")) == (not others)
     assert (skipped["path"], skipped["status"]) == (str(other / linked), "skipped")
 
 

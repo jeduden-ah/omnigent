@@ -60,8 +60,10 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import yaml
@@ -695,16 +697,18 @@ def _prepare_session_gh_dir(host_arguments: list[str]) -> Path | None:
 
 
 def _link(path: Path, target: Path) -> None:
-    """Make *path* a link to *target* in one step, or remove it if that fails."""
+    """Make *path* a link to *target* in one step. A failure removes a file, not a link."""
     if path.is_symlink() and os.readlink(path) == str(target):
         return
-    staged = path.with_name(f".{path.name}.link")
+    # A session launch and the refresher can both be here, so each has its own name.
+    staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
-        staged.unlink(missing_ok=True)
         staged.symlink_to(target)
         os.replace(staged, path)
     except OSError:
-        path.unlink(missing_ok=True)
+        staged.unlink(missing_ok=True)
+        if not path.is_symlink():
+            path.unlink(missing_ok=True)
         raise
 
 
@@ -728,11 +732,28 @@ def _users_gh_hosts(hosts_path: Path) -> dict:
     except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         _logger.warning("Sessions get no other gh logins from %s: %s", hosts_path, exc)
         return {}
-    # gh renews such a login with a token that works once, so a copy would break it.
-    renewed = {host for host in hosts if "'refreshable_oauth_token'" in repr(hosts[host])}
-    if others := renewed - {"github.com"}:
-        _logger.warning("Sessions get no gh login for %s: gh renews it itself", sorted(others))
-    return {host: entry for host, entry in hosts.items() if host not in renewed}
+    copied = {host: _without_renewed_accounts(entry) for host, entry in hosts.items()}
+    if changed := [host for host in hosts if copied[host] != hosts[host] and host != "github.com"]:
+        _logger.warning("Sessions lack the gh logins for %s that gh renews itself", changed)
+    return {host: entry for host, entry in copied.items() if entry is not None}
+
+
+def _without_renewed_accounts(entry: Any) -> Any:
+    """A host's *entry* in ``hosts.yml``, ``None`` if its active account cannot be copied.
+
+    gh renews some logins with a token that works once, so a copy would break them.
+    """
+    users = entry.get("users") if isinstance(entry, dict) else None
+    if not isinstance(users, dict):
+        return entry
+    kept = {
+        login: account
+        for login, account in users.items()
+        if not (isinstance(account, dict) and "refreshable_oauth_token" in account)
+    }
+    if len(kept) == len(users):
+        return entry
+    return {**entry, "users": kept} if entry.get("user") in kept else None
 
 
 def _update_session_gh(host_arguments: list[str], data: dict | None) -> bool:
@@ -745,9 +766,11 @@ def _update_session_gh(host_arguments: list[str], data: dict | None) -> bool:
     """
     _delete_stopped_session_gh_dirs(_session_gh_dir(host_arguments))
     directory = _prepare_session_gh_dir(host_arguments)
+    hosts_path = _session_gh_dir(host_arguments) / "hosts.yml"
     if directory is None:
+        if not hosts_path.is_symlink() and hosts_path.is_file():
+            hosts_path.unlink()  # it holds the owner's token
         return False
-    hosts_path = directory / "hosts.yml"
     users_hosts = Path(gh_config_dir()).absolute() / "hosts.yml"
     if vended := _vended_login(data):
         login, token = vended

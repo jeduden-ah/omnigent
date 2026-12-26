@@ -561,10 +561,20 @@ remove_git_credential_helper() {
 # Remove the GitHub logins the hosts of data directory $1 gave gh in their sessions. The
 # path can come from a git config, so follow no link and delete only what a host makes.
 remove_session_gh_logins() {
-  [ ! -L "$1/run" ] && [ ! -L "$1/run/gh" ] || return 0
+  [ -d "$1/run/gh" ] || return 0
+  linked="is a symbolic link; delete the GitHub token of the sessions behind it by hand"
+  for path in "$1/run" "$1/run/gh"; do
+    [ -L "$path" ] || continue
+    record_action gh_token "$path" remove skipped "" "$linked"
+    return 0
+  done
   for path in "$1"/run/gh/*; do
-    [ -d "$path" ] && [ ! -L "$path" ] || continue
+    [ -d "$path" ] || continue
     printf '%s\n' "${path##*/}" | grep -Eqx '[0-9a-f]{32}' || continue
+    if [ -L "$path" ]; then
+      record_action gh_token "$path" remove skipped "" "$linked"
+      continue
+    fi
     HOST_WAS_OPTED_IN=true
     if [ "$DRY_RUN" = true ]; then
       record_action gh_token "$path" remove reported "" "would remove the GitHub token of the sessions"
@@ -677,7 +687,7 @@ warn_about_running_hosts() {
     [ -f "$record" ] || continue
     pid="$(awk -F '[:,]' '/^ *"pid":/ { print $2 + 0; exit }' "$record" 2>/dev/null)"
     if [ "${pid:-0}" -gt 0 ] && is_pid_alive "$pid"; then
-      record_action host "$record" stop reported "" "pid $pid may be an Omnigent host that is still running and would write the GitHub token back; stop it and run the uninstall again"
+      record_action host "$record" stop reported "" "pid $pid may be an Omnigent host that is still running and would write the GitHub token back; stop it, run the uninstall again and delete $1/run/gh"
     fi
   done
 }

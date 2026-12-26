@@ -272,6 +272,9 @@ Omnigent to a version with this feature, keep their old environment. Restart the
 - A login for another host that gh renews by itself (`refreshable_oauth_token` in
   `hosts.yml`) is not available in sessions while the owner is connected. Its refresh
   token works only once, so two copies would break each other. The host logs a warning.
+  Other accounts on that host stay available unless this one is the active account.
+- The pull request panel does not recognise a GitHub Enterprise host whose login was
+  left out for that reason, unless `GH_HOST` or a configured instance names it.
 - If the host cannot create the directory or its symbolic links, for example on Windows
   without the right to create links, sessions use your own gh login. The host logs a
   warning.
@@ -287,6 +290,10 @@ Omnigent to a version with this feature, keep their old environment. Restart the
 - Agents in an active sandbox get neither `GH_CONFIG_DIR` nor access to the
   directory, so gh is not signed in there. A `credential_proxy` command such as
   `gh auth token` runs outside the sandbox and gets the owner's token.
+- Such a command runs once, so the sandboxed agent loses access to GitHub when the token
+  expires, after at most 8 hours, and needs a restart.
+- While GitHub is connected, such a command can fail if it names one of your own accounts
+  or needs a login that gh renews by itself.
 - The Copilot harness falls back to the `gh` login when no Copilot token is
   configured, and then gets the token of your GitHub App. The permissions in
   [Step 4](#step-4--permissions) do not include Copilot. Store your own token with `omnigent setup`, or set
@@ -300,7 +307,8 @@ Omnigent to a version with this feature, keep their old environment. Restart the
 - The uninstaller does not stop every running host, and a host that keeps running
   writes the GitHub token back. Stop your hosts first with `omnigent host stop`, and
   a host service with `omnigent host disable`. The uninstaller warns if a process
-  may be a host that still runs. In that case stop it and run the uninstall again.
+  may be a host that still runs. In that case stop it, run the uninstall again and
+  delete the `run/gh` directory that the warning names.
   It also names a host service that is still installed, with the command that
   removes it.
 - If you unset the variable and restart the host, the server stops giving it

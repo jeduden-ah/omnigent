@@ -833,6 +833,53 @@ def test_a_stop_marks_the_sub_agents_it_cancels_until_it_fails(
     assert bridge.read_sub_agent_stop(tmp_path, _RUNNING_CASCADE_ID) is None
 
 
+@pytest.mark.parametrize("fault", ["rejects-once", "hangs-once", "had-finished", "rejects"])
+def test_a_failed_cancel_of_one_sub_agent_does_not_spare_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Stop fails only when a sub-agent still runs at the deadline."""
+    _bridge(tmp_path)
+    parent = {
+        "parentConversationId": _CONVERSATION_ID,
+        "rootConversationId": _CONVERSATION_ID,
+    }
+    children = [f"0b0f6a51-5f0e-4a43-9d0c-2f6b1f6a7c1{index}" for index in range(3)]
+    summaries = {_CONVERSATION_ID: _summary("IDLE", "2026-06-01T12:00:00Z")} | {
+        child: _summary("RUNNING", "2026-06-01T12:00:00Z") | {"trajectoryMetadata": parent}
+        for child in children
+    }
+    faulty: list[str] = []
+    _install_transport(monkeypatch, [])
+
+    def _agy(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/CancelCascadeInvocation"):
+            return httpx.Response(200, json={"trajectorySummaries": summaries})
+        cascade_id = json.loads(request.content)["cascadeId"]
+        # The first one asked for is the faulty one, whatever the order is.
+        if not faulty or (fault == "rejects" and cascade_id == faulty[0]):
+            faulty.append(cascade_id)
+            if fault == "had-finished":
+                summaries[cascade_id]["status"] = "CASCADE_RUN_STATUS_IDLE"
+            if fault == "hangs-once":
+                time.sleep(request.extensions["timeout"]["read"])
+                raise httpx.ReadTimeout("no answer", request=request)
+            return httpx.Response(500, json={})
+        summaries[cascade_id]["status"] = "CASCADE_RUN_STATUS_IDLE"
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_agy))
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path, deadline=time.monotonic() + 1.5, idle_stop_confirmed=True
+    )
+
+    running = [
+        child for child in children if summaries[child]["status"] == "CASCADE_RUN_STATUS_RUNNING"
+    ]
+    assert running == (faulty[:1] if fault == "rejects" else [])
+    assert stopped == (None if fault == "rejects" else _CONVERSATION_ID)
+
+
 def test_a_new_launch_drops_the_marks_of_the_last_one(tmp_path: Path) -> None:
     _bridge(tmp_path)
     bridge.mark_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID, expires_at="2026-06-01T12:00:00Z")

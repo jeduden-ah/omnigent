@@ -4058,7 +4058,11 @@ def send_interaction_keys_via_tui(
     manual dismissal; the RPC state cannot safely distinguish that stale menu
     from an active composer.
 
-    Each argument is a tmux ``send-keys`` key argument — a bare ``"1"`` / ``"4"``
+    The first argument names the prompt: ``agy-permission:<choice>`` alone, or
+    ``agy-question:<text>`` before the keys. Keys go out only while that prompt is on
+    screen, since another menu would take them as its own answer.
+
+    Each other argument is a tmux ``send-keys`` key argument — a bare ``"1"`` / ``"4"``
     selects a numbered option, ``"Enter"`` confirms, ``"Escape"`` cancels — sent
     in order as ONE ``send-keys`` invocation so the digit and its Enter cannot be
     reordered or split across the pane's input handling. Keys are interpreted by
@@ -4069,15 +4073,19 @@ def send_interaction_keys_via_tui(
     the user's behalf.
 
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
-    :param keys: Ordered tmux key arguments, e.g. ``("1", "Enter")`` to approve.
+    :param keys: The prompt's name and its keys, e.g. ``("agy-permission:approve",)``
+        or ``("agy-question:Which colour?", "1", "Enter")``.
     :returns: None.
-    :raises RuntimeError: When the tmux target is not advertised, the agy TUI has
-        exited, the pane cannot be read, agy is waiting on its workspace-trust menu,
-        or the ``send-keys`` invocation fails.
+    :raises RuntimeError: When the named prompt is not on screen, the tmux target is
+        not advertised, the agy TUI has exited, the pane cannot be read, agy is waiting on
+        its workspace-trust menu, or the ``send-keys`` invocation fails.
     """
     if not keys:
         raise RuntimeError("antigravity-native TUI selection requires at least one key")
-    from omnigent.server.routes._antigravity_elicitation import AGY_PERMISSION_CHOICE_PREFIX
+    from omnigent.server.routes._antigravity_elicitation import (
+        AGY_PERMISSION_CHOICE_PREFIX,
+        AGY_QUESTION_PREFIX,
+    )
 
     first_key = keys[0]
     permission_choice = (
@@ -4099,6 +4107,12 @@ def send_interaction_keys_via_tui(
     pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
     if permission_choice is not None:
         keys = tuple(_agy_permission_menu_keys(pane, permission_choice))
+    elif first_key.startswith(AGY_QUESTION_PREFIX) and _agy_question_shown(
+        pane, first_key.removeprefix(AGY_QUESTION_PREFIX)
+    ):
+        keys = keys[1:]
+    else:
+        raise RuntimeError("agy does not show the answered question, so no keys were sent")
     if not keys:
         return  # nothing safe to send (a reject with no menu on screen)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, *keys)
@@ -4133,6 +4147,9 @@ def interrupt_turn_via_tui(
     )
 
 
+# How agy draws a question with no others after it, and the end of its footer.
+_AGY_SINGLE_QUESTION_PREFIX = "Question 1/1:"
+_AGY_QUESTION_FOOTER_END = "esc Skip"
 # A numbered row of agy's selection menu: "> 1. Yes, run command", "  4. No, cancel".
 _AGY_MENU_ROW_RE = re.compile(r"^(?:>\s*)?(\d+)\.\s+(\S.*)$")
 
@@ -4182,6 +4199,31 @@ def _agy_menu_rows(lines: list[str], footer: int) -> list[tuple[str, str]]:
         else:
             break
     return list(reversed(options))
+
+
+def _agy_question_shown(pane: str, question: str) -> bool:
+    """
+    Whether agy's open menu asks exactly *question* and nothing after it.
+
+    agy 1.5.25 and 1.6.1 draw ``Question 1/1: <text>`` over the numbered options and a
+    footer that ends in ``esc Skip``. In a list of questions the digit moves on to the
+    next one, which would take the Enter, so ``1/2`` does not count. Blanks are ignored,
+    since agy wraps the text.
+
+    :param pane: The captured pane.
+    :param question: The question's text, e.g. ``"Which colour do you like?"``.
+    """
+    lines = pane.splitlines()
+    footer = _agy_menu_footer_index(lines)
+    if footer is None or not _agy_unbordered(lines[footer]).endswith(_AGY_QUESTION_FOOTER_END):
+        return False
+    rows = [_agy_unbordered(line) for line in lines[:footer]]
+    starts = [i for i, row in enumerate(rows) if row.startswith(_AGY_SINGLE_QUESTION_PREFIX)]
+    if not starts:
+        return False
+    shown = "".join("".join(rows[starts[-1] :]).split())
+    asked = "".join(f"{_AGY_SINGLE_QUESTION_PREFIX}{question}".split())
+    return shown.startswith((f"{asked}1.", f"{asked}>1."))
 
 
 def _agy_permission_menu_keys(pane: str, choice: str) -> list[str]:

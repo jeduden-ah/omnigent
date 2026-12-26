@@ -390,6 +390,9 @@ _AGY_TUI_PERMISSION_APPROVE = f"{AGY_PERMISSION_CHOICE_PREFIX}approve"
 _AGY_TUI_PERMISSION_SESSION_ALLOW = f"{AGY_PERMISSION_CHOICE_PREFIX}session"
 _AGY_TUI_PERMISSION_PERSIST_ALLOW = f"{AGY_PERMISSION_CHOICE_PREFIX}persist"
 _AGY_TUI_PERMISSION_REJECT = f"{AGY_PERMISSION_CHOICE_PREFIX}reject"
+# Goes before a question's keys, with the question's text; the bridge types them only
+# while agy shows that question.
+AGY_QUESTION_PREFIX = "agy-question:"
 # Confirms a typed question answer.
 _AGY_TUI_CONFIRM_KEY = "Enter"
 

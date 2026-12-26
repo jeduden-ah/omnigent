@@ -64,6 +64,7 @@ from omnigent.harnesses.antigravity_native.rpc import (
 )
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
 from omnigent.server.routes._antigravity_elicitation import (
+    AGY_QUESTION_PREFIX,
     to_elicitation_params,
     to_interaction_payload,
     to_tui_selection_keys,
@@ -352,6 +353,16 @@ async def _step_still_waiting(get_steps: GetSteps, interaction: PendingInteracti
     )
 
 
+def _question_key(interaction: PendingInteraction) -> list[str]:
+    """The key that names a question, so its answer is typed into no other menu."""
+    if interaction["kind"] != "ask_question":
+        return []
+    questions = interaction["spec"].get("questions")
+    first = questions[0] if isinstance(questions, list) and questions else None
+    text = first.get("question") if isinstance(first, dict) else None
+    return [f"{AGY_QUESTION_PREFIX}{text if isinstance(text, str) else ''}"]
+
+
 async def bridge_interaction(
     cascade_id: str,
     pending: PendingInteraction,
@@ -501,7 +512,7 @@ async def bridge_interaction(
             # the terminal still has a menu that can safely consume these keys.
             if keys and await _step_still_waiting(get_steps, fresh):
                 try:
-                    await inject_tui(keys)
+                    await inject_tui([*_question_key(fresh), *keys])
                 except Exception as tui_exc:
                     # Best-effort TUI dismissal — the backend step is already
                     # answered, so never undo a delivered verdict over a flaky pane.

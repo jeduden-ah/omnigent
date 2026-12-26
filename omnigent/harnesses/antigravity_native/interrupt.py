@@ -29,8 +29,12 @@ from omnigent.harnesses.antigravity_native.reader import (
     _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
+    _agy_pid_in_pane_subtree,
+    _answering_rpc_ports,
     _flag_value,
     _list_agy_pids,
+    _pane_pid,
+    _pid_rpc_ports,
     cancel_cascade_invocation,
     get_all_cascade_trajectories,
     resolve_language_server_port,
@@ -79,6 +83,22 @@ def agy_has_exited(bridge_dir: Path) -> bool:
     except (OSError, subprocess.SubprocessError, psutil.Error):
         return False
     return not any(log and Path(log).parent == bridge_dir for log in logs)
+
+
+def _pane_agy_rpc_port(bridge_dir: Path, *, deadline: float) -> int | None:
+    """
+    Return the RPC port of the agy in this session's own pane, or ``None``.
+
+    :func:`resolve_language_server_port` asks every agy on the host, which can take most
+    of a stop's time; it stays the fallback for a port not attributable to the pane.
+    """
+    pane = read_tmux_info(bridge_dir)
+    pane_pid = pane and _pane_pid(Path(pane["socket_path"]), pane["tmux_target"])
+    agy_pid = _agy_pid_in_pane_subtree(pane_pid) if pane_pid else None
+    if agy_pid is None:
+        return None
+    ports = _pid_rpc_ports(agy_pid)
+    return next(_answering_rpc_ports(ports, timeout_s=deadline - time.monotonic()), None)
 
 
 def stop_running_agy_turn(
@@ -202,6 +222,8 @@ def _stop_with_lock(
     should_cancel: Callable[[], bool] | None,
     idle_stop_confirmed: bool,
 ) -> str | None:
+    if port is None:
+        port = _pane_agy_rpc_port(bridge_dir, deadline=deadline)
     if port is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:

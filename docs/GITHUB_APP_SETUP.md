@@ -50,6 +50,69 @@ short-lived token minted from that user's authorization — never a shared PAT.
 
 ---
 
+## Encryption key for stored logins
+
+Omnigent stores users' GitHub logins encrypted, and **Connect GitHub** stays off
+until an encryption backend is configured. If you run AWS KMS or HashiCorp Vault,
+use that (see [`designs/CREDENTIAL_STORE.md`](../designs/CREDENTIAL_STORE.md)).
+Otherwise, give the server its own key.
+
+1. Generate a key of 32 random bytes in standard base64:
+
+   ```bash
+   openssl rand -base64 32
+   ```
+
+2. Set the output as `OMNIGENT_CREDENTIAL_ENC_KEY` in the server's environment
+   (not on hosts or runners), from your secret manager, and restart the server. URL-safe base64, hex and
+   other lengths are refused: with the GitHub App configured, the server then
+   stops at startup.
+3. Back up the key, apart from the database and its backups. Someone who has both
+   can read every stored login. Without the key, no stored login can be recovered.
+
+If you also configure KMS or Vault, set `OMNIGENT_CREDENTIAL_CIPHER` to `local`,
+`kms` or `vault` to choose one. Otherwise the server refuses to start. A backend
+cannot read what another one wrote, so after a switch every user has to reconnect.
+
+**When you upgrade**, check whether `OMNIGENT_CREDENTIAL_ENC_KEY` is already set in
+the server's environment. Earlier versions ignored it. Now, if the GitHub App or
+another feature that stores logins is configured, a leftover value next to KMS or
+Vault stops the server at startup until you remove it or set
+`OMNIGENT_CREDENTIAL_CIPHER`. A value in the wrong format stops it too.
+
+**What the key protects.** A stolen database or database backup does not reveal the
+logins. Someone who controls the server can read the key and decrypt them. Omnigent
+does not put the key in the environment of runners, agents or their tools, and it
+ignores or refuses the key when a sandbox's `env` setting names it.
+
+An agent without a sandbox can still find it. It runs as the same user as Omnigent, and
+the operating system shows that user the environment each process was started with (on
+Linux, in `/proc/<pid>/environ`). This applies to every Omnigent process that was
+started with the key: the server, and also a host or an `omnigent` command started from
+a shell that exports it, on any machine. So give the key only to the server process, do
+not export it in a shell profile or on host machines, and run the server on a separate
+machine if you do not trust the agents.
+
+`omnigent host enable` without a remote server also runs the server, so it saves the
+key in plain text in the service file: `~/.config/systemd/user/omnigent-host.service`
+on Linux, `~/Library/LaunchAgents/ai.omnigent.host.plist` on macOS. Only your user can
+read the file, but keep it out of backups that also hold the database.
+
+**After you change the key**, stop the local server before you start it again. Otherwise
+a server that is already running stays in use, with the old key. From a shell that has
+the new key, run `omnigent server stop`, then your start command. If you used
+`omnigent host enable`, run `omnigent host disable`, `omnigent server stop` and
+`omnigent host enable`, in that order.
+
+**If the key is wrong or changed**, GitHub access stops working for every user at
+once, as if they had all disconnected, and the server log shows
+`local cipher: could not decrypt`. Restore the old key before anyone reconnects: a
+reconnect overwrites that user's old login. The server accepts one key at a time, so
+you cannot rotate it gradually. After a deliberate change, every user has to
+reconnect.
+
+---
+
 ## Step 1 — Register the App
 
 Go to **Settings → Developer settings → GitHub Apps → New GitHub App**

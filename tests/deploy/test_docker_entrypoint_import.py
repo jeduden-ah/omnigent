@@ -19,10 +19,21 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.artifact_store.s3 import S3ArtifactStore
+from tests._helpers.credential_key import (  # noqa: F401 — registers the fixture
+    ENC_KEY_ENV_VAR,
+    KEY_BYTES,
+    configure_credential_env,
+    configure_databricks_connect_env,
+    configure_github_app_env,
+    encode_key,
+    key_fragments_in,
+    restore_process_state,
+)
 from tests._helpers.providers import isolate_provider_resolution
 
 _ENTRYPOINT_MODULE = "deploy.docker.entrypoint"
@@ -336,3 +347,71 @@ def test_build_app_mounts_mcp_registry_from_env(
 
     assert list(app.state.mcp_registry.services) == ["tracker"]
     assert "/v1/mcp-registry/services" in {route.path for route in app.routes}
+
+
+# ── credential store key ──────────────────────────────────────────────────
+
+
+@pytest.mark.usefixtures("restore_process_state")
+def test_build_app_enables_github_connect_with_the_env_key(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configure_github_app_env(monkeypatch)
+    configure_credential_env(monkeypatch, **{ENC_KEY_ENV_VAR: encode_key(KEY_BYTES)})
+
+    app = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+
+    assert TestClient(app).get("/v1/info").json()["enabled_connections"] == ["github"]
+
+
+@pytest.mark.usefixtures("restore_process_state")
+def test_missing_key_messages_name_the_format(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_github_app_env(monkeypatch)
+    configure_databricks_connect_env(monkeypatch)
+    configure_credential_env(monkeypatch)
+
+    _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+
+    # Migrations replace the root log handlers, so look at stderr as well.
+    lines = (caplog.text + "".join(capsys.readouterr())).splitlines()
+    for feature in ("GitHub App is configured", "Databricks Connect is configured"):
+        shown = [line for line in lines if feature in line]
+        assert shown
+        assert all("openssl rand -base64 32" in line for line in shown)
+
+
+@pytest.mark.usefixtures("restore_process_state")
+def test_main_stops_on_an_invalid_env_key_without_logging_it(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from deploy.docker.entrypoint import main
+
+    # 24 bytes: a valid AES key, but not the 32 bytes this setting requires.
+    short_key = encode_key(KEY_BYTES[:24])
+    configure_github_app_env(monkeypatch)
+    configure_credential_env(monkeypatch, **{ENC_KEY_ENV_VAR: short_key})
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'entrypoint.db'}")
+    serve = MagicMock()
+    monkeypatch.setattr("omnigent.server.graceful_shutdown.serve", serve)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+
+    with pytest.raises(SystemExit) as stopped:
+        main()
+
+    assert stopped.value.code == 1
+    serve.assert_not_called()
+    # Migrations replace the root log handlers, so the failure itself is on stderr.
+    logged = caplog.text + "".join(capsys.readouterr())
+    assert "failed to start" in logged
+    assert ENC_KEY_ENV_VAR in logged
+    assert key_fragments_in(logged, short_key) == []

@@ -350,9 +350,10 @@ with the redirect URL `<server_url>/v1/connections/databricks/callback` and the
 scopes `all-apis offline_access` (see
 [DATABRICKS_CONNECT.md](../../designs/DATABRICKS_CONNECT.md)). Set its client id and
 secret in `OMNIGENT_DATABRICKS_CLIENT_ID` and `OMNIGENT_DATABRICKS_CLIENT_SECRET`,
-and a credential-store key (`OMNIGENT_CREDENTIAL_KMS_KEY_ID` or
-`OMNIGENT_CREDENTIAL_VAULT_KEY`) to encrypt the stored tokens. The Apps entry
-point (`src/app.py`), `omnigent server`, and the Docker entry point all read these.
+and a credential-store key (`OMNIGENT_CREDENTIAL_KMS_KEY_ID`,
+`OMNIGENT_CREDENTIAL_VAULT_KEY` or `OMNIGENT_CREDENTIAL_ENC_KEY`) to encrypt the
+stored tokens. The Apps entry point (`src/app.py`), `omnigent server`, and the
+Docker entry point all read these.
 
 **Stop and resume.** A Sandbox stopped by its idle timeout is started in place on
 the session's next turn, and its host is re-bootstrapped. While a runner is

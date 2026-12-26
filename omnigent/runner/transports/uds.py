@@ -35,6 +35,7 @@ from pathlib import Path
 import httpx
 
 from omnigent.inner import _proc
+from omnigent.runner.identity import strip_server_secrets
 from omnigent.scheduled_context import add_scheduled_run_header
 
 
@@ -109,9 +110,7 @@ class RunnerSubprocess:
             "--log-level",
             "warning",
         ]
-        env: dict[str, str] | None = None
-        if self.extra_env:
-            env = {**os.environ, **self.extra_env}
+        env = strip_server_secrets({**os.environ, **(self.extra_env or {})})
         self._process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,

@@ -8,9 +8,11 @@ import logging
 import math
 import os
 import signal
+import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
@@ -92,18 +94,30 @@ RUNNER_SIGN_IN_PENDING_WAIT_S = 150.0
 OMNIGENT_SESSION_ENV_VAR = "OMNIGENT"
 OMNIGENT_SESSION_ENV_VALUE = "1"
 
-# Env vars carrying the runner's control-plane auth secret. The tunnel
-# binding token is seeded into the runner process by the launcher and
-# reused as the runner-side request auth token, but must never reach a
-# spawned child: the agent payload there could use it to impersonate the
-# runner. Stripped at every runner→child spawn boundary via
-# :func:`strip_runner_auth_secrets`.
-RUNNER_AUTH_SECRET_ENV_VARS: frozenset[str] = frozenset(
+# Secrets only the server uses: the credential store's encryption key, which
+# decrypts every user's stored logins. Unlike the binding token below, not even
+# the runner may have it, so whoever starts a runner removes it with
+# :func:`strip_server_secrets`. The older prefixes are listed because
+# ``omnigent/__init__`` copies them onto the current name in every process.
+SERVER_SECRET_ENV_VARS: frozenset[str] = frozenset(
     {
-        RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
-        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        "OMNIGENT_CREDENTIAL_ENC_KEY",
+        "OMNIGENTS_CREDENTIAL_ENC_KEY",
+        "OMNIAGENTS_CREDENTIAL_ENC_KEY",
     }
 )
+
+# Env vars that must never reach a child of the runner. The tunnel
+# binding token is seeded into the runner process by the launcher and
+# reused as the runner-side request auth token, but the agent payload in
+# a child could use it to impersonate the runner. The server's secrets
+# should not be in the runner at all; they are listed so that no
+# passthrough setting can admit them. Stripped at every runner→child
+# spawn boundary via :func:`strip_runner_auth_secrets`.
+RUNNER_AUTH_SECRET_ENV_VARS: frozenset[str] = SERVER_SECRET_ENV_VARS | {
+    RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
+    RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+}
 
 
 def runner_mcp_disabled_servers_active_harnesses(
@@ -181,6 +195,100 @@ def runner_sign_in_is_pending(connect_marker: Path, runner_id: str) -> bool:
         return math.isfinite(remaining) and 0 < remaining <= RUNNER_SIGN_IN_PENDING_WAIT_S
     except (OSError, ValueError, OverflowError):
         return False
+
+
+def strip_server_secrets(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of *env* without :data:`SERVER_SECRET_ENV_VARS`.
+
+    For processes that start a runner or a helper and may themselves have been
+    given the server's environment. Never apply it to the server's own launch.
+    """
+    return {key: value for key, value in env.items() if key not in SERVER_SECRET_ENV_VARS}
+
+
+# Guards the three names below and every move between them and ``os.environ``. It
+# is never held while the body of a :func:`server_secrets_withheld` block runs.
+# Reentrant, so that a signal handler cannot deadlock on its own thread.
+_withheld_lock = threading.RLock()
+# What was taken out of the environment.
+_withheld: dict[str, str] = {}
+# The names in ``_withheld`` that go back when the last open block closes.
+_withheld_by_blocks: set[str] = set()
+_open_blocks = 0
+
+
+def _withhold() -> list[str]:
+    """Move the secrets out of ``os.environ``. The caller holds the lock."""
+    taken = []
+    for name in SERVER_SECRET_ENV_VARS:
+        value = os.environ.pop(name, None)
+        if value is not None:
+            _withheld[name] = value
+            taken.append(name)
+    return taken
+
+
+def drop_server_secrets() -> None:
+    """Remove :data:`SERVER_SECRET_ENV_VARS` from this process for good.
+
+    For processes that never need them again, so that no child inherits them.
+    An open :func:`server_secrets_withheld` block does not bring them back.
+    """
+    with _withheld_lock:
+        _withhold()
+        _withheld.clear()
+        _withheld_by_blocks.clear()
+
+
+def withhold_server_secrets() -> None:
+    """Keep :data:`SERVER_SECRET_ENV_VARS` out of the programs this process starts.
+
+    This lasts for the life of the process, also when it is called inside a
+    :func:`server_secrets_withheld` block. The few places that need the secrets
+    read :func:`server_environment` instead of ``os.environ``.
+    """
+    with _withheld_lock:
+        _withhold()
+        _withheld_by_blocks.clear()
+
+
+@contextmanager
+def server_secrets_withheld() -> Iterator[None]:
+    """Apply :func:`withhold_server_secrets` to a block, as every CLI command does.
+
+    The environment belongs to the whole process, so when blocks overlap, also in
+    different threads, the secrets return when the last one closes.
+    """
+    global _open_blocks
+    with _withheld_lock:
+        _open_blocks += 1
+        _withheld_by_blocks.update(_withhold())
+    try:
+        yield
+    finally:
+        with _withheld_lock:
+            _open_blocks -= 1
+            if _open_blocks == 0:
+                for name in _withheld_by_blocks:
+                    os.environ[name] = _withheld.pop(name)
+                _withheld_by_blocks.clear()
+
+
+def server_environment() -> dict[str, str]:
+    """Return this process's environment with the server's secrets in it.
+
+    Only for the server itself and for starting a process that runs it.
+    """
+    with _withheld_lock:
+        return {**os.environ, **_withheld}
+
+
+def is_server_secret(name: str) -> bool:
+    """Whether *name* is in :data:`SERVER_SECRET_ENV_VARS`, in any spelling.
+
+    Windows ignores case when it looks up an environment variable.
+    """
+    return name.upper() in SERVER_SECRET_ENV_VARS
 
 
 def strip_runner_auth_secrets(env: Mapping[str, str]) -> dict[str, str]:

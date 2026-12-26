@@ -36,6 +36,7 @@ import click
 from omnigent.host import HOST_FATAL_EXIT_CODE, HOST_SIGTERM_EXIT_CODE
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes import types as _sandbox_types
+from omnigent.runner.identity import is_server_secret
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -58,6 +59,30 @@ in-sandbox dependency install. Providers layer their own override
 mechanisms (env var / server config) on top of this default."""
 
 _logger = logging.getLogger(__name__)
+
+
+def without_server_secrets(names: Sequence[str]) -> list[str]:
+    """Drop the server's own secrets from the variables to inject into a sandbox.
+
+    Every launcher that copies operator-listed names from the server's environment
+    passes them through here, so that an agent can never receive the key to
+    everyone's stored logins.
+
+    :param names: Configured variable names, e.g. ``["OPENAI_API_KEY"]``.
+    :returns: *names* without :data:`~omnigent.runner.identity.SERVER_SECRET_ENV_VARS`.
+    """
+    allowed = []
+    for name in names:
+        if is_server_secret(name):
+            _logger.warning(
+                "Not passing %s to the sandbox: only the server may have it. Remove it "
+                "from the sandbox env settings.",
+                name,
+            )
+        else:
+            allowed.append(name)
+    return allowed
+
 
 # Where the detached in-sandbox host writes its stdout and stderr.
 HOST_STDOUT_LOG_PATH: str = "/tmp/omnigent-host.log"

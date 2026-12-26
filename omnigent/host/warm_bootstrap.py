@@ -29,6 +29,7 @@ from omnigent.host.identity_env import (
     HOST_NAME_ENV_VAR,
     HOST_TOKEN_ENV_VAR,
 )
+from omnigent.runner.identity import strip_server_secrets
 
 ACTIVATION_DIR_ENV_VAR = "OMNIGENT_ACTIVATION_DIR"
 POD_UID_ENV_VAR = "OMNIGENT_POD_UID"
@@ -106,7 +107,7 @@ class Activation:
         if self.pod_uid != _pod_uid():
             raise BootstrapError("Activation targets a different Pod.")
         return {
-            **os.environ,
+            **strip_server_secrets(os.environ),
             HOST_ID_ENV_VAR: self.host_id,
             HOST_NAME_ENV_VAR: self.host_name,
             HOST_TOKEN_ENV_VAR: self.token,

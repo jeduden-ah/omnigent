@@ -26,6 +26,7 @@ import sys
 import uuid
 
 from omnigent.llms.adapters._content import redact_binary_payloads
+from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.tool_result_replay import (
     blocks_from_parsed_list,
     image_payloads_in_blocks,
@@ -1100,7 +1101,7 @@ def _claude_model_probe_invocation(
     command, launch_args = _claude_model_probe_launch(
         claude_config, extra_args, stream_input=stream_input
     )
-    env = dict(os.environ)
+    env = strip_runner_auth_secrets(os.environ)
     env.update(build_native_claude_terminal_env(claude_config))
     env.update(
         {

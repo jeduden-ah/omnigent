@@ -81,6 +81,11 @@ from omnigent.remote_launch import (
     no_online_runner_message,
     resolve_remote_launch_host,
 )
+from omnigent.runner.identity import (
+    SERVER_SECRET_ENV_VARS,
+    server_environment,
+    strip_runner_auth_secrets,
+)
 from omnigent.session_host import set_session_host
 from omnigent.spec.types import SkillSpec
 
@@ -9138,6 +9143,15 @@ async def _run_bang_command(
     host.output(_RText.from_markup(""))
     host.output(_RText.from_markup(f"  [{_BANG_ECHO_MARKUP}]! {escape(cmd)}[/]"))
 
+    for name in sorted(SERVER_SECRET_ENV_VARS & server_environment().keys()):
+        # Only on screen: the returned block goes to the model.
+        host.output(
+            _RText.from_markup(
+                f"   [{fmt.muted}]{name} is withheld from ! commands; run server commands "
+                f"in a normal shell[/{fmt.muted}]"
+            )
+        )
+
     loop = asyncio.get_running_loop()
     start = loop.time()
     try:
@@ -9147,6 +9161,8 @@ async def _run_bang_command(
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.DEVNULL,
             cwd=cwd or os.getcwd(),
+            # The output goes to the model.
+            env=strip_runner_auth_secrets(os.environ),
         )
     except OSError as exc:
         host.output(

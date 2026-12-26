@@ -38,6 +38,7 @@ from omnigent.process_logging import (
     child_logging_popen_kwargs,
     open_process_log_file,
 )
+from omnigent.runner.identity import server_environment
 from omnigent.telemetry.request_headers import client_identity_headers
 
 _logger = logging.getLogger(__name__)
@@ -806,7 +807,7 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
     # "browser auto-opens signed in + TUI auto-signed in" once
     # the spawned server's bootstrap fires.
     child_env = {
-        **os.environ,
+        **server_environment(),
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
     }

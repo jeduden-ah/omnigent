@@ -1001,13 +1001,17 @@ def _resolve_first_run_plan() -> _FirstRunPlan | None:
     # picked up). This persists *credentials* (the provider layer), NOT the
     # agent/harness pick — the pick stays ephemeral so it tracks whatever creds
     # are currently available.
-    _adopt_ambient_credentials()
+    from omnigent.runner.identity import server_secrets_withheld
 
-    plan = _pick_first_run_harness()
-    if plan is None:
-        ui.warn("Found no harnesses configured.")
-        _run_configure_harnesses_interactive()
+    # This starts agent CLIs. The caller may start the local server afterwards.
+    with server_secrets_withheld():
+        _adopt_ambient_credentials()
+
         plan = _pick_first_run_harness()
+        if plan is None:
+            ui.warn("Found no harnesses configured.")
+            _run_configure_harnesses_interactive()
+            plan = _pick_first_run_harness()
     return plan
 
 
@@ -2156,8 +2160,12 @@ def _extract_global_logging_flags(argv: list[str]) -> tuple[list[str], bool, boo
     is_eager=True,
     help="Show the version and exit.",
 )
-def cli() -> None:
+@click.pass_context
+def cli(ctx: click.Context) -> None:
     """Omnigent CLI."""
+    from omnigent.runner.identity import server_secrets_withheld
+
+    ctx.with_resource(server_secrets_withheld())
 
 
 # Names of every subcommand the click group owns. Used by
@@ -2312,8 +2320,17 @@ def _client_identity_headers() -> dict[str, str]:
 
 @capture_cli_entry
 def main() -> None:
+    """Console-script entry point: run the CLI without exposing the server's secrets."""
+    from omnigent.runner.identity import server_secrets_withheld
+
+    # The group does the same, but the checks before it start programs too.
+    with server_secrets_withheld():
+        _main()
+
+
+def _main() -> None:
     """
-    Console-script entry point for ``omnigent``.
+    Body of the console-script entry point for ``omnigent``.
 
     Dispatches to the click CLI for subcommands like ``run``,
     ``attach``, and ``server``. The removed top-level ad-hoc chat
@@ -4004,6 +4021,7 @@ def _build_host_daemon_env(
     )
 
     if not server_url:
+        from omnigent.runner.identity import server_environment
         from omnigent.telemetry.environment import CI_ENV_VARS
 
         # The local server detects CI and usage opt-outs in its own environment.
@@ -4018,7 +4036,7 @@ def _build_host_daemon_env(
         daemon_env_prefixes = (*_RUNNER_ENV_ALLOWLIST_PREFIXES, *_LOCAL_DAEMON_ENV_PREFIXES)
         env = {
             key: value
-            for key, value in os.environ.items()
+            for key, value in server_environment().items()
             if key in _RUNNER_ENV_ALLOWLIST
             or key in local_server_env_vars
             or key in _HOST_DAEMON_PROXY_ENV_ALLOWLIST
@@ -4052,6 +4070,11 @@ def _build_host_daemon_env(
 
     env.pop(DISPATCH_TRACEPARENT_ENV_VAR, None)
     env.pop(DISPATCH_TRACESTATE_ENV_VAR, None)
+    if server_url:
+        # Only the local daemon starts a server, which needs its own secrets.
+        from omnigent.runner.identity import strip_server_secrets
+
+        env = strip_server_secrets(env)
     from omnigent.cli_auth import PINNED_DATABRICKS_ORG_ENV_VAR
 
     env.pop(PINNED_DATABRICKS_ORG_ENV_VAR, None)
@@ -4508,6 +4531,7 @@ def _start_cli_runner_process(
         RUNNER_PARENT_PID_ENV_VAR,
         RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
         RUNNER_WORKSPACE_ENV_VAR,
+        strip_server_secrets,
         token_bound_runner_id,
     )
 
@@ -4526,8 +4550,7 @@ def _start_cli_runner_process(
         # stable runner id, which is unrelated to the token.
         resolved_runner_id = token_bound_runner_id(binding_token)
     env = {
-        **os.environ,
-        **(extra_env or {}),
+        **strip_server_secrets({**os.environ, **(extra_env or {})}),
         "RUNNER_SERVER_URL": server_url,
         RUNNER_ID_ENV_VAR: resolved_runner_id,
         RUNNER_PARENT_PID_ENV_VAR: str(os.getpid()),
@@ -5123,8 +5146,9 @@ def server(
         cipher = build_secret_cipher()
         if cipher is None:
             logging.getLogger(__name__).error(
-                "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
-                "(the credential store's encryption key) to enable it."
+                "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY, "
+                "the credential store's encryption key, to the output of "
+                "`openssl rand -base64 32` to enable it."
             )
         else:
             from omnigent.connections.github import GithubConnectionStore
@@ -5144,7 +5168,9 @@ def server(
         if dbx_cipher is None:
             logging.getLogger(__name__).error(
                 "Databricks Connect is configured but disabled: set the credential "
-                "store's KMS key (OMNIGENT_CREDENTIAL_KMS_KEY_ID) to enable it."
+                "store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID, OMNIGENT_CREDENTIAL_VAULT_KEY "
+                "or OMNIGENT_CREDENTIAL_ENC_KEY, which takes the output of "
+                "`openssl rand -base64 32`) to enable it."
             )
         else:
             from omnigent.connections.databricks import DatabricksConnectionStore
@@ -5909,7 +5935,9 @@ def uninstall(
     ):
         if enabled:
             args.append(flag)
-    env = os.environ.copy()
+    from omnigent.runner.identity import strip_server_secrets
+
+    env = strip_server_secrets(os.environ)
     env["OMNIGENT_UNINSTALL_LEDGER_SOURCE"] = ledger.ledger_source
     manifest = _write_uninstall_manifest(ledger)
     env["OMNIGENT_UNINSTALL_LEDGER_MANIFEST"] = str(manifest)
@@ -11323,6 +11351,15 @@ def host_enable(
 
     click.echo(f"Enabled the Omnigent host user service for {_host_display_url(target)}.")
     click.echo(f"Service definition: {_display_path(service.path)}")
+    from omnigent.runner.identity import SERVER_SECRET_ENV_VARS
+
+    for name in sorted(SERVER_SECRET_ENV_VARS & environment.keys()):
+        click.echo(
+            f"Warning: {name} is saved in plain text in {_display_path(service.path)}, "
+            "because the local server needs it. Only your user account can read the file, "
+            "but so can anyone who gets a backup of it.",
+            err=True,
+        )
     if service.log_path is not None:
         click.echo(f"Service output: {_display_path(service.log_path)}")
 
@@ -12261,7 +12298,9 @@ def slack(ctx: click.Context, background: bool) -> None:
     # comes from the inherited environment only (no .env loading — matches
     # `omni server`), so the child inherits our cwd; nothing to special-case.
     click.echo("Starting the Omnigent Slack bot (foreground). Press Ctrl-C to stop.")
-    result = subprocess.run(_slack_argv(), env=os.environ.copy(), check=False)
+    from omnigent.runner.identity import strip_server_secrets
+
+    result = subprocess.run(_slack_argv(), env=strip_server_secrets(os.environ), check=False)
     raise SystemExit(result.returncode)
 
 
@@ -12278,7 +12317,9 @@ def _start_slack_background() -> None:
         click.echo(f"Slack bot already running (pid {existing.pid}).")
         click.echo(f"Logs: {_display_path(Path(existing.log_path))}")
         return
-    record = daemon.start(_slack_argv(), os.environ.copy())
+    from omnigent.runner.identity import strip_server_secrets
+
+    record = daemon.start(_slack_argv(), strip_server_secrets(os.environ))
     # A detached daemon that dies on startup (missing tokens, bad server URL)
     # leaves nothing on the terminal — confirm it survives a short grace and
     # surface the log tail if it didn't, instead of falsely reporting success.
@@ -12466,6 +12507,10 @@ def setup(internal_beta: bool) -> None:
     Databricks internal-beta defaults and authentication instead.
     """
     from omnigent.inner import ui
+    from omnigent.runner.identity import drop_server_secrets
+
+    # Setup starts agent CLIs and installers, and never the server.
+    drop_server_secrets()
 
     # Brand the first-run experience without pushing the actual picker below a
     # typical 80×24 terminal. The full lockup is great in roomy terminals, but
@@ -12750,12 +12795,15 @@ def _clone_github_source(clone_url: str, ref: str | None, dest: Path) -> None:
            "--no-recurse-submodules", "--quiet"]  # fmt: skip
     if ref:
         cmd += ["--branch", ref]
+    from omnigent.runner.identity import strip_server_secrets
+
+    env = strip_server_secrets(os.environ)
     try:
         proc = subprocess.run(
             [*cmd, "--", clone_url, str(dest)],
             capture_output=True,
             text=True,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"},
+            env={**env, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"},
             check=False,
             timeout=300,
         )
@@ -14053,9 +14101,12 @@ def _run_databricks_browser_login(workspace_host: str, org_id: str | None = None
     host = split.hostname or split.netloc or split.path
     profile = host.split(".")[0]
     click.echo(f"Opening browser to log in to {login_host} (profile {profile}) ...")
+    from omnigent.runner.identity import strip_server_secrets
+
     result = subprocess.run(
         [databricks_bin, "auth", "login", "--host", login_host, "--profile", profile],
         check=False,
+        env=strip_server_secrets(os.environ),
     )
     if result.returncode != 0:
         raise click.ClickException(
@@ -14701,7 +14752,10 @@ def pane_picker(parent_pane: str) -> None:
     # the parent's auto-prompt was for THAT conversation; we don't
     # want the new pane to silently re-send it.
     fresh_argv = _strip_one_shot_flags(fresh_argv)
-    os.execvp(fresh_argv[0], fresh_argv)
+    from omnigent.runner.identity import server_environment
+
+    # The new command may start the local server.
+    os.execvpe(fresh_argv[0], fresh_argv, server_environment())
 
 
 # Pure boolean resume flags: presence drops one token.

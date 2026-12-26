@@ -64,6 +64,7 @@ from omnigent.harnesses.opencode_native.client import (
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
+from omnigent.runner.identity import strip_server_secrets
 
 _logger = logging.getLogger(__name__)
 
@@ -1121,6 +1122,7 @@ def _harness_cli_version_string(
             text=True,
             timeout=timeout,
             cwd=probe_cwd,
+            env=strip_server_secrets(os.environ),
         )
     except subprocess.TimeoutExpired:
         if raise_on_timeout:
@@ -1271,6 +1273,7 @@ def _run_installer(cmd: list[str], *, timeout: float) -> tuple[int, str]:
         text=True,
         errors="replace",
         bufsize=1,
+        env=strip_server_secrets(os.environ),
     )
     stream = proc.stderr
     assert stream is not None  # stderr=PIPE above
@@ -1536,6 +1539,7 @@ def harness_cli_logged_in(
             capture_output=True,
             text=True,
             cwd=probe_cwd,
+            env=strip_server_secrets(os.environ),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1603,13 +1607,20 @@ def harness_login(key: str) -> bool:
             except OSError:
                 tty_fd = None
         argv = [argv_binary, *spec.login_args]
+        env = strip_server_secrets(os.environ)
         try:
             if tty_fd is not None:
                 subprocess.run(
-                    argv, check=False, timeout=600, stdin=tty_fd, stdout=tty_fd, stderr=tty_fd
+                    argv,
+                    check=False,
+                    timeout=600,
+                    stdin=tty_fd,
+                    stdout=tty_fd,
+                    stderr=tty_fd,
+                    env=env,
                 )
             else:
-                subprocess.run(argv, check=False, timeout=600)
+                subprocess.run(argv, check=False, timeout=600, env=env)
         finally:
             if tty_fd is not None:
                 os.close(tty_fd)
@@ -1639,7 +1650,12 @@ def harness_logout(key: str) -> bool:
     if shutil.which(spec.binary) is None:
         return False
     try:
-        subprocess.run([spec.binary, *spec.logout_args], check=False, timeout=60)
+        subprocess.run(
+            [spec.binary, *spec.logout_args],
+            check=False,
+            timeout=60,
+            env=strip_server_secrets(os.environ),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Drop cached logged-in verdicts so the confirmation below re-probes —

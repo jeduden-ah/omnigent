@@ -51,6 +51,7 @@ from omnigent.onboarding.sandboxes.base import (
     DEFAULT_HOST_IMAGE,
     RemoteCommandResult,
     SandboxLauncher,
+    without_server_secrets,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
@@ -355,7 +356,7 @@ class BoxliteSandboxLauncher(SandboxLauncher):
                 if name.strip()
             ]
         resolved: list[tuple[str, str]] = []
-        for name in names:
+        for name in without_server_secrets(names):
             value = os.environ.get(name)
             if value is None:
                 raise click.ClickException(

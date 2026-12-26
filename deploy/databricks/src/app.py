@@ -82,6 +82,12 @@ _token_cache: dict[str, tuple[str, float]] = {}
 _token_cache_lock = threading.Lock()
 
 try:
+    from omnigent.runner.identity import withhold_server_secrets
+
+    # The server reads its key through server_environment(); its children must not
+    # inherit it.
+    withhold_server_secrets()
+
     import sqlalchemy
     from databricks.sdk import WorkspaceClient
 
@@ -320,8 +326,9 @@ try:
         if dbx_cipher is None:
             logger.error(
                 "Databricks account connection is configured but disabled: set the "
-                "credential store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID or "
-                "OMNIGENT_CREDENTIAL_VAULT_KEY) to enable it."
+                "credential store's key (OMNIGENT_CREDENTIAL_KMS_KEY_ID, "
+                "OMNIGENT_CREDENTIAL_VAULT_KEY or OMNIGENT_CREDENTIAL_ENC_KEY, which takes "
+                "the output of `openssl rand -base64 32`) to enable it."
             )
         else:
             from omnigent.connections.databricks import DatabricksConnectionStore

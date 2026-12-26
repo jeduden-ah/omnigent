@@ -220,7 +220,9 @@ from omnigent.runner.identity import (
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
+    drop_server_secrets,
     runner_sign_in_is_pending,
+    strip_server_secrets,
     token_bound_runner_id,
 )
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
@@ -1072,6 +1074,8 @@ def _build_runner_env(
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    # Last, so that no passthrough setting can admit them.
+    env = strip_server_secrets(env)
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -6543,6 +6547,9 @@ def run_host_process(
 
     # Foreground (`omnigent host`) and daemon hosts both identify as the host.
     set_client_component("host")
+    # The local server, if any, is already running. Nothing the host starts from
+    # here on (runners, git, harness probes and logins) may inherit its secrets.
+    drop_server_secrets()
     if is_workspace_hosted_url(server_url):
         # Foreground hosts need the same snapshot as auto-launched daemons.
         # Pinning absence prevents later login metadata retargeting runners.

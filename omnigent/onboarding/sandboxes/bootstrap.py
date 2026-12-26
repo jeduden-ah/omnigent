@@ -44,6 +44,7 @@ import click
 import httpx
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.runner.identity import strip_server_secrets
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -122,7 +123,7 @@ def build_wheels(
         )
 
     click.echo(f"▸ Building Omnigent wheels → {tgz_path}")
-    env = os.environ.copy()
+    env = strip_server_secrets(os.environ)
     if pypi_proxy is not None:
         env.setdefault("UV_INDEX_URL", pypi_proxy)
 

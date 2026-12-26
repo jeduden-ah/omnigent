@@ -41,6 +41,7 @@ from omnigent.onboarding.sandboxes.base import (
     foreground_pidfile,
     foreground_record_prefix,
     host_image_wheel_install_command,
+    without_server_secrets,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
@@ -183,7 +184,7 @@ class CWSandboxLauncher(SandboxLauncher):
                 if name.strip()
             ]
         resolved: dict[str, str] = {}
-        for name in names:
+        for name in without_server_secrets(names):
             value = os.environ.get(name)
             if value is None:
                 raise click.ClickException(

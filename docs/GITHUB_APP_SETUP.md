@@ -102,7 +102,10 @@ read the file, but keep it out of backups that also hold the database.
 a server that is already running stays in use, with the old key. From a shell that has
 the new key, run `omnigent server stop`, then your start command. If you used
 `omnigent host enable`, run `omnigent host disable`, `omnigent server stop` and
-`omnigent host enable`, in that order.
+`omnigent host enable`, in that order. `omnigent host enable` writes the service file
+anew from the current shell, so set every variable the service needs, also
+`OMNIGENT_HOST_GIT_CREDENTIALS=1` if you use the
+[self-hosted opt-in](#self-hosted-hosts-opt-in).
 
 **If the key is wrong or changed**, GitHub access stops working for every user at
 once, as if they had all disconnected, and the server log shows
@@ -268,7 +271,9 @@ account the host runs as. To turn it on:
    Only the exact value `1` counts.
 3. Restart the host. An installed service (`omnigent host enable`) keeps the
    environment it was enabled with, so run `omnigent host enable` again with the
-   variable set.
+   variable set. This writes the service file anew from the current shell. If the
+   service also runs the server, set the server's variables too, such as
+   `OMNIGENT_CREDENTIAL_ENC_KEY`, or they are lost.
 
 The host tells the server about the opt-in each time it connects, and the server
 gives credentials only to hosts that did. Both need a version that supports this;

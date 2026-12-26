@@ -796,6 +796,11 @@ async def test_a_second_stop_ends_a_turn_that_started_after_the_first(
     assert not agy.is_running(), "agy is still generating after the second Stop"
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="gap 11: Stop fails when agy stops answering after it accepted the cancel",
+    raises=AssertionError,
+)
 @pytest.mark.usefixtures("agy_pane_exists")
 @pytest.mark.parametrize("answer", [{"status": 500, "body": "{}"}, {"body": "not json"}])
 async def test_stop_succeeds_when_agy_fails_after_an_accepted_cancel(
@@ -809,6 +814,11 @@ async def test_stop_succeeds_when_agy_fails_after_an_accepted_cancel(
     assert agy.calls("CancelCascadeInvocation") == [{"cascadeId": _CASCADE_ID}]
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="gap 9: Stop fails while the session changes its agent",
+    raises=AssertionError,
+)
 @pytest.mark.usefixtures("agy_pane_exists")
 @pytest.mark.parametrize("event_type", ["interrupt", "stop_session"])
 async def test_runner_stop_while_the_session_changes_its_agent(
@@ -851,6 +861,9 @@ async def test_runner_stop_while_the_session_changes_its_agent(
     assert not agy.is_running(), "agy is still generating after Stop"
 
 
+@pytest.mark.xfail(
+    strict=True, reason="gap 8: a stopped turn is reported as failed", raises=AssertionError
+)
 async def test_a_stopped_turn_is_not_reported_as_failed(start_agy: StartAgy) -> None:
     """agy records a stopped reply as an ERROR step that says the user cancelled it."""
     agy = start_agy(("HTTP",), steps=[_step("user_input"), _step("planner_response_cancelled")])

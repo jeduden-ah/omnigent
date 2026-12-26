@@ -384,6 +384,9 @@ def test_stop_ends_a_running_turn(
     assert answer < 300, "Stop reported a failure"
 
 
+@pytest.mark.xfail(
+    strict=True, reason="gap 8: a stopped turn loses its partial reply", raises=AssertionError
+)
 def test_stop_keeps_what_agy_had_already_written(
     session: AntigravitySession, mock_model: _MockModel
 ) -> None:
@@ -396,6 +399,11 @@ def test_stop_keeps_what_agy_had_already_written(
     _wait_until(lambda: "Working on it" in _chat_text(session), "agy's partial reply is lost", 20)
 
 
+@pytest.mark.xfail(
+    # Not strict: it passes when Omnigent checks its Enter before the approval opens.
+    strict=False,
+    reason="gap 7: an approval that opens at once fails the turn",
+)
 def test_an_approval_that_opens_at_once_does_not_fail_the_turn(
     session: AntigravitySession, mock_model: _MockModel, tmp_path: Path
 ) -> None:

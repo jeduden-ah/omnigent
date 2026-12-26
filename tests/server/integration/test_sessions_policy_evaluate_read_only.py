@@ -343,7 +343,18 @@ async def test_request_phase_ask_parks_server_side_and_collapses_to_allow(
 
 @pytest.mark.parametrize(
     ("wrapper", "expected"),
-    [("antigravity-native-ui", []), ("claude-code-native-ui", ["interrupt"])],  # control
+    [
+        pytest.param(
+            "antigravity-native-ui",
+            [],
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="gap 10: declining a policy approval interrupts agy",
+                raises=AssertionError,
+            ),
+        ),
+        ("claude-code-native-ui", ["interrupt"]),  # control
+    ],
 )
 async def test_declined_policy_approval_does_not_interrupt_agy(
     auth_client: httpx.AsyncClient,

@@ -55,9 +55,9 @@ describe("PullRequestCommitsList", () => {
 
   it("lists newest first by default and remembers a switch to oldest first", () => {
     const titles = () =>
-      screen.getAllByRole("button", { name: /Add the parser|Fix the typo/ }).map((row) =>
-        row.textContent?.includes("Fix") ? "fix" : "add",
-      );
+      screen
+        .getAllByRole("button", { name: /Add the parser|Fix the typo/ })
+        .map((row) => (row.textContent?.includes("Fix") ? "fix" : "add"));
     const { unmount } = render(<ControlledList />);
     expect(titles()).toEqual(["fix", "add"]);
 

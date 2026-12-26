@@ -577,7 +577,11 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return
-    data = _fetch(server_url, host_id, token)
+    _apply_host_git(server_url, host_id, token, _fetch(server_url, host_id, token))
+
+
+def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
+    """Apply one broker response (``None`` when inconclusive) to the global git config."""
     if data is not None and not data.get("connected"):
         # Confirmed not linked: actively clear any broker helper a prior
         # (inconclusive) clone probe installed. Just returning would leave that
@@ -897,8 +901,58 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
             _claim_entry(host_arguments)
             return _update_session_gh(host_arguments, _fetch(server_url, host_id, None))
         return False
-    vended = _vended_login(_fetch(server_url, host_id, token))
+    return _apply_host_gh(_fetch(server_url, host_id, token))
+
+
+def _apply_host_gh(data: dict | None) -> bool:
+    """Write one broker response into gh's ``hosts.yml``; ``False`` unless connected."""
+    vended = _vended_login(data)
     return vended is not None and _write_gh_hosts(*vended)
+
+
+def begin_host_github_setup(server_url: str, host_id: str) -> Callable[[], None]:
+    """Start fetching the owner's GitHub credential; the returned call applies it.
+
+    Host startup equivalent of :func:`configure_host_git` followed by
+    :func:`configure_host_gh`, from one broker request instead of two. The
+    request runs on a background thread so the caller can do its other startup
+    work meanwhile; the returned function waits for it and then writes the git
+    and gh configuration on the calling thread. A no-op in a managed sandbox
+    without a host token. On a self-hosted host the returned call runs those two
+    functions, which follow that host's own rules.
+
+    :returns: The function that finishes the setup. Call it exactly once.
+    """
+    if not _in_sandbox():
+
+        def finish_self_hosted() -> None:
+            configure_host_git(server_url, host_id)
+            configure_host_gh(server_url, host_id)
+
+        return finish_self_hosted
+    token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
+    if not token:
+        return lambda: None
+    outcome: list[dict | Exception | None] = []
+
+    def fetch() -> None:
+        try:
+            outcome.append(_fetch(server_url, host_id, token))
+        except Exception as exc:  # noqa: BLE001 - re-raised by finish() on the caller's thread
+            outcome.append(exc)
+
+    thread = threading.Thread(target=fetch, name="github-credential-fetch", daemon=True)
+    thread.start()
+
+    def finish() -> None:
+        thread.join()
+        data = outcome[0]
+        if isinstance(data, Exception):
+            raise data
+        _apply_host_git(server_url, host_id, token, data)
+        _apply_host_gh(data)
+
+    return finish
 
 
 # How often the background refresher re-materializes gh's hosts.yml, in seconds.

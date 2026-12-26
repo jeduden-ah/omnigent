@@ -87,5 +87,5 @@ def test_dockerfile_copies_lock_and_runs_the_check() -> None:
     text = _DOCKERFILE.read_text()
     assert "COPY pyproject.toml setup.py uv.lock ./" in text
     assert "uv export --frozen" in text
-    # Both shipped Python environments (server runtime and managed host) are checked.
-    assert text.count("python /tmp/check_lock_pins.py /build/uv.lock") == 2
+    # Every shipped Python environment (server, managed host, OpenShell host) is checked.
+    assert text.count("python /tmp/check_lock_pins.py /build/uv.lock") == 3

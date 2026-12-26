@@ -9,7 +9,7 @@ from alembic import command
 
 from omnigent.db.utils import _build_alembic_config
 
-_BEFORE = "bf30d7cbda61"
+_BEFORE = "3fd1939f09ed"
 _AFTER = "c7e1a94d2b60"
 
 

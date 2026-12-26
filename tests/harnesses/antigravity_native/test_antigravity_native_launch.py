@@ -468,9 +468,7 @@ class TestAgyModesEffortAndModelCatalog:
         assert argv[argv.index("--model") + 1] == "gemini-pro-orchestrator-neon"
         assert "--effort" not in argv
 
-    def test_build_agy_launch_deduplicates_extra_args_mode_and_effort(
-        self, fake_agy: str
-    ) -> None:
+    def test_build_agy_launch_deduplicates_extra_args_mode_and_effort(self, fake_agy: str) -> None:
         argv, _ = build_agy_launch(
             conversation_id=None,
             model="gemini-4-neon",
@@ -486,7 +484,8 @@ class TestAgyModesEffortAndModelCatalog:
         from omnigent.harnesses.antigravity_native.main import parse_agy_cli_model_options
 
         sample = (
-            "\r⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\n"
+            "\r⠋ Fetching available models...\r"
+            "gemini-4-neon-high             Gemini 4 Neon (High)\n"
             "gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n"
             "gemini-4-neon-medium           Gemini 4 Neon (Medium)\n"
             "gemini-4-neon-low              Gemini 4 Neon (Low)\n"

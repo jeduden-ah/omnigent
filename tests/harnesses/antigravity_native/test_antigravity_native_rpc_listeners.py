@@ -37,14 +37,13 @@ from cryptography.x509.oid import NameOID
 
 from omnigent.harnesses.antigravity_native import reader, rpc
 from omnigent.harnesses.antigravity_native.bridge import (
-    ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
     agy_conversation_db,
+    interrupt_turn_via_tui,
     read_bridge_state,
     write_tmux_target,
 )
 from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
-from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 pytestmark = [
@@ -76,7 +75,7 @@ service = "/exa.language_server_pb.LanguageServerService/"
 cascade = config["cascade_id"]
 summary = {
     "trajectoryId": cascade,
-    "status": "CASCADE_RUN_STATUS_IDLE",
+    "status": "CASCADE_RUN_STATUS_" + config["run_status"],
     "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
     "lastUserInputTime": "2026-12-25T12:35:29.232919Z",
     "lastModifiedTime": "2026-12-25T12:35:32.565300Z",
@@ -110,6 +109,8 @@ class Handler(BaseHTTPRequestHandler):
         method = self.path[len(service):]
         with open(config["calls"], "a") as calls:
             calls.write(json.dumps([method, raw.decode("latin-1")]) + "\n")
+        if method == "CancelCascadeInvocation":
+            summary["status"] = "CASCADE_RUN_STATUS_IDLE"
         if method == "StreamAgentStateUpdates":
             steps = {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": config["steps"]}}}
             body = frame(0, {"update": steps}) + frame(2, {})
@@ -125,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
                 "GetCascadeTrajectorySteps": {"steps": config["steps"]},
                 "GetAvailableModels": {"response": {"models": {}}},
                 "HandleCascadeUserInteraction": {},
-                "CancelCascadeSteps": {},
+                "CancelCascadeInvocation": {},
             }.get(method)
         if answer is None:
             return self.reply(404, b"{}")
@@ -243,6 +244,7 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
         listeners: tuple[str, ...],
         cascade_id: str = _CASCADE_ID,
         steps: list[dict[str, Any]] | None = None,
+        run_status: str = "IDLE",
     ) -> _Agy:
         bridge_dir = root / f"bridge{len(sockets)}"
         bridge_dir.mkdir(mode=0o700)
@@ -255,6 +257,7 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
                     "listeners": listeners,
                     "cascade_id": cascade_id,
                     "steps": steps or [_planner_step()],
+                    "run_status": run_status,
                     "calls": str(bridge_dir / "calls"),
                     "cert": str(cert),
                     "ready": str(ready),
@@ -412,20 +415,16 @@ async def test_approval_verdict_reaches_agy(
 
 
 @pytest.mark.parametrize("listeners", _LISTENERS)
-async def test_executor_interrupt_reaches_agy(
-    start_agy: StartAgy, monkeypatch: pytest.MonkeyPatch, listeners: tuple[str, ...]
-) -> None:
-    """The executor's cancel request arrives; whether agy acts on it is not shown here."""
-    agy = start_agy(listeners)
+def test_stop_reaches_a_running_agy(start_agy: StartAgy, listeners: tuple[str, ...]) -> None:
+    """The cancel request arrives, and agy reporting itself idle afterwards confirms the stop."""
+    agy = start_agy(listeners, run_status="RUNNING")
     (agy.bridge_dir / "state.json").write_text(
         json.dumps({"session_id": _SESSION_ID, "conversation_id": _CASCADE_ID})
     )
-    monkeypatch.setenv(ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR, _SESSION_ID)
-    executor = AntigravityNativeExecutor(bridge_dir=agy.bridge_dir)
 
-    assert await executor.interrupt_session("main") is True
+    assert interrupt_turn_via_tui(agy.bridge_dir, timeout_s=10) is True
 
-    assert [call["cascadeId"] for call in agy.calls("CancelCascadeSteps")] == [_CASCADE_ID]
+    assert [c["cascadeId"] for c in agy.calls("CancelCascadeInvocation")] == [_CASCADE_ID]
 
 
 @pytest.mark.parametrize("listeners", _LISTENERS)

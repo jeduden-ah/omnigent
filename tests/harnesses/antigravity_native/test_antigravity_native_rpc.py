@@ -1,7 +1,8 @@
 """Tests for the native Antigravity (agy) connect-RPC client.
 
 No live agy is launched here. The OS seams (``lsof`` / ``pgrep``) are
-monkeypatched and the HTTP layer is driven through ``httpx.MockTransport`` so
+monkeypatched, except for stand-in CLI processes that check real
+``pgrep`` matching. The HTTP layer is driven through ``httpx.MockTransport`` so
 each RPC's URL / headers / body shape is asserted without a real socket.
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import threading
@@ -24,6 +26,7 @@ import httpx
 import pytest
 
 import omnigent.harnesses.antigravity_native.rpc as rpc
+from tests._helpers.live_server import terminate_process
 
 # Realistic two-port agy ``lsof`` output: the LOWER (52548) is the TLS
 # connect-RPC port; the higher (52549) is plain HTTP. Mirrors the verified
@@ -35,6 +38,7 @@ _LSOF_TWO_PORTS = (
 )
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
+_HOMEBREW_AGY_EXECUTABLE = "/opt/homebrew/Caskroom/antigravity-cli/1.2.3,456/antigravity"
 
 
 @pytest.fixture(autouse=True)
@@ -86,6 +90,7 @@ def _write_launch_log(
     return path
 
 
+@pytest.mark.parametrize("executable", ["/bin/agy", _HOMEBREW_AGY_EXECUTABLE], ids=["agy", "cask"])
 @pytest.mark.parametrize(
     ("listeners", "lower_plain_http_port"),
     [
@@ -100,9 +105,12 @@ def test_authenticated_discovery_without_socket_attribution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     authenticated_agy: dict[int, Mock],
+    executable: str,
     listeners: tuple[str, str],
     lower_plain_http_port: int | None,
 ) -> None:
+    args = authenticated_agy[102].cmdline()[1:]
+    authenticated_agy[102].cmdline = lambda: [executable, *args]
     ports = {101: 52548, 102: 52550}
     logs = {
         pid: _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], listener)
@@ -135,12 +143,11 @@ def test_authenticated_discovery_without_socket_attribution(
         return httpx.Response(200, json={"metadata": {"rootConversationId": owner}})
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
-    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 101)
-    monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda pid: pid)
-    assert rpc.discover_language_server_port(101) == 52548
+    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 102)
+    assert rpc.discover_language_server_port(102) == 52550
     assert (
         rpc.resolve_cold_start_agy_rpc_port(tmux_socket=tmp_path / "tmux.sock", tmux_target="main")
-        == 52548
+        == 52550
     )
     assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
     assert rpc._csrf_token_for_port(52549) is None
@@ -211,7 +218,7 @@ def test_discovers_plain_http_only_language_server(
     assert rpc.discover_language_server_port(101) == port
 
 
-@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink"])
+@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink", "desktop"])
 def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -229,10 +236,17 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
         process.is_running = lambda: False
     elif invalid == "shared":
         path.parent.chmod(0o755)
+    elif invalid == "desktop":
+        args = process.cmdline()[1:]
+        process.cmdline = lambda: [
+            "/Applications/Antigravity.app/Contents/MacOS/antigravity",
+            *args,
+        ]
     else:
         target = path.with_suffix(".target")
         path.rename(target)
         path.symlink_to(target)
+    assert rpc._logged_rpc_ports(101) == []
     assert rpc._csrf_token_for_port(52548) is None
 
 
@@ -465,7 +479,15 @@ def test_unreadable_process_does_not_leak_another_token(
     assert "sensitive-token" not in caplog.text
 
 
-@pytest.mark.parametrize("args", [["/bin/agy"], ["/bin/other", "/bin/agy", "--csrf_token=wrong"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["/bin/agy"],
+        ["/bin/other", "/bin/agy", "--csrf_token=wrong"],
+        ["/bin/other", _HOMEBREW_AGY_EXECUTABLE, "--csrf_token=wrong"],
+        ["/usr/local/bin/antigravity", "--csrf_token=wrong"],
+    ],
+)
 def test_legacy_or_unrelated_process_has_no_token(
     authenticated_agy: dict[int, Mock], args: list[str]
 ) -> None:
@@ -1032,14 +1054,32 @@ def test_list_agy_pids_skips_supervisors_and_finds_child(
         100: ["python", "-m", "gateway", "--", "/usr/local/bin/agy"],
         200: ["/usr/local/bin/agy"],
         300: ["/usr/local/bin/agy-helper"],
+        400: ["agy", "--csrf_token=user"],
+        500: ["/bin/sh", "/tmp/slow-agy/agy"],
+        600: ["/bin/sh", _HOMEBREW_AGY_EXECUTABLE],
+        700: ["/Applications/Antigravity.app/Contents/MacOS/antigravity"],
+        800: ["/usr/local/bin/antigravity"],
+        900: [_HOMEBREW_AGY_EXECUTABLE],
     }
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _completed("100\n200\n300\n"))
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: _completed("\n".join(map(str, commands)))
+    )
     monkeypatch.setattr(
         rpc.psutil, "Process", lambda pid: SimpleNamespace(cmdline=lambda: commands[pid])
     )
     monkeypatch.setattr(rpc, "_child_pids", lambda pid: [200] if pid == 100 else [])
-    assert rpc._list_agy_pids() == [200]
+    assert rpc._list_agy_pids() == [200, 400, 900]
     assert rpc._agy_pid_in_pane_subtree(100) == 200
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("argv0", ["agy", "/opt/vendor-bin/agy", _HOMEBREW_AGY_EXECUTABLE])
+def test_list_agy_pids_finds_cli_with_pgrep(argv0: str) -> None:
+    sleeper = subprocess.Popen([argv0, "60"], executable=shutil.which("sleep"))
+    try:
+        assert sleeper.pid in rpc._list_agy_pids()
+    finally:
+        terminate_process(sleeper)
 
 
 def test_list_agy_pids_falls_back_to_proc_when_pgrep_missing(
@@ -1080,11 +1120,9 @@ def test_list_agy_pids_falls_back_to_proc_on_pgrep_timeout(
     assert rpc._list_agy_pids() == [9999]
 
 
-def test_list_agy_pids_from_proc_matches_bin_agy(
+def test_list_agy_pids_from_proc_matches_cli_executables(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The /proc scan matches ``bin/agy`` cmdlines and skips everything else."""
-
     def _write(pid: str, argv: list[str]) -> None:
         proc_dir = tmp_path / pid
         proc_dir.mkdir()
@@ -1095,10 +1133,15 @@ def test_list_agy_pids_from_proc_matches_bin_agy(
     _write("333", ["/data/.local/bin/agy"])  # installer-default path → matches
     _write("555", ["python", "-m", "gateway", "--", "/usr/local/bin/agy"])
     _write("666", ["/usr/local/bin/agy-helper"])
+    _write("777", ["agy", "--gemini_dir=/tmp/session"])  # started from a shell → matches
+    _write("888", ["/bin/sh", "/tmp/slow-agy/agy"])  # script shim → skipped
+    _write("900", ["/opt/Custom Prefix/Caskroom/antigravity-cli/2.0-beta/antigravity"])
+    _write("901", ["/opt/Caskroom/antigravity/2.0-beta/antigravity"])
+    _write("902", ["/opt/Caskroom/antigravity-cli/2.0-beta/bin/antigravity"])
     (tmp_path / "not-a-pid").mkdir()  # non-numeric entry → skipped
 
     monkeypatch.setattr(rpc, "_PROC_FS", str(tmp_path))
-    assert sorted(rpc._list_agy_pids_from_proc()) == [111, 333]
+    assert sorted(rpc._list_agy_pids_from_proc()) == [111, 333, 777, 900]
 
 
 def test_list_agy_pids_from_proc_skips_empty_cmdline(
@@ -1331,6 +1374,54 @@ def test_cancel_cascade_steps_false_on_transport_error(
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(raise_transport))
     assert rpc.cancel_cascade_steps(52548, "conv-uuid") is False
+
+
+def test_cancel_cascade_invocation_posts_the_running_cascade_and_csrf(
+    monkeypatch: pytest.MonkeyPatch,
+    authenticated_agy: dict[int, Mock],
+) -> None:
+    """The cancel RPC targets the exact cascade over the port's authenticated transport."""
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["headers"] = request.headers
+        seen["body"] = request.content
+        return httpx.Response(200, json={})
+
+    rpc._PLAIN_HTTP_RPC_PORTS.add(52548)
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4)
+    assert seen["url"] == (
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "CancelCascadeInvocation"
+    )
+    headers = seen["headers"]
+    assert isinstance(headers, httpx.Headers)
+    assert headers["x-codeium-csrf-token"] == "first"
+    body = seen["body"]
+    assert isinstance(body, bytes)
+    assert json.loads(body) == {"cascadeId": "running-cascade"}
+
+
+def test_cancel_cascade_invocation_fails_closed_on_rpc_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected or unreachable cancel request is not reported as accepted."""
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda request: httpx.Response(503, json={"error": "busy"})),
+    )
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4) is False
+
+    def raise_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(raise_transport))
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4) is False
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.0) is False
 
 
 # ---------------------------------------------------------------------------

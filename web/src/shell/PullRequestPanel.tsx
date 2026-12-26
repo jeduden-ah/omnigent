@@ -29,7 +29,13 @@ import { useMobilePanelHeaderTarget } from "./MobilePanelDrawer";
 import { PullRequestCommentComposer } from "./PullRequestCommentComposer";
 import { usePullRequestReviewThreads } from "@/hooks/usePullRequestReviewThreads";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { skipToken, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import {
+  skipToken,
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
   CopyIcon,
@@ -40,12 +46,14 @@ import {
   CircleDotIcon,
   CircleMinusIcon,
   CircleXIcon,
+  Columns3Icon,
   DownloadIcon,
   ExternalLinkIcon,
   GitBranchIcon,
   GitCommitHorizontalIcon,
   GitPullRequestIcon,
   KeyRoundIcon,
+  ListFilterIcon,
   Loader2Icon,
   type LucideIcon,
   PlusIcon,
@@ -54,8 +62,9 @@ import {
   TerminalIcon,
   Trash2Icon,
 } from "lucide-react";
-import { getPullRequestStatus } from "@/lib/pullRequestStatus";
+import { pullRequestLifecycleVisual } from "@/shell/PullRequestLifecycleBadge";
 import { cn } from "@/lib/utils";
+import { pullRequestMentionSource } from "@/lib/pullRequestMentions";
 import {
   readHideMergedPullRequests,
   writeHideMergedPullRequests,
@@ -67,7 +76,11 @@ import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
 import { Badge } from "@/components/ui/badge";
@@ -86,13 +99,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanEdit, useIsSessionOwner } from "@/hooks/usePermissions";
 import {
   RunnerOfflineError,
   useWorkspaceAsleep,
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
+import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
 import {
   sessionPullRequestsKey,
   type StoredPullRequests,
@@ -103,6 +117,14 @@ import {
 } from "@/hooks/useSessionPullRequests";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { gitProviderCopy, type GitProviderCopy } from "@/lib/gitProviders";
+import {
+  PULL_REQUEST_PANEL_FIELDS,
+  type PullRequestPanelField,
+  type PullRequestPanelFields,
+  usePullRequestPanelFields,
+  writePullRequestPanelFields,
+} from "@/lib/pullRequestPanelFieldPreferences";
+import { NO_REMOTE_COPY } from "@/lib/codeHostRecovery";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import {
@@ -110,6 +132,7 @@ import {
   usePullRequestChangedFiles,
   usePullRequestDiff,
   usePullRequestInfo,
+  usePullRequestInfos,
   usePullRequestReadPriority,
   useSetPullRequestPreference,
   useUpdateSessionPr,
@@ -123,14 +146,23 @@ import {
 } from "@/hooks/usePullRequests";
 import {
   PULL_REQUEST_MARKDOWN_COMPONENTS,
+  PULL_REQUEST_MARKDOWN_REMARK_PLUGINS,
   PullRequestDescription,
   PullRequestTitle,
 } from "./PullRequestDetails";
+import { PullRequestAuthorAvatar, pullRequestAuthorHues } from "./PullRequestAvatar";
 import { PullRequestLabels } from "./PullRequestLabels";
+import { PullRequestMilestoneSection, PullRequestProjects } from "./PullRequestPlanning";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import { PanelMessage, PullRequestChangesTab } from "./PullRequestChangesTab";
 import { IconButton } from "./PullRequestFileSection";
+import {
+  getPullRequestLifecycle,
+  PULL_REQUEST_LIFECYCLE_LABELS,
+  PULL_REQUEST_LIFECYCLES,
+  type PullRequestLifecycle,
+} from "@/lib/pullRequestStatus";
 
 export { LARGE_DIFF_THRESHOLD } from "./PullRequestFileSection";
 
@@ -258,6 +290,7 @@ export type PullRequestPanelState =
   | { kind: "host-outdated" }
   | { kind: "unavailable" }
   | { kind: "not-a-git-repo" }
+  | { kind: "no-remote" }
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
   | { kind: "repo-unresolved" }
@@ -296,6 +329,8 @@ export function derivePullRequestPanelState(info: {
   }
   // Git repo present; the provider CLI layers PR/repo metadata on top of it.
   const { auth, repo, pr, branch } = normalizePullRequestInfo(data);
+  // No remote means no repository to resolve, whatever the CLI or sign-in.
+  if (data.reason === "no_remote") return { kind: "no-remote" };
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
@@ -456,56 +491,19 @@ function CheckPill({
 // ── Summary and Comments tabs ────────────────────────────────────────────
 // Reviewer assignments, CI checks, the PR description, and conversation comments.
 
-/**
- * Space colors evenly and group shared suffixes without provider-specific rules.
- * The same author set keeps its colors; adding or removing authors can shift them.
- */
-function pullRequestAuthorHues(comments: PullRequestComment[]): Map<string, number> {
-  const identities = comments.flatMap(({ author }) => (author ? [author.toLowerCase()] : []));
-  const authors = [...new Set(identities)].sort((a, b) => {
-    const reversedA = [...a].reverse().join("");
-    const reversedB = [...b].reverse().join("");
-    return reversedA < reversedB ? -1 : reversedA > reversedB ? 1 : 0;
-  });
-  return new Map(authors.map((author, index) => [author, (index * 360) / authors.length]));
-}
-
-function PullRequestAuthorAvatar({
-  author,
-  hue,
-}: {
-  author: string | null | undefined;
-  hue: number | undefined;
-}) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold",
-        hue === undefined && "bg-muted text-muted-foreground",
-      )}
-      style={
-        // Uniform perceptual lightness keeps white initials legible across the hue wheel.
-        hue === undefined
-          ? undefined
-          : { backgroundColor: `oklch(0.48 0.13 ${hue})`, color: "#fff" }
-      }
-    >
-      {author?.[0]?.toUpperCase() ?? "?"}
-    </span>
-  );
-}
-
 // The PR's description and its conversation comments (from `gh pr view`) are both
 // rendered as GitHub-flavored markdown via the shared MessageResponse.
 /** One comment card: an author + relative-time header over the markdown body. */
 function PullRequestCommentCard({
   comment,
   providerLabel,
+  host,
   authorHue,
 }: {
   comment: PullRequestComment;
   providerLabel: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
 }) {
   const ts = comment.created_at ? Date.parse(comment.created_at) : NaN;
@@ -513,7 +511,7 @@ function PullRequestCommentCard({
   return (
     <li className="pull-request-comment-surface rounded-lg border border-border p-3">
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-medium text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -535,7 +533,11 @@ function PullRequestCommentCard({
         )}
       </div>
       <div className="text-ui break-words">
-        <MessageResponse allowGitHubAttachmentImages components={PULL_REQUEST_MARKDOWN_COMPONENTS}>
+        <MessageResponse
+          allowGitHubAttachmentImages
+          components={PULL_REQUEST_MARKDOWN_COMPONENTS}
+          remarkPlugins={PULL_REQUEST_MARKDOWN_REMARK_PLUGINS}
+        >
           {comment.body}
         </MessageResponse>
       </div>
@@ -651,12 +653,14 @@ function PullRequestCheckCounts({
   );
 }
 
-/** The Summary tab body: reviewers beside labels (stacked when narrow), then CI checks with the
- *  Merge button, then the PR description, with dividers between. When the token can't read
- *  check runs, the Checks area says so instead of counts. */
+/** The Summary tab body: reviewers beside labels, projects, and milestone (stacked when
+ *  narrow), then CI checks with the Merge button, then the PR description, with dividers
+ *  between. When the token can't read check runs, the Checks area says so instead of counts. */
 function PullRequestSummaryTab({
   reviewers,
   labels,
+  projects,
+  milestone,
   merge,
   checks,
   checksSupported,
@@ -665,6 +669,8 @@ function PullRequestSummaryTab({
 }: {
   reviewers: React.ReactNode;
   labels: React.ReactNode;
+  projects: React.ReactNode;
+  milestone: React.ReactNode;
   merge: React.ReactNode;
   checks: PullRequestChecks;
   checksSupported: boolean;
@@ -673,7 +679,8 @@ function PullRequestSummaryTab({
 }) {
   const showChecks = checks.total > 0 || checks.partial || !checksSupported;
   const showReviewers = !!reviewers;
-  const showPeople = showReviewers || !!labels;
+  const showTriage = !!labels || !!projects || !!milestone;
+  const showPeople = showReviewers || showTriage;
   const showStatus = showChecks || !!merge;
   return (
     // Blocks carry their own padding so the dividers between them span the full width.
@@ -681,14 +688,16 @@ function PullRequestSummaryTab({
       {showPeople && (
         <div className="flex @max-[480px]:flex-col">
           {showReviewers && <div className="min-w-0 flex-1 p-3">{reviewers}</div>}
-          {labels && (
+          {showTriage && (
             <div
               className={cn(
-                "min-w-0 flex-1 p-3",
+                "min-w-0 flex-1 space-y-3 p-3",
                 showReviewers && "border-l @max-[480px]:border-t @max-[480px]:border-l-0",
               )}
             >
               {labels}
+              {projects}
+              {milestone}
             </div>
           )}
         </div>
@@ -745,8 +754,12 @@ function PullRequestCommentsTab({
   providerLabel: string;
 }) {
   const commentKeys = listKeys(comments, (c) => [c.url, c.created_at, c.author_id ?? c.author]);
-  const authorHues = useMemo(() => pullRequestAuthorHues(comments), [comments]);
-  const prHref = parseHttpUrl(prUrl)?.href;
+  const authorHues = useMemo(
+    () => pullRequestAuthorHues(comments.map((comment) => comment.author)),
+    [comments],
+  );
+  const prLink = parseHttpUrl(prUrl);
+  const prHref = prLink?.href;
   const entries = [
     ...comments.map((comment, index) => ({
       created_at: comment.created_at,
@@ -755,6 +768,7 @@ function PullRequestCommentsTab({
           key={commentKeys[index]}
           comment={comment}
           providerLabel={providerLabel}
+          host={prLink?.host}
           authorHue={authorHues.get(comment.author?.toLowerCase() ?? "")}
         />
       ),
@@ -800,52 +814,75 @@ function PullRequestCommentsTab({
   );
 }
 
-/** A PR's picker label, in its own provider's copy (else the session's). */
-function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
+/** A PR's repository and number, in its own provider's copy (else the session's). */
+function pullRequestIdentityParts(pr: PullRequestAssociation, sessionProvider?: string | null) {
   const copy = gitProviderCopy(pr.provider ?? sessionProvider, undefined, pr.provider_display);
   const host = pr.host === copy.defaultHost ? "" : `${pr.host}/`;
-  const inferred = pr.relationship === "inferred" ? " (from branch)" : "";
-  const identity = `${copy.prNumberPrefix}${pr.number} ${host}${pr.repository}${inferred}`;
+  return {
+    repository: `${host}${pr.repository}`,
+    number: `${copy.prNumberPrefix}${pr.number}`,
+    inferred: pr.relationship === "inferred" ? "(from branch)" : "",
+  };
+}
+
+/** A PR's picker label: its full identity, then its title. */
+function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
+  const { repository, number, inferred } = pullRequestIdentityParts(pr, sessionProvider);
+  const identity = [number, repository, inferred].filter(Boolean).join(" ");
   const title = pr.title?.trim();
   return title ? `${identity} — ${title}` : identity;
 }
 
 type Associations = Pick<
   PullRequestInfo,
-  "prs" | "tracking_available" | "selected_pr_url" | "provider" | "provider_display"
+  | "prs"
+  | "tracking_available"
+  | "selected_pr_url"
+  | "provider"
+  | "provider_display"
+  | "owner_only_changes"
 >;
 export type PullRequestSubtab = "summary" | "comments" | "changes";
 
+type PullRequestInfoQuery = UseQueryResult<PullRequestInfo>;
+
+/** What a list row knows about its PR: live details unless the host is offline. */
+function listRowDetails(
+  association: PullRequestAssociation,
+  info: PullRequestInfoQuery,
+  hostOffline: boolean,
+) {
+  const data = info.data ? normalizePullRequestInfo(info.data) : undefined;
+  const offline = hostOffline || info.error instanceof RunnerOfflineError;
+  const cachedPr = data?.pr?.url === association.url ? data.pr : undefined;
+  const pr = !offline ? cachedPr : undefined;
+  return { data, offline, cachedPr, pr, summary: pr ?? association };
+}
+
 function PullRequestListRow({
   conversationId,
-  active,
+  info,
   association,
   onSelect,
   onUnlink,
   unlinkPending,
   hostOffline,
   sandboxAsleep,
+  fields,
 }: {
   conversationId: string;
-  active: boolean;
+  info: PullRequestInfoQuery;
   association: PullRequestAssociation;
   onSelect: () => void;
   onUnlink?: () => void;
   unlinkPending: boolean;
   hostOffline: boolean;
   sandboxAsleep: boolean;
+  fields: PullRequestPanelFields;
 }) {
   const sandboxStarting = useSandboxStarting(conversationId);
-  const info = usePullRequestInfo(conversationId, {
-    poll: active ? "list" : false,
-    prUrl: association.url,
-  });
   const canEdit = useCanEdit(conversationId);
-  const data = info.data ? normalizePullRequestInfo(info.data) : undefined;
-  const offline = hostOffline || info.error instanceof RunnerOfflineError;
-  const cachedPr = data?.pr?.url === association.url ? data.pr : undefined;
-  const pr = !offline ? cachedPr : undefined;
-  const summary = pr ?? association;
+  const { data, offline, cachedPr, pr, summary } = listRowDetails(association, info, hostOffline);
   const checks = pr?.checks;
   const mergeState = pr ? mergeButtonState(pr) : undefined;
   const ready =
@@ -862,9 +899,16 @@ function PullRequestListRow({
       {checksUnavailable && <span title="Some checks could not be loaded">Incomplete checks</span>}
     </>
   );
+  const lifecycle = pullRequestLifecycleVisual(summary.state ?? "", Boolean(summary.is_draft));
+  const LifecycleIcon = lifecycle.Icon;
   const title = (pr?.title ?? association.title)?.trim();
   const identity = pullRequestLabel({ ...association, title: null });
   const label = title ? `${identity} — ${title}` : identity;
+  const identityParts = pullRequestIdentityParts(association);
+  // The from-branch marker says why the PR is listed, so no field toggle hides it.
+  const shownIdentity = [fields.repository && identityParts.repository, identityParts.inferred]
+    .filter(Boolean)
+    .join(" ");
   const providerCopy = gitProviderCopy(
     association.provider,
     undefined,
@@ -882,25 +926,27 @@ function PullRequestListRow({
         aria-label={label}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 text-left text-ui focus-visible:outline-ring"
       >
-        <GitPullRequestIcon
-          aria-hidden
-          className={cn(
-            "size-4 shrink-0",
-            !summary.state || summary.is_draft
-              ? "text-muted-foreground"
-              : summary.state === "OPEN"
-                ? "text-green-600"
-                : summary.state === "MERGED"
-                  ? "text-purple-500"
-                  : "text-red-500",
+        <LifecycleIcon aria-hidden className={cn("size-4 shrink-0", lifecycle.textClassName)} />
+        {/* The number leads so it stays visible when a long title truncates. The title keeps
+            its width; a long repository after it truncates first. */}
+        <span className="flex min-w-0 items-baseline gap-1.5 overflow-hidden">
+          {title && fields.number && (
+            <>
+              <span className="shrink-0 text-muted-foreground">{identityParts.number}</span>{" "}
+            </>
           )}
-        />
-        <span className="truncate">
-          <span className="text-muted-foreground">{identity}</span>
-          {title && (
+          <span
+            className={cn(
+              "max-w-full shrink-0 truncate",
+              title ? "font-medium" : "text-muted-foreground",
+            )}
+          >
+            {title || identity}
+          </span>
+          {title && shownIdentity && (
             <>
               {" "}
-              · <span className="font-medium">{title}</span>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">{shownIdentity}</span>
             </>
           )}
         </span>
@@ -908,12 +954,13 @@ function PullRequestListRow({
       <div className="flex max-w-[45%] shrink-0 flex-wrap items-center justify-end gap-1 text-xs text-muted-foreground">
         {offline ? (
           <>
-            {association.state && (
+            {fields.status && association.state && (
               <PullRequestStatus
                 state={association.state}
                 isDraft={association.is_draft === true}
               />
             )}
+            {/* Shown even with Status hidden: it says why the row's details are stale. */}
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -932,7 +979,7 @@ function PullRequestListRow({
               </Tooltip>
             </TooltipProvider>
           </>
-        ) : ready && pr ? (
+        ) : !fields.status ? null : ready && pr ? (
           (checksUnavailable || !!checks?.failing || !!checks?.pending) && checkStatus
         ) : info.error ? (
           <span title={String(info.error)}>Status unavailable</span>
@@ -1028,6 +1075,123 @@ interface PullRequestPanelView {
   selected?: string;
   showingDetails: boolean;
   subtab: PullRequestSubtab;
+  /** Unset shows every PR in the list. */
+  statusFilter?: PullRequestLifecycle;
+}
+
+/** Narrows the PR list to one lifecycle status; each option counts its PRs. */
+function PullRequestStatusFilter({
+  value,
+  counts,
+  total,
+  onChange,
+}: {
+  value: PullRequestLifecycle | undefined;
+  counts: Record<PullRequestLifecycle, number>;
+  total: number;
+  onChange: (next: PullRequestLifecycle | undefined) => void;
+}) {
+  const label = value
+    ? `Filter pull requests: ${PULL_REQUEST_LIFECYCLE_LABELS[value]}`
+    : "Filter pull requests by status";
+  const option = (optionValue: string, optionLabel: string, count: number) => (
+    <DropdownMenuRadioItem key={optionValue} value={optionValue} className="mobile-touch-target">
+      {optionLabel}{" "}
+      <span className="ml-auto pl-3 text-xs text-muted-foreground tabular-nums">{count}</span>
+    </DropdownMenuRadioItem>
+  );
+  return (
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size={value ? "xs" : "icon-xs"}
+              aria-label={label}
+              className={cn("shrink-0", value ? "text-foreground" : "text-muted-foreground")}
+            >
+              <ListFilterIcon className="size-3.5" aria-hidden="true" />
+              {value && <span>{PULL_REQUEST_LIFECYCLE_LABELS[value]}</span>}
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align="end" className="min-w-40 [&_[role=menuitemradio]]:text-ui">
+        <DropdownMenuLabel className="text-sm text-muted-foreground">Status</DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={value ?? "all"}
+          onValueChange={(next) =>
+            onChange(next === "all" ? undefined : (next as PullRequestLifecycle))
+          }
+        >
+          {option("all", "All", total)}
+          {PULL_REQUEST_LIFECYCLES.map((lifecycle) =>
+            option(lifecycle, PULL_REQUEST_LIFECYCLE_LABELS[lifecycle], counts[lifecycle]),
+          )}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+const PULL_REQUEST_PANEL_FIELD_LABELS: Record<PullRequestPanelField, string> = {
+  number: "Number",
+  repository: "Repository",
+  status: "Status",
+};
+
+/** Chooses which fields the list rows show; the title always shows. */
+function PullRequestFieldMenu({
+  fields,
+  onChange,
+}: {
+  fields: PullRequestPanelFields;
+  onChange: (next: PullRequestPanelFields) => void;
+}) {
+  const label = "Show fields";
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Closing the menu hands focus back to the trigger, which would otherwise reopen the tooltip.
+  const tooltip = useMenuGuardedTooltip(menuOpen);
+  return (
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+      <Tooltip open={tooltip.open} onOpenChange={tooltip.onOpenChange}>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={label}
+              className="shrink-0 text-muted-foreground"
+              {...tooltip.triggerProps}
+            >
+              <Columns3Icon className="size-3.5" aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align="end" className="min-w-40 [&_[role=menuitemcheckbox]]:text-ui">
+        <DropdownMenuLabel className="text-sm text-muted-foreground">{label}</DropdownMenuLabel>
+        <DropdownMenuCheckboxItem className="mobile-touch-target" checked disabled>
+          Title
+        </DropdownMenuCheckboxItem>
+        {PULL_REQUEST_PANEL_FIELDS.map((field) => (
+          <DropdownMenuCheckboxItem
+            key={field}
+            className="mobile-touch-target"
+            checked={fields[field]}
+            // Keep the menu open so several fields can be toggled in one go.
+            onSelect={(event) => event.preventDefault()}
+            onCheckedChange={(checked) => onChange({ ...fields, [field]: checked })}
+          >
+            {PULL_REQUEST_PANEL_FIELD_LABELS[field]}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }
 
 const DEFAULT_PANEL_VIEW: PullRequestPanelView = { showingDetails: false, subtab: "summary" };
@@ -1037,11 +1201,10 @@ export function selectPullRequestInPanel(
   conversationId: string,
   prUrl: string,
 ) {
-  queryClient.setQueryData<PullRequestPanelView>(["pull-request-panel-view", conversationId], {
-    selected: prUrl,
-    showingDetails: true,
-    subtab: "summary",
-  });
+  queryClient.setQueryData<PullRequestPanelView>(
+    ["pull-request-panel-view", conversationId],
+    (current) => ({ ...current, selected: prUrl, showingDetails: true, subtab: "summary" }),
+  );
 }
 
 export function PullRequestPanel({
@@ -1149,6 +1312,7 @@ export function PullRequestPanel({
   // then only supplies the selected PR's details.
   const storesPrs = storesSessionPullRequests(useServerInfo());
   const stored = useSessionPullRequests(conversationId, info.data);
+  const sessionOwner = useIsSessionOwner(conversationId);
   const hostOffline = useHostOffline(conversationId, info);
   const sandboxAsleep = useWorkspaceAsleep(conversationId);
   const sandboxStarting = useSandboxStarting(conversationId);
@@ -1160,10 +1324,24 @@ export function PullRequestPanel({
   }>();
   useEffect(() => {
     if (info.data) {
-      const { prs, tracking_available, selected_pr_url, provider, provider_display } = info.data;
+      const {
+        prs,
+        tracking_available,
+        selected_pr_url,
+        provider,
+        provider_display,
+        owner_only_changes,
+      } = info.data;
       setKnownAssociations({
         sessionId: conversationId,
-        data: { prs, tracking_available, selected_pr_url, provider, provider_display },
+        data: {
+          prs,
+          tracking_available,
+          selected_pr_url,
+          provider,
+          provider_display,
+          owner_only_changes,
+        },
       });
     }
   }, [conversationId, info.data]);
@@ -1235,11 +1413,6 @@ export function PullRequestPanel({
         ]
       : prs;
   const [hideMerged, setHideMerged] = useState(readHideMergedPullRequests);
-  const mergedCount = listedPrs.filter((pr) => getPullRequestStatus(pr) === "merged").length;
-  const visiblePrs =
-    hideMerged && mergedCount > 0
-      ? listedPrs.filter((pr) => getPullRequestStatus(pr) !== "merged")
-      : listedPrs;
   const toggleHideMerged = (next: boolean) => {
     setHideMerged(next);
     writeHideMergedPullRequests(next);
@@ -1334,16 +1507,67 @@ export function PullRequestPanel({
       </div>
     ) : undefined;
   const showTrackingControls = !!associations?.tracking_available && !linkInEmptyState;
+  // Only the session's owner links, unlinks or changes its PRs; the server refuses anyone else.
+  // Without live info (host offline, a selection loading), the session says who owns it.
+  const ownerOnlyChanges =
+    live?.owner_only_changes === true || (live === undefined && sessionOwner === false);
+  const canChangeTracking = showTrackingControls && !ownerOnlyChanges;
   const showsList =
     (listedPrs.length > 1 || (!!onOpenPullRequest && listedPrs.length > 0)) && !showingDetails;
+  // Row details stay polled while filtered out, so a PR moves between filters as its state changes.
+  const rowFields = usePullRequestPanelFields();
+  const listInfos = usePullRequestInfos(
+    conversationId,
+    showsList ? listedPrs.map((pr) => pr.url) : [],
+    { poll: active ? "list" : false },
+  );
+  const listRows = showsList
+    ? listedPrs.map((pr, index) => {
+        const association = {
+          ...pr,
+          provider: pr.provider ?? associations?.provider ?? undefined,
+          provider_display: pr.provider_display ?? associations?.provider_display ?? undefined,
+        };
+        const rowInfo = listInfos[index];
+        const { summary } = listRowDetails(association, rowInfo, hostOffline);
+        return { association, rowInfo, lifecycle: getPullRequestLifecycle(summary) };
+      })
+    : [];
+  // One row needs no filter, so a remembered one must not hide it.
+  const canFilter = listRows.length > 1;
+  const statusFilter = canFilter ? view.statusFilter : undefined;
+  const statusCounts = Object.fromEntries(
+    PULL_REQUEST_LIFECYCLES.map((lifecycle) => [
+      lifecycle,
+      listRows.filter((row) => row.lifecycle === lifecycle).length,
+    ]),
+  ) as Record<PullRequestLifecycle, number>;
+  // Choosing one status to list says more than hiding merged pull requests does.
+  const mergedCount = statusFilter ? 0 : statusCounts.merged;
+  const visibleRows = statusFilter
+    ? listRows.filter((row) => row.lifecycle === statusFilter)
+    : hideMerged
+      ? listRows.filter((row) => row.lifecycle !== "merged")
+      : listRows;
   // A host's list, without tracking controls, still needs the panel's title and Refresh.
   const handsOffList = !!onOpenPullRequest && showsList;
   const headerActions = (
     <TooltipProvider delayDuration={0}>
+      {canFilter && (
+        <PullRequestStatusFilter
+          value={statusFilter}
+          counts={statusCounts}
+          total={listRows.length}
+          onChange={(next) => updateView({ statusFilter: next })}
+        />
+      )}
+      {listRows.length > 0 && (
+        <PullRequestFieldMenu fields={rowFields} onChange={writePullRequestPanelFields} />
+      )}
       <IconButton label="Refresh" disabled={refreshing} onClick={refresh}>
         {refreshIcon}
       </IconButton>
-      {showTrackingControls && (
+      {canChangeTracking && (
         <IconButton
           label={linkNeedsHost ? "Link a PR (needs the host online)" : "Link a PR"}
           disabled={linkNeedsHost}
@@ -1352,7 +1576,7 @@ export function PullRequestPanel({
           <PlusIcon className="size-3.5" aria-hidden="true" />
         </IconButton>
       )}
-      {showTrackingControls && selectedPr && showingDetails && (
+      {canChangeTracking && selectedPr && showingDetails && (
         <IconButton
           label="Unlink PR"
           disabled={unlink.isPending}
@@ -1405,7 +1629,7 @@ export function PullRequestPanel({
           {refreshButton}
         </div>
       ) : null}
-      {showTrackingControls && (linking || update.isError) && (
+      {canChangeTracking && (linking || update.isError) && (
         <div className="shrink-0 border-b border-border p-2 [&>:first-child]:mt-0">
           {linkControls}
         </div>
@@ -1413,6 +1637,15 @@ export function PullRequestPanel({
       {unlink.isError && (
         <p role="alert" className="shrink-0 border-b border-border p-2 text-ui text-destructive">
           Couldn’t unlink: {unlink.error.message}
+        </p>
+      )}
+      {ownerOnlyChanges && (
+        <p
+          role="status"
+          className="shrink-0 border-b border-border p-2 text-ui text-muted-foreground"
+        >
+          Only the session’s owner can change its {copy.requestName}s here. Open the{" "}
+          {copy.requestName} on {copy.id ? copy.label : "its site"} to make changes.
         </p>
       )}
       {info.data?.warnings?.length || info.data?.discovery_warnings?.length ? (
@@ -1424,7 +1657,20 @@ export function PullRequestPanel({
         </p>
       ) : null}
       <div className="min-h-0 flex-1">
-        {showsList ? (
+        {statusFilter && visibleRows.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 p-4 text-center">
+            <p role="status" className="text-ui text-muted-foreground">
+              No {PULL_REQUEST_LIFECYCLE_LABELS[statusFilter].toLowerCase()} pull requests
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => updateView({ statusFilter: undefined })}
+            >
+              Show all pull requests
+            </Button>
+          </div>
+        ) : showsList ? (
           <div className="flex h-full flex-col">
             {mergedCount > 0 && (
               <label className="flex shrink-0 items-center gap-2 border-b border-border px-2 py-1.5 text-ui text-muted-foreground">
@@ -1436,31 +1682,34 @@ export function PullRequestPanel({
                 Hide merged ({mergedCount})
               </label>
             )}
-          <ul aria-label="Pull requests" className="min-h-0 flex-1 overflow-y-auto">
-            {visiblePrs.map((pr) => (
-              <PullRequestListRow
-                key={pr.url}
-                conversationId={conversationId}
-                active={active}
-                association={{
-                  ...pr,
-                  provider: pr.provider ?? associations?.provider ?? undefined,
-                  provider_display:
-                    pr.provider_display ?? associations?.provider_display ?? undefined,
-                }}
-                hostOffline={hostOffline}
-                sandboxAsleep={sandboxAsleep}
-                unlinkPending={unlink.isPending}
-                onUnlink={
-                  associations?.tracking_available && !branchPr ? () => unlinkPr(pr.url) : undefined
-                }
-                onSelect={() => {
-                  if (onOpenPullRequest) onOpenPullRequest(pr.url);
-                  else updateView({ selected: pr.url, showingDetails: true, subtab: "summary" });
-                }}
-              />
-            ))}
-          </ul>
+            <ul aria-label="Pull requests" className="min-h-0 flex-1 overflow-y-auto">
+              {visibleRows.map(({ association, rowInfo }) => (
+                <PullRequestListRow
+                  key={association.url}
+                  conversationId={conversationId}
+                  info={rowInfo}
+                  association={association}
+                  hostOffline={hostOffline}
+                  sandboxAsleep={sandboxAsleep}
+                  fields={rowFields}
+                  unlinkPending={unlink.isPending}
+                  onUnlink={
+                    associations?.tracking_available && !branchPr && !ownerOnlyChanges
+                      ? () => unlinkPr(association.url)
+                      : undefined
+                  }
+                  onSelect={() => {
+                    if (onOpenPullRequest) onOpenPullRequest(association.url);
+                    else
+                      updateView({
+                        selected: association.url,
+                        showingDetails: true,
+                        subtab: "summary",
+                      });
+                  }}
+                />
+              ))}
+            </ul>
           </div>
         ) : (
           <PullRequestPanelDetails
@@ -1475,7 +1724,7 @@ export function PullRequestPanel({
             showHeading={!inMobileDrawer && !showTrackingControls}
             refreshButton={!inMobileDrawer && !showTrackingControls ? refreshButton : undefined}
             emptyStateAction={
-              associations?.tracking_available && linkInEmptyState ? (
+              associations?.tracking_available && linkInEmptyState && !ownerOnlyChanges ? (
                 <div className="mt-2 w-full max-w-sm">
                   {linkNeedsHost ? (
                     <p role="status" className="text-ui text-muted-foreground">
@@ -1754,6 +2003,16 @@ export function PullRequestPanelDetails({
           {emptyStateAction}
         </PullRequestEmptyState>
       );
+    case "no-remote":
+      return (
+        <PullRequestEmptyState
+          icon={GitBranchIcon}
+          title={NO_REMOTE_COPY.title}
+          hint={codeSpans(NO_REMOTE_COPY.hint)}
+        >
+          {emptyStateAction}
+        </PullRequestEmptyState>
+      );
     case "unsupported-remote":
       return (
         <PullRequestEmptyState
@@ -1821,15 +2080,20 @@ export function PullRequestPanelDetails({
       // TODO: offer a "Create PR" action here once the panel can open PRs.
       // No account selector here: the repo resolved, so the account is correct —
       // this is a genuine "no PR yet", not a misconfiguration to fix.
+      // The branch is the workspace checkout's HEAD, which agents working in
+      // other worktrees never move, so it's context rather than the title.
       return (
         <PullRequestEmptyState
           icon={GitPullRequestIcon}
-          title={
-            <>
-              No open PR for <span className="font-mono">{panelState.branch ?? "this branch"}</span>
-            </>
-          }
+          title="No PR linked to this session"
           hint="Pull requests created in this session appear here. You can also link an existing PR."
+          note={
+            panelState.branch && (
+              <span className="text-xs">
+                Workspace checkout: <span className="font-mono">{panelState.branch}</span>
+              </span>
+            )
+          }
         >
           {emptyStateAction}
         </PullRequestEmptyState>
@@ -1947,6 +2211,10 @@ export function PullRequestPanelDetails({
                 />
               )
             }
+            projects={pr.projects !== undefined && <PullRequestProjects projects={pr.projects} />}
+            milestone={
+              pr.milestone !== undefined && <PullRequestMilestoneSection milestone={pr.milestone} />
+            }
             merge={
               canEdit &&
               data.capabilities.merging &&
@@ -2001,6 +2269,12 @@ export function PullRequestPanelDetails({
               conversationId={conversationId}
               prUrl={data.selected_pr_url}
               account={data.auth.selected_account}
+              mentions={pullRequestMentionSource(
+                conversationId,
+                data.selected_pr_url,
+                pr,
+                data.capabilities,
+              )}
             />
           )}
         </TabsContent>

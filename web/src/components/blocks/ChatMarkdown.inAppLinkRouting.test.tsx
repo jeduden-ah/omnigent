@@ -95,6 +95,13 @@ it.each([{}, { metaKey: true }, { ctrlKey: true }])(
 
 const PULL_REQUEST = "https://github.com/example/repo/pull/7";
 
+// Module scope so the provider value is a constant (jsx-no-constructed-context-values).
+let openGithubTabSpy: (url?: string) => void = () => {};
+const PULL_REQUEST_VIEWER = {
+  ...FILE_VIEWER,
+  openGithubTab: (url?: string) => openGithubTabSpy(url),
+};
+
 function clickPullRequest(
   openGithubTab: (url?: string) => void,
   init: MouseEventInit = {},
@@ -104,9 +111,10 @@ function clickPullRequest(
   queryClient.setQueryData(["github-info", "conv-1"], {
     prs: linkedUrls.map((url) => ({ url })),
   });
+  openGithubTabSpy = openGithubTab;
   render(
     <QueryClientProvider client={queryClient}>
-      <FileViewerContext.Provider value={{ ...FILE_VIEWER, openGithubTab }}>
+      <FileViewerContext.Provider value={PULL_REQUEST_VIEWER}>
         <FilePathAwareMessageResponse>{`[the PR](${PULL_REQUEST})`}</FilePathAwareMessageResponse>
       </FileViewerContext.Provider>
     </QueryClientProvider>,
@@ -128,7 +136,7 @@ it("links an unlinked pull request to the session, then shows it", async () => {
   await vi.waitFor(() => expect(openGithubTab).toHaveBeenCalledWith(PULL_REQUEST));
   const [path, request] = fetchMock.mock.calls[0];
   expect(String(path)).toContain("/v1/sessions/conv-1/resources/github/prs");
-  expect(JSON.parse(String(request?.body))).toEqual({ url: PULL_REQUEST, action: "attach" });
+  expect(JSON.parse(String(request?.body))).toMatchObject({ url: PULL_REQUEST, action: "attach" });
   fetchMock.mockRestore();
 });
 

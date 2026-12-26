@@ -587,10 +587,12 @@ def test_a_relaunch_cancels_the_previous_auto_mode_check() -> None:
     assert asyncio.run(_scenario()) == (True, True)
 
 
-def test_auto_mode_never_escalates_to_skip_permissions() -> None:
+def test_auto_mode_never_escalates_to_skip_permissions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Asking for auto launches ``--mode auto``, never the all-or-nothing bypass."""
+    from omnigent.harnesses.antigravity_native import launch
     from omnigent.harnesses.antigravity_native.launch import build_agy_launch
 
+    monkeypatch.setattr(launch, "agy_binary_path", lambda: "/opt/agy")
     argv, _ = build_agy_launch(
         conversation_id=None,
         model=None,
@@ -750,35 +752,16 @@ def test_a_leftover_picker_is_cleared_before_a_control(
     assert sent[-4:] == ["C-a", "C-k", "/model gemini-4-neon-high", "Enter"]
 
 
-def test_a_leftover_picker_does_not_wedge_message_delivery(
+def test_message_delivery_leaves_a_leftover_picker_to_the_terminal_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:
-    """Delivery clears the picker's draft and pastes; it is not an approval refusal."""
-    monkeypatch.setattr(_mod, "_PASTE_SETTLE_S", 0.0)
-    monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 0.3)
-    monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.1)
-    monkeypatch.setattr(_mod, "_VERIFY_PROBE_TIMEOUT_S", 0.05)
-    content = "Reply with exactly WORKING"
-    state = {"pane": _PICKER_PANE}
-    calls: list[list[str]] = []
-
-    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        del kwargs
-        calls.append(list(cmd))
-        if "capture-pane" in cmd:
-            return SimpleNamespace(returncode=0, stdout=state["pane"], stderr="")
-        if cmd[-1] == "C-k":
-            state["pane"] = _IDLE_PANE
-        if "paste-buffer" in cmd:
-            state["pane"] = f"> {content}\n? for shortcuts"
-        if cmd[-1] == "Enter":
-            state["pane"] = "> \nesc to cancel"
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("subprocess.run", _run)
-    _mod.inject_user_message_via_tui(_bridge(tmp_path), content=content, timeout_s=0.5)
-    assert any("paste-buffer" in c for c in calls), "the message was not pasted"
-    assert "Escape" not in _sent_keys(calls)
+    """A draft with its picker open is not cleared: agy's Ctrl+K can approve a step.
+    The message is refused, saying it was not typed, and is no approval refusal."""
+    calls = _fake_tmux(monkeypatch, _PICKER_PANE)
+    with pytest.raises(_mod.AgyMessageNotSentError) as err:
+        _mod.inject_user_message_via_tui(_bridge(tmp_path), content="hello there", timeout_s=0.05)
+    assert not str(err.value).startswith(_mod.AGY_APPROVAL_PENDING)
+    assert _pastes(calls) == []
 
 
 def test_the_picker_is_no_approval_menu_for_verdicts(
@@ -882,11 +865,11 @@ def test_a_picker_over_a_running_turn_gets_no_keys(
 
 
 def test_delivery_does_not_clear_a_picker_over_a_running_turn(
-    monkeypatch: pytest.MonkeyPatch, _fast: None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:
     """The delivery wait sees the running turn and sends no clear of its own."""
     calls = _fake_tmux(monkeypatch, _PICKER_RUNNING_PANE)
-    _mod._wait_for_agy_prompt_ready("/tmp/tmux.sock", "main", timeout_s=0.2, refuse_menu=True)
+    _mod._wait_for_agy_prompt_ready(_bridge(tmp_path), "/tmp/tmux.sock", "main", timeout_s=0.2)
     assert _sent_keys(calls) == []
 
 

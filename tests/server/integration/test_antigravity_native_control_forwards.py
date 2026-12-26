@@ -27,6 +27,16 @@ pytestmark = pytest.mark.asyncio
 _PERMISSION_LABEL = "omnigent.claude_native.permission_mode"
 
 
+@pytest.fixture(autouse=True)
+def _runner_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session has a live runner; without one the server only stores the change."""
+
+    async def _resolvable(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    monkeypatch.setattr(routes_core, "_session_change_runner_resolvable", _resolvable)
+
+
 async def _agy_session(client: httpx.AsyncClient, **fields: Any) -> str:
     agent = await create_test_agent(client)
     response = await client.post(

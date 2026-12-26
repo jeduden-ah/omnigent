@@ -735,6 +735,9 @@ def test_every_session_process_gets_the_sessions_gh_config(
 # Lists of variables with HOME that do not need GH_CONFIG_DIR, and why.
 _NO_GH_CONFIG_NEEDED = {
     "harnesses/antigravity_native/bridge.py:build_mcp_config": "Omnigent's own MCP relay",
+    "harnesses/claude_native/settings_validation.py:validate_caller_settings": (
+        "checks settings in an empty home, without a session"
+    ),
     "harnesses/devin_native/main.py:_TMUX_ATTACH_ENV_ALLOWLIST": "only attaches to the pane",
     "harnesses/kiro_native/main.py:_TMUX_ATTACH_ENV_ALLOWLIST": "only attaches to the pane",
     "harnesses/opencode_native/app_server.py:_ENV_PASSTHROUGH_KEYS": "its builder adds it",
@@ -746,6 +749,11 @@ _NO_GH_CONFIG_NEEDED = {
     "inner/pi_executor.py:_PI_ENV_ALLOW_EXACT": "added to the shared list, which has it",
     "onboarding/sandboxes/kubernetes.py:_RESERVED_ENV_NAMES": "managed sandbox",
     "onboarding/sandboxes/openshell.py:_OpenShellClient": "managed sandbox",
+    "policies/builtins/gitlab.py:_CLI_ENVIRONMENT": "names a policy looks for in commands",
+    "sandbox/build_bootstrap.py:_builder": "image build daemon in its own home",
+    "sandbox/build_bootstrap.py:rootless_launch": "image build daemon in its own home",
+    "sandbox/build_oci_guard.py:main": "container runtime in its own home",
+    "spec/pi_skill_sources.py:_run_discovery_helper": "adds to the whole inherited environment",
 }
 
 

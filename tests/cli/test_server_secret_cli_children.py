@@ -229,3 +229,45 @@ def test_sandbox_wheel_build(
     seen = (tmp_path / "child.env").read_text()
     _assert_without_key(seen)
     assert "UV_INDEX_URL=https://pypi.example.com" in seen.splitlines()
+
+
+@pytest.mark.posix_only
+def test_two_process_server_children_receive_the_key(
+    key_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both planes are the server, so the supervisor hands them the key it withholds."""
+    from omnigent.planes import supervisor
+    from omnigent.runner.identity import server_secrets_withheld
+
+    started: list[dict[str, str]] = []
+
+    class _Child:
+        returncode = 0
+
+        def __init__(self, _args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
+            self.pid = os.getpid()
+            started.append(env)
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float) -> int:
+            return 0
+
+    monkeypatch.setattr(supervisor, "subprocess", SimpleNamespace(Popen=_Child))
+    monkeypatch.setattr(supervisor, "_wait_ready", lambda *_args: None)
+    with server_secrets_withheld():
+        assert key_name not in os.environ
+        with supervisor.PairLease(tmp_path, "signature") as lease:
+            # The stand-in children have already exited, which ends the pair.
+            with pytest.raises(SystemExit):
+                supervisor.run_pair(
+                    lease,
+                    arguments=[],
+                    host="127.0.0.1",
+                    port=1,
+                    listener=None,
+                    canonical=False,
+                )
+
+    assert [env.get(key_name) == KEY for env in started] == [True, True]

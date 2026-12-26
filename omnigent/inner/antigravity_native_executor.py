@@ -90,6 +90,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id,
     read_bridge_state,
     read_completed_agy_turn,
+    read_confirmed_agy_interrupt,
 )
 from omnigent.harnesses.antigravity_native.interrupt import (
     agy_has_exited,
@@ -504,13 +505,20 @@ class AntigravityNativeExecutor(Executor):
             return stop(interrupted_at=typed_at, idle_stop_confirmed=True)
         if turn.running_cascade_id is None:
             stopped = stop(interrupted_at=turn.interrupted_at, idle_stop_confirmed=True)
-            if stopped:
-                # agy may have started the message as soon as the older turn ended.
-                while again := stop(idle_stop_confirmed=True):
-                    pass
-                return stopped if again == "" else None
-            if stopped != "":
+            if stopped != "" and not stopped:
                 return None
+            confirmed = read_confirmed_agy_interrupt(self._bridge_dir)
+            if stopped and confirmed is not None and confirmed[2] == turn.interrupted_at:
+                cancelled_input_at = _parse_activity_timestamp(confirmed[1])
+                if (
+                    turn.typed_at is not None
+                    and cancelled_input_at is not None
+                    and cancelled_input_at < turn.typed_at
+                    # An older turn ended, and agy may have started the message right after.
+                    and stop(idle_stop_confirmed=True) is None
+                ):
+                    return None
+                return stopped
         return stop(
             expected_cascade_id=turn.running_cascade_id,
             expected_input_at=turn.running_input_at,

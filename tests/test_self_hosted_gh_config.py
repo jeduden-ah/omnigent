@@ -519,6 +519,27 @@ def test_token_goes_when_sessions_can_no_longer_have_their_own_config(
     assert not (session_gh / "hosts.yml").exists()
 
 
+def test_host_names_the_file_when_a_token_cannot_be_deleted(
+    opted_in_host: fixtures._SelfHostedHost,
+    answers: dict[str, dict[str, Any] | None],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    answers[_HOST] = _ALICE
+    assert h.configure_host_gh("http://srv", _HOST)
+    hosts_yml = _session_gh_dir() / "hosts.yml"
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(h, "_link", fail)
+    monkeypatch.setattr(Path, "unlink", fail)
+    with caplog.at_level(logging.WARNING, logger=h.__name__):
+        assert not h.configure_host_gh("http://srv", _HOST)
+    [warning] = [r for r in caplog.records if str(hosts_yml) in r.getMessage()]
+    assert warning.exc_info is None
+
+
 def test_launch_during_a_refresh_does_not_break_the_sessions_config(
     opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:

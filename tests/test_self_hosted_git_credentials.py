@@ -629,10 +629,18 @@ def test_uninstall_removes_the_gh_logins_of_every_data_directory_it_finds(
     assert (unrelated / "hosts.yml").read_text() == "mine"
 
 
+@pytest.mark.parametrize("old_readlink", [False, True])
 @pytest.mark.parametrize("linked", ["run", "run/gh", f"run/gh/{'a' * 32}"])
 def test_uninstall_follows_no_link_to_a_gh_login(
-    opted_in_host: fixtures._SelfHostedHost, linked: str
+    opted_in_host: fixtures._SelfHostedHost, linked: str, old_readlink: bool
 ) -> None:
+    if old_readlink:  # macOS before 12.3 has no -f
+        program = opted_in_host.home / "bin" / "readlink"
+        program.parent.mkdir()
+        program.write_text(
+            f'#!/bin/sh\n[ "$1" != -f ] || exit 1\nexec {shutil.which("readlink")} "$@"\n'
+        )
+        program.chmod(0o755)
     other = opted_in_host.home / "other"
     _install_from_a_host_that_has_stopped("http://srv", _OTHER_HOST, other)
     shutil.rmtree(other / "run")
@@ -649,6 +657,7 @@ def test_uninstall_follows_no_link_to_a_gh_login(
     skipped, *others = [action for action in actions if action["artifact"] == "gh_token"]
     assert sibling.exists() == (linked in ("run", "run/gh")) == (not others)
     assert (skipped["path"], skipped["status"]) == (str(other / linked), "skipped")
+    assert str(moved) in skipped["detail"]
 
 
 @pytest.mark.parametrize("spelling", ["data", "./data", "~/data"])

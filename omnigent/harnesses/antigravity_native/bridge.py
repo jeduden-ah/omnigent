@@ -4874,6 +4874,40 @@ def _agy_shown_launch_mode(pane: str) -> str | None:
     return None
 
 
+def _require_typed_command(socket_path: str, tmux_target: str, command: str) -> None:
+    """
+    Refuse Enter unless agy's input box holds exactly the typed *command*.
+
+    Any other screen, such as a tool approval or a sub-agent's view, may take Enter as an
+    answer. The command then stays in the box, where only the terminal user may clear it,
+    and it blocks every later message. So a failed or half-drawn look is repeated for up to
+    :data:`_DRAFT_RECHECK_TIMEOUT_S`; an open menu refuses at once.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param command: The typed command, e.g. ``"/effort high"``.
+    :raises RuntimeError: When Enter must not be sent.
+    """
+    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+    while True:
+        pane = _capture_pane(socket_path, tmux_target)
+        if pane is not None and (_agy_menu_open(pane) or _agy_trust_prompt_shown(pane)):
+            raise RuntimeError(
+                f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal while {command!r} was "
+                "typed; typed text may have reached the menu, and Enter was not sent. Answer "
+                "it, clear any typed text left in the input box, then retry"
+            )
+        if pane is not None and _agy_box_holds_command(pane, command):
+            return
+        if time.monotonic() >= deadline:
+            seen = "could not be read" if pane is None else "does not show just that command"
+            raise RuntimeError(
+                f"{AGY_INPUT_NOT_READY}: its terminal {seen} after {command!r} was typed, so "
+                "Enter was not sent. Clear it in the Terminal, then retry"
+            )
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
 def inject_slash_command(
     bridge_dir: Path,
     *,
@@ -4898,26 +4932,7 @@ def inject_slash_command(
     _require_empty_agy_box(socket_path, tmux_target)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-l", "-t", tmux_target, command)
     time.sleep(_TMUX_TYPE_SETTLE_S)
-    # A menu that opened while typing would take this Enter as "Allow once". The typed
-    # command then stays in the box, where only the terminal user may clear it.
-    pane = _capture_pane(socket_path, tmux_target)
-    if pane is None:
-        raise RuntimeError(
-            f"{AGY_INPUT_NOT_READY}: its terminal could not be read after {command!r} was "
-            "typed, so Enter was not sent. Clear it in the Terminal, then retry"
-        )
-    if _agy_menu_open(pane) or _agy_trust_prompt_shown(pane):
-        raise RuntimeError(
-            f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal while {command!r} was "
-            "typed; typed text may have reached the menu, and Enter was not sent. Answer it, "
-            "clear any typed text left in the input box, then retry"
-        )
-    # Any other screen, such as a sub-agent's approval, may take Enter as an answer too.
-    if not _agy_box_holds_command(pane, command):
-        raise RuntimeError(
-            f"{AGY_INPUT_NOT_READY}: it does not show just the typed {command!r}, so Enter was "
-            "not sent. Clear it in the Terminal, then retry"
-        )
+    _require_typed_command(socket_path, tmux_target, command)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
 
 

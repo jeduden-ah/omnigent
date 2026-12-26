@@ -64,6 +64,11 @@ def _no_guardrails_spec(
         ("cursor-native", "auto-review", PolicyAction.ALLOW),
         ("cursor-native", "yolo", PolicyAction.ALLOW),
         ("antigravity-native", "skip", PolicyAction.ALLOW),
+        # agy's settings always allow Omnigent's tools, so its automatic mode never asks either.
+        ("antigravity-native", "auto", PolicyAction.ASK),
+        ("antigravity-native", "accept-edits", PolicyAction.ASK),
+        ("antigravity-native", "plan", PolicyAction.ASK),
+        ("antigravity-native", "default", PolicyAction.ASK),
         ("devin-native", "dangerous", PolicyAction.ALLOW),
         ("claude-sdk", "auto", PolicyAction.ALLOW),
         ("claude-sdk", "bypassPermissions", PolicyAction.ALLOW),

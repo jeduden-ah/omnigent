@@ -30,6 +30,7 @@ from omnigent.host.daemon_lifecycle import (
 from omnigent.host.frames import HostHelloFrame, decode_host_frame
 from omnigent.host.identity import HostIdentity
 from tests import test_git_credential_github as fixtures
+from tests._helpers.credential_key import ENC_KEY_ENV_VAR, KEY_BYTES, encode_key
 from tests._helpers.polling import poll_until
 
 self_hosted_host = fixtures.self_hosted_host
@@ -242,6 +243,32 @@ def test_helper_in_a_session_uses_the_login_and_not_the_runners_token(
     opted_in_host.start()
     monkeypatch.setenv("OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN", "runner-token")
     assert opted_in_host.git_password() == "ghu_first"
+
+
+def test_helper_withholds_the_servers_encryption_key_from_the_databricks_cli(
+    opted_in_host: fixtures._SelfHostedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """git can start the helper in a shell that exports the key."""
+    opted_in_host.start()
+    # Without a usable login, the helper asks the Databricks CLI for one.
+    (opted_in_host.home / "data" / "auth_tokens.json").unlink()
+    config = opted_in_host.home / "databrickscfg"
+    config.write_text(f"[DEFAULT]\nhost = {opted_in_host.url}\nauth_type = databricks-cli\n")
+    seen = opted_in_host.home / "cli-environment"
+    cli = opted_in_host.home / "bin" / "databricks"
+    cli.parent.mkdir()
+    # The SDK takes a small file for the old CLI, which it does not use.
+    cli.write_text(f'#!/bin/sh\nenv >> "{seen}"\nexit 1\n' + "#" * 1024 * 1024)
+    cli.chmod(0o755)
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("PATH", f"{cli.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv(ENC_KEY_ENV_VAR, encode_key(KEY_BYTES))
+
+    assert not opted_in_host.run_installed_helper("protocol=https\nhost=github.com\n\n")
+
+    names = {line.partition("=")[0] for line in seen.read_text().splitlines()}
+    assert "DATABRICKS_CONFIG_FILE" in names
+    assert ENC_KEY_ENV_VAR not in names
 
 
 def test_git_config_content_is_never_more_readable_than_the_original(

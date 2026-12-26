@@ -3226,29 +3226,42 @@ def test_cancelled_turn_waits_for_inflight_steer_before_releasing_ownership(
 class _BusyAgy:
     """An agy that a person keeps busy; it starts a queued message right after a cancel."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, queued: bool = False) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, *, queued: bool = False, start_delay_s: float = 0
+    ) -> None:
         from omnigent.harnesses.antigravity_native import interrupt, rpc
 
         self.summary = _summary("RUNNING", _STALE_INPUT_AT)
         self.sub_agent: dict[str, object] | None = None
         self.queued = queued
+        self.start_delay_s = start_delay_s
+        self.starts_at: float | None = None
         self.cancels: list[str] = []
         monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(self._answer))
         monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
         monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
         monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda *_a, **_k: _PORT)
 
+    def is_running(self) -> bool:
+        """Start the queued message when it is due, and return whether agy runs a turn."""
+        if self.starts_at is not None and time.monotonic() >= self.starts_at:
+            self.starts_at = None
+            self.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
+        return self.summary["status"] == "CASCADE_RUN_STATUS_RUNNING"
+
     def _answer(self, request: httpx.Request) -> httpx.Response:
+        self.is_running()
         if request.url.path.endswith("/CancelCascadeInvocation"):
             cascade_id = json.loads(request.content)["cascadeId"]
             self.cancels.append(cascade_id)
             if cascade_id != _CONVERSATION_ID:
                 self.sub_agent = None
-            elif self.queued:
-                self.queued = False
-                self.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
             else:
                 self.summary = self.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
+                if self.queued:
+                    self.queued = False
+                    self.starts_at = time.monotonic() + self.start_delay_s
+                    self.is_running()
             return httpx.Response(200, json={})
         summaries = {_CONVERSATION_ID: self.summary}
         summaries[_CHILD_ID] = self.sub_agent or _child_summary("IDLE")
@@ -3376,6 +3389,30 @@ def test_stop_ends_the_older_turn_a_message_waits_behind(
     assert [type(event) for event in events] == [TurnCancelled]
     assert agy.cancels == [_CONVERSATION_ID] * (2 if queued else 1)
     assert agy.summary["status"] == "CASCADE_RUN_STATUS_IDLE"
+
+
+def test_stop_waits_for_the_message_that_agy_starts_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy looks idle between the older turn and the message, which is the turn to stop."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch, queued=True, start_delay_s=0.2)
+    typed = threading.Event()
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", lambda *_a, **_k: typed.set())
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[InterruptOutcome, list[ExecutorEvent]]:
+        turn = asyncio.create_task(_run(executor, "steer it"))
+        assert await asyncio.to_thread(typed.wait, 10)
+        outcome = await executor.interrupt_session_outcome("main")
+        return outcome, await asyncio.wait_for(turn, timeout=5)
+
+    outcome, events = asyncio.run(_drive())
+    time.sleep(agy.start_delay_s)
+    assert not agy.is_running(), f"the message runs after Stop answered {outcome}"
+    assert agy.cancels == [_CONVERSATION_ID] * 2
+    assert outcome is InterruptOutcome.INTERRUPTED
+    assert [type(event) for event in events] == [TurnCancelled]
 
 
 def test_stop_before_the_turn_was_seen_spares_the_message_queued_behind_it(

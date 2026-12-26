@@ -488,6 +488,19 @@ class AntigravityNativeExecutor(Executor):
             return None
         return stopped
 
+    async def _stop_agy_before_message(self, turn: _TurnInterrupt) -> None:
+        """
+        End what agy ran before *turn*, whose message was withheld.
+
+        The turn itself never ran, so a success is ``ALREADY_FINISHED``: on ``INTERRUPTED``
+        the adapter reports the turn as cancelled and drops the error about the message.
+        """
+        stopped = await self._stop_agy_turn(turn, submitted=False)
+        if not turn.outcome.done():
+            turn.outcome.set_result(
+                InterruptOutcome.FAILED if stopped is None else InterruptOutcome.ALREADY_FINISHED
+            )
+
     def _stop_agy_turn_blocking(
         self, turn: _TurnInterrupt, deadline: float, submitted: bool
     ) -> str | None:
@@ -585,9 +598,7 @@ class AntigravityNativeExecutor(Executor):
             try:
                 outcome, delivery = await self._deliver(text, stop=interrupt.typing_stop)
             except AgyDeliveryStoppedWithDraftError as exc:
-                await self._stop_agy_turn(interrupt, submitted=False)
-                if not interrupt.outcome.done():
-                    interrupt.outcome.set_result(InterruptOutcome.FAILED)
+                await self._stop_agy_before_message(interrupt)
                 yield ExecutorError(
                     message=f"Antigravity native turn did not finish: {exc}",
                     preserve_session=True,
@@ -597,9 +608,7 @@ class AntigravityNativeExecutor(Executor):
                 )
                 return
             except AgyDeliveryStoppedError:
-                await self._stop_agy_turn(interrupt, submitted=False)
-                if not interrupt.outcome.done():
-                    interrupt.outcome.set_result(InterruptOutcome.FAILED)
+                await self._stop_agy_before_message(interrupt)
                 yield ExecutorError(
                     message="Antigravity native turn did not finish: "
                     "agy did not start the submitted turn before the interrupt deadline",

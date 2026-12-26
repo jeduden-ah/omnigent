@@ -273,7 +273,10 @@ def test_kimi_native_yolo_spelling_boundary(yolo: object, expected: list[str] | 
         (" bypassPermissions ", None),
         ("bypasspermissions", None),
         ("BYPASSPERMISSIONS", None),
-        ("acceptEdits", None),
+        ("acceptEdits", ["--mode", "accept-edits"]),
+        (" acceptEdits ", None),
+        ("acceptedits", None),
+        ("dontAsk", None),
         ("", None),
     ],
 )
@@ -281,12 +284,12 @@ def test_antigravity_native_mode_spelling_boundary(mode: str, expected: list[str
     """
     Pin exact-match semantics for the agy ``permission_mode`` opt-in.
 
-    ``--dangerously-skip-permissions`` is agy's only pre-emptive permission
-    control, so ``bypassPermissions`` is the only mode that maps to a flag —
-    non-bypass modes (``acceptEdits``, ...) have no agy analogue and must
-    leave args unset. A wrong-case or padded spelling must NOT enable the
-    flag either: the runner's own ``should_skip_permissions`` compares the
-    mode exactly, so a lenient server-side match would create a mode string
+    ``bypassPermissions`` is the only spelling here that maps to
+    ``--dangerously-skip-permissions``; ``acceptEdits`` maps to agy's own
+    ``--mode accept-edits``. A mode with no agy analogue (``dontAsk``) leaves
+    args unset. A wrong-case or padded spelling must NOT enable a flag either:
+    the runner's own ``should_skip_permissions`` compares the mode exactly, so
+    a lenient server-side match would create a mode string
     that bypasses here but prompts on other agy paths.
     """
     spec = _spec_with_config({"harness": "antigravity-native", "permission_mode": mode})

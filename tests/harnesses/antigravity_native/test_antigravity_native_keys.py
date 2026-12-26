@@ -395,3 +395,34 @@ def test_a_command_that_a_narrow_terminal_wraps_is_sent(agy: _FakeAgy, bridge_di
     agy.screen = lambda: show().replace("gemini-4-neon-low", "gemini-4-n\n  eon-low")  # type: ignore[method-assign]
     _model(bridge_dir)
     assert agy.submitted == ["/model gemini-4-neon-low"]
+
+
+@pytest.mark.parametrize("call", [_model, _effort], ids=_name)
+@pytest.mark.parametrize("seen", [None, ""], ids=["unreadable", "blank-frame"])
+def test_a_typed_command_is_sent_after_one_bad_look_at_the_screen(
+    agy: _FakeAgy,
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[Path], None],
+    seen: str | None,
+) -> None:
+    """Giving up would leave the command in the box, which blocks every later message."""
+    capture = bridge._capture_pane
+    bad = [seen]
+    monkeypatch.setattr(
+        bridge, "_capture_pane", lambda *a: bad.pop() if agy.draft and bad else capture(*a)
+    )
+    call(bridge_dir)
+    assert agy.keys == ["Enter"]
+    assert agy.draft == ""
+
+
+def test_a_command_is_not_sent_when_the_screen_stays_unreadable(
+    agy: _FakeAgy, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = bridge._capture_pane
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: None if agy.draft else capture(*a))
+    with pytest.raises(RuntimeError, match="could not be read"):
+        _model(bridge_dir)
+    assert agy.keys == []
+    assert agy.clock.now < 1003, "the switch kept its caller waiting"

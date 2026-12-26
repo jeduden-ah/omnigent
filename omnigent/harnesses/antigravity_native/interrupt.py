@@ -187,7 +187,9 @@ def _cancel_running_sub_agents(
     mark: Callable[[str], None],
 ) -> bool | None:
     """
-    Cancel each running sub-agent once and wait until none runs.
+    Cancel each running sub-agent and wait until none runs.
+
+    One whose cancel failed is tried again, after the others, while agy says it runs.
 
     :param port: agy's connect-RPC port.
     :param summaries: agy's latest ``trajectorySummaries``.
@@ -196,16 +198,25 @@ def _cancel_running_sub_agents(
     :param mark: Notes a sub-agent as stopped with its parent, before its cancel.
     :returns: Whether any was cancelled, or ``None`` when one may still run.
     """
+    tried: set[str] = set()
     cancelled: set[str] = set()
     while running := _running_sub_agent_ids(summaries):
-        for cascade_id in running - cancelled:
+        pending = running - cancelled
+        tried |= pending
+        for left, cascade_id in zip(range(len(pending), 0, -1), pending, strict=True):
             mark(cascade_id)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not cancel_cascade_invocation(
-                port, cascade_id, timeout_s=remaining, deadline=deadline, should_send=still_owned
+            # One that hangs leaves time for the others and for another try.
+            timeout_s = (deadline - time.monotonic()) / (left + 1)
+            if cancel_cascade_invocation(
+                port,
+                cascade_id,
+                timeout_s=timeout_s,
+                deadline=time.monotonic() + timeout_s,
+                should_send=still_owned,
             ):
+                cancelled.add(cascade_id)
+            elif not still_owned():
                 return None
-            cancelled.add(cascade_id)
         while True:
             time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
             remaining = deadline - time.monotonic()
@@ -216,7 +227,7 @@ def _cancel_running_sub_agents(
             except (httpx.HTTPError, ValueError):
                 continue
             answer = body.get("trajectorySummaries") if isinstance(body, dict) else None
-            if isinstance(answer, dict) and cancelled <= answer.keys():
+            if isinstance(answer, dict) and tried <= answer.keys():
                 summaries = answer
                 break
     return bool(cancelled)

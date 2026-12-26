@@ -766,18 +766,6 @@ def test_a_box_agy_is_still_emptying_is_no_draft(
     assert _sent_keys(calls) == ["/model gemini-4-neon-high", "Enter"]
 
 
-def test_auto_mode_is_reapplied_over_a_draft(monkeypatch: pytest.MonkeyPatch, _fast: None) -> None:
-    """The launch check only presses Shift+Tab, which leaves a draft as it is."""
-    calls = _fake_tmux(
-        monkeypatch,
-        "> half a thought\n? for shortcuts",
-        then="> half a thought\n? for shortcuts          auto · Gemini 4 Neon · high",
-        switch_when=lambda c: c[-1] == "BTab",
-    )
-    assert _mod._reapply_agy_auto_locked("/tmp/tmux.sock", "main") == "auto"
-    assert _sent_keys(calls) == ["BTab"]
-
-
 def test_message_delivery_leaves_a_leftover_picker_to_the_terminal_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:

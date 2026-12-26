@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import omnigent.harnesses.antigravity_native.bridge as agy_bridge
+from omnigent.runner import native_controls
 from omnigent.runner.native_controls import NativeControls, build_native_controls
 
 
@@ -156,3 +158,33 @@ async def test_a_mode_cycle_refused_midway_reports_where_agy_is(
     body = json.loads(response.body)
     assert response.status_code == 503
     assert body["permission_mode"] == "accept-edits"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "value"),
+    [
+        ("handle_antigravity_native_model_change", "gemini-4-neon"),
+        ("handle_antigravity_native_effort_change", "high"),
+    ],
+    ids=["model", "effort"],
+)
+async def test_a_draft_in_agys_box_refuses_the_switch_until_the_person_clears_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, handler: str, value: str
+) -> None:
+    """Nothing is typed, the stored value goes back, and the reason is a notice."""
+    typed: list[tuple[str, ...]] = []
+    agy_bridge.write_tmux_target(tmp_path, socket_path=Path("/tmp/s"), tmux_target="main")
+    monkeypatch.setattr(agy_bridge, "bridge_dir_for_bridge_id", lambda _id: tmp_path)
+    monkeypatch.setattr(agy_bridge, "_session_alive", lambda *_args: True)
+    monkeypatch.setattr(agy_bridge, "_run_tmux", lambda _socket, *args: typed.append(args))
+    rule = "─" * 40
+    pane = f"{rule}\n> half a thought\n{rule}\nGemini 3.1 Pro · low"
+    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda *_args: pane)
+    monkeypatch.setattr(native_controls, "_AGY_CONTROL_READY_TIMEOUT_S", 0.1)
+
+    body = json.loads((await getattr(_controls(), handler)("sess-1", value)).body)
+
+    assert "clear it in the Terminal" in body["detail"]
+    assert (body.get("rollback_on_refusal"), body.get("waiting_on_person")) == (True, True)
+    assert typed == []

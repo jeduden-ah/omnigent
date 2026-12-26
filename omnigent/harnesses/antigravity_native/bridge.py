@@ -1959,8 +1959,7 @@ AGY_TURN_RUNNING = "agy is running a turn"
 AGY_INPUT_NOT_READY = "agy's input box is not ready"
 AGY_DRAFT_IN_BOX = "agy's input box still holds an earlier draft"
 _AGY_SWITCH_REFUSED_FOR_DRAFT = (
-    f"{AGY_DRAFT_IN_BOX}, so nothing was switched: "
-    "clear it in the Terminal (or press Enter there to send it), then retry"
+    f"{AGY_DRAFT_IN_BOX}, so nothing was switched: clear it in the Terminal, then retry"
 )
 _AGY_DELIVERY_REFUSED = (
     f"{AGY_APPROVAL_PENDING}, so its input box is not showing: "
@@ -4419,6 +4418,16 @@ def _agy_picker_open(pane: str) -> bool:
     return _agy_menu_kind(pane) == "picker"
 
 
+def _agy_box_holds_draft(pane: str) -> bool:
+    """Whether agy's input box shows a draft, with or without its picker.
+
+    A sub-agent's approval view is ruled like the box; its rows are no draft.
+    """
+    if not _agy_picker_open(pane) and not _agy_input_box_showing(pane):
+        return False
+    return bool(_agy_draft_candidate_lines(_agy_input_box_rows(pane) or ""))
+
+
 def _agy_footer_mode(pane: str) -> str | None:
     """The permission mode agy's footer POSITIVELY shows (``"auto ·"`` and the like).
 
@@ -4469,8 +4478,8 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     Controls (``/model``, ``/effort``, Shift+Tab) only run on the IDLE composer:
     approval menus open during a running turn, and a key landing in one answers
     it. An open menu refuses at once; a running turn is waited out until
-    *timeout_s* and refused only then, as is a leftover draft whose picker hides
-    the idle footer, or no idle footer at all. A draft is never cleared: agy binds
+    *timeout_s* and refused only then, as is a leftover draft, which hides the
+    idle footer, or no idle footer at all. A draft is never cleared: agy binds
     Ctrl+K to approving a waiting sub-agent's step. Unlike delivery's
     :func:`_wait_for_agy_prompt_ready`, this does not fall through on timeout: a
     refused control is a visible, retryable 503, while keys typed into a screen
@@ -4481,7 +4490,7 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for the idle footer.
     :returns: None once the idle footer shows with no menu open.
-    :raises RuntimeError: For an open menu, a running turn, a leftover picker, or no
+    :raises RuntimeError: For an open menu, a running turn, a leftover draft, or no
         idle footer in time.
     """
     deadline = time.monotonic() + timeout_s
@@ -4506,7 +4515,8 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
                 f"controls wait for it to end; it was still running after {timeout_s:.1f}s. "
                 "Retry when it finishes"
             )
-        if expired and _agy_picker_open(pane):
+        # agy draws no idle footer while its box holds a draft, with or without a picker.
+        if expired and _agy_box_holds_draft(pane):
             raise RuntimeError(_AGY_SWITCH_REFUSED_FOR_DRAFT)
         if expired:
             raise RuntimeError(
@@ -4537,14 +4547,14 @@ def _require_empty_agy_box(socket_path: str, tmux_target: str) -> None:
             )
         if _agy_turn_running(pane):
             raise RuntimeError(f"{AGY_TURN_RUNNING}: no keys were sent. Retry when it finishes")
-        rows = _agy_input_box_rows(pane)
-        if rows is not None and not _agy_draft_candidate_lines(rows):
+        drafted = _agy_box_holds_draft(pane)
+        if not drafted and _agy_input_box_showing(pane):
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(
-                f"{AGY_INPUT_NOT_READY}: it is not on screen, so no keys were sent"
-                if rows is None
-                else _AGY_SWITCH_REFUSED_FOR_DRAFT
+                _AGY_SWITCH_REFUSED_FOR_DRAFT
+                if drafted
+                else f"{AGY_INPUT_NOT_READY}: it is not on screen, so no keys were sent"
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
 

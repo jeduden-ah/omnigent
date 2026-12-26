@@ -3223,6 +3223,144 @@ def test_cancelled_turn_waits_for_inflight_steer_before_releasing_ownership(
     assert writes == []
 
 
+class _BusyAgy:
+    """An agy that a person keeps busy; it starts a queued message right after a cancel."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, queued: bool = False) -> None:
+        from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+        self.summary = _summary("RUNNING", _STALE_INPUT_AT)
+        self.sub_agent: dict[str, object] | None = None
+        self.queued = queued
+        self.cancels: list[str] = []
+        monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(self._answer))
+        monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+        monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+        monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            cascade_id = json.loads(request.content)["cascadeId"]
+            self.cancels.append(cascade_id)
+            if cascade_id != _CONVERSATION_ID:
+                self.sub_agent = None
+            elif self.queued:
+                self.queued = False
+                self.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
+            else:
+                self.summary = self.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
+            return httpx.Response(200, json={})
+        summaries = {_CONVERSATION_ID: self.summary}
+        summaries[_CHILD_ID] = self.sub_agent or _child_summary("IDLE")
+        return httpx.Response(200, json={"trajectorySummaries": summaries})
+
+
+_CHILD_ID = "0b0f6a51-5f0e-4a43-9d0c-2f6b1f6a7c11"
+
+
+def _child_summary(status: str) -> dict[str, object]:
+    parent = {"parentConversationId": _CONVERSATION_ID, "rootConversationId": _CONVERSATION_ID}
+    return _summary(status, _STALE_INPUT_AT) | {"trajectoryMetadata": parent}
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["before-paste", "after-paste"])
+def test_stop_of_a_withheld_message_ends_the_older_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft: bool
+) -> None:
+    """agy never got the message, but still runs a turn typed in its terminal."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    typing = threading.Event()
+    error = (
+        executor_mod.AgyDeliveryStoppedWithDraftError
+        if draft
+        else executor_mod.AgyDeliveryStoppedError
+    )
+
+    def _inject(_bridge_dir: Path, *, stop: threading.Event, **_kw: object) -> None:
+        typing.set()
+        assert stop.wait(timeout=5)
+        raise error("stopped before the submit")
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> list[ExecutorEvent]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        assert await asyncio.to_thread(typing.wait, 10)
+        await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=5)
+
+    (event,) = asyncio.run(_drive())
+    assert agy.cancels == [_CONVERSATION_ID]
+    assert isinstance(event, ExecutorError), "the person is not told about the message"
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["taken-in", "queued"])
+def test_stop_ends_the_older_turn_a_message_waits_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    """agy takes the message into the older turn, or starts it once that one is cancelled."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch, queued=queued)
+    typed = threading.Event()
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", lambda *_a, **_k: typed.set())
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[InterruptOutcome, list[ExecutorEvent]]:
+        turn = asyncio.create_task(_run(executor, "steer it"))
+        assert await asyncio.to_thread(typed.wait, 10)
+        outcome = await executor.interrupt_session_outcome("main")
+        return outcome, await asyncio.wait_for(turn, timeout=5)
+
+    outcome, events = asyncio.run(_drive())
+    assert outcome is InterruptOutcome.INTERRUPTED
+    assert [type(event) for event in events] == [TurnCancelled]
+    assert agy.cancels == [_CONVERSATION_ID] * (2 if queued else 1)
+    assert agy.summary["status"] == "CASCADE_RUN_STATUS_IDLE"
+
+
+def test_stop_after_the_turn_ended_cancels_its_sub_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    agy.sub_agent = _child_summary("RUNNING")
+
+    outcome = asyncio.run(_executor(tmp_path).interrupt_session_outcome("main"))
+
+    assert outcome is InterruptOutcome.ALREADY_FINISHED
+    assert agy.cancels == [_CHILD_ID]
+
+
+def test_stop_of_a_turn_whose_agy_has_exited_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, injected: dict[str, object]
+) -> None:
+    """tmux keeps the pane, which it reports dead."""
+    _seed_state(tmp_path)
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda *_a, **_k: None)
+
+    def _tmux(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        dead = "#{pane_dead}" in cmd
+        return SimpleNamespace(
+            returncode=0 if dead else 1, stdout="1\n" if dead else "", stderr=""
+        )
+
+    monkeypatch.setattr("subprocess.run", _tmux)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> InterruptOutcome:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        await poll_until_async(lambda: bool(_injected(injected)), timeout_s=5)
+        outcome = await executor.interrupt_session_outcome("main")
+        await asyncio.wait_for(turn, timeout=5)
+        return outcome
+
+    assert asyncio.run(_drive()) is InterruptOutcome.INTERRUPTED
+
+
 @pytest.mark.parametrize("disconnect", [False, True], ids=["connected", "disconnect"])
 def test_interrupt_after_paste_leaves_draft_without_submitting(
     tmp_path: Path,

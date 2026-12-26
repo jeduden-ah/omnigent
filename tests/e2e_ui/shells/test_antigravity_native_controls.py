@@ -419,6 +419,8 @@ def test_stop_ends_a_sub_agent_whose_parent_is_idle(
     answer = _stop(session)
 
     assert mock_model.dropped.wait(10), "the sub-agent kept generating after Stop"
+    requests = mock_model.requests
+    _assert_holds(lambda: mock_model.requests == requests, "Stop woke the parent", 5)
     _assert_next_message_is_answered(session, "after-stop")
     assert answer < 300, "Stop reported a failure"
 
@@ -497,6 +499,8 @@ def test_stop_ends_a_running_turn_and_its_sub_agent(
 
     _wait_until(lambda: len(mock_model.held) < 2, "Stop ended nothing", 10)
     _wait_until(lambda: not mock_model.held, "one of the two kept generating after Stop", 10)
+    requests = mock_model.requests
+    _assert_holds(lambda: mock_model.requests == requests, "Stop woke the parent", 5)
     _assert_next_message_is_answered(session, "after-stop")
     assert answer < 300, "Stop reported a failure"
 

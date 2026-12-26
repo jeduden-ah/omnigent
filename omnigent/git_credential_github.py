@@ -769,7 +769,10 @@ def _update_session_gh(host_arguments: list[str], data: dict | None) -> bool:
     hosts_path = _session_gh_dir(host_arguments) / "hosts.yml"
     if directory is None:
         if not hosts_path.is_symlink() and hosts_path.is_file():
-            hosts_path.unlink()  # it holds the owner's token
+            try:
+                hosts_path.unlink()
+            except OSError as exc:
+                _logger.warning("The GitHub token may still be in %s: %s", hosts_path, exc)
         return False
     users_hosts = Path(gh_config_dir()).absolute() / "hosts.yml"
     if vended := _vended_login(data):

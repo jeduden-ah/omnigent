@@ -558,21 +558,27 @@ remove_git_credential_helper() {
   fi
 }
 
+# What to tell about link $1. Its target too, as a purge deletes the link. macOS before
+# 12.3 has no readlink -f, so the target can be one step only there.
+linked_gh_login() {
+  target="$(readlink -f "$1" 2>/dev/null || readlink "$1")"
+  printf 'is a symbolic link; delete the GitHub token of the sessions by hand in %s\n' "$target"
+}
+
 # Remove the GitHub logins the hosts of data directory $1 gave gh in their sessions. The
 # path can come from a git config, so follow no link and delete only what a host makes.
 remove_session_gh_logins() {
   [ -d "$1/run/gh" ] || return 0
-  linked="is a symbolic link; delete the GitHub token of the sessions behind it by hand"
   for path in "$1/run" "$1/run/gh"; do
     [ -L "$path" ] || continue
-    record_action gh_token "$path" remove skipped "" "$linked"
+    record_action gh_token "$path" remove skipped "" "$(linked_gh_login "$path")"
     return 0
   done
   for path in "$1"/run/gh/*; do
     [ -d "$path" ] || continue
     printf '%s\n' "${path##*/}" | grep -Eqx '[0-9a-f]{32}' || continue
     if [ -L "$path" ]; then
-      record_action gh_token "$path" remove skipped "" "$linked"
+      record_action gh_token "$path" remove skipped "" "$(linked_gh_login "$path")"
       continue
     fi
     HOST_WAS_OPTED_IN=true

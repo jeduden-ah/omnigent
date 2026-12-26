@@ -14,17 +14,21 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
 from omnigent.harness_plugins import ANTIGRAVITY_NATIVE_CODING_AGENT
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
     _RunnerForwardResult,
 )
 from omnigent.server.routes.sessions import routes_core
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
 
 _PERMISSION_LABEL = "omnigent.claude_native.permission_mode"
+_REVISION_LABEL = "omnigent.claude_native.permission_mode_revision"
 
 
 @pytest.fixture(autouse=True)
@@ -205,3 +209,47 @@ async def test_a_settled_mode_is_pinned_into_the_launch_args(
     assert snapshot["terminal_launch_args"] == _pin_antigravity_permission_launch_args(
         [], "accept-edits"
     )
+
+
+@pytest.mark.parametrize("sub_agent", [False, True])
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_role_records_the_mode_agy_is_in_even_when_the_switch_is_refused(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+    sub_agent: bool,
+) -> None:
+    """The role label follows the permission label, but only on the role's own session."""
+    session_id = await _agy_session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    if sub_agent:
+        parent = store.create_conversation()
+        session_id = store.create_conversation(
+            parent_conversation_id=parent.id,
+            agent_id=store.get_conversation(session_id).agent_id,
+            labels={"omnigent.wrapper": ANTIGRAVITY_NATIVE_CODING_AGENT.wrapper_label},
+        ).id
+    store.set_labels(
+        session_id,
+        {
+            PROJECT_IDENTITY_LABEL_KEY: "a" * 32,
+            ROLE_PERMISSION_MODE_LABEL_KEY: "default",
+            _REVISION_LABEL: "before",
+        },
+    )
+    settled = {"permission_mode": "accept-edits"}
+    forward = _Forward(503, {"detail": "a menu opened", **settled}) if refused else None
+    monkeypatch.setattr(
+        routes_core, "_forward_session_change_to_runner", forward or _Forward(200, settled)
+    )
+
+    response = await client.patch(
+        f"/v1/sessions/{session_id}", json={"permission_mode": "accept-edits"}
+    )
+
+    assert (response.status_code >= 400) is refused, response.text
+    labels = store.get_conversation(session_id).labels
+    assert labels[_PERMISSION_LABEL] == "accept-edits"
+    assert labels[ROLE_PERMISSION_MODE_LABEL_KEY] == ("default" if sub_agent else "accept-edits")
+    assert labels[_REVISION_LABEL] != "before"

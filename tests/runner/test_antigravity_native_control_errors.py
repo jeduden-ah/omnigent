@@ -7,8 +7,10 @@ into an opaque 500 ("the runner returned status 500").
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,10 +21,17 @@ import pytest
 import omnigent.harnesses.antigravity_native.bridge as agy_bridge
 from omnigent.runner import native_controls
 from omnigent.runner.native_controls import NativeControls, build_native_controls
+from omnigent.server.routes._sessions.helpers import _TUI_INJECT_FORWARD_TIMEOUT_S
 
 
 def _controls(efforts: dict[str, str] | None = None) -> NativeControls:
     """Build the handlers with inert collaborators; only server_client is consulted."""
+    return _controls_and_server(efforts)[0]
+
+
+def _controls_and_server(
+    efforts: dict[str, str] | None = None,
+) -> tuple[NativeControls, MagicMock]:
     kwargs: dict[str, Any] = {
         name: MagicMock(name=name) for name in inspect.signature(build_native_controls).parameters
     }
@@ -31,7 +40,7 @@ def _controls(efforts: dict[str, str] | None = None) -> NativeControls:
     # The bridge-id lookup falls back to the session id on anything but a 200.
     server.get = AsyncMock(return_value=SimpleNamespace(status_code=404))
     kwargs["server_client"] = server
-    return build_native_controls(**kwargs)
+    return build_native_controls(**kwargs), server
 
 
 def _boom(*_args: object, **_kwargs: object) -> None:
@@ -188,3 +197,46 @@ async def test_a_draft_in_agys_box_refuses_the_switch_until_the_person_clears_it
     assert "clear it in the Terminal" in body["detail"]
     assert (body.get("rollback_on_refusal"), body.get("waiting_on_person")) == (True, True)
     assert typed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", ["lookup", "presses"])
+async def test_a_mode_switch_sends_no_key_once_its_time_is_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, slow: str
+) -> None:
+    """The server stops waiting after 20 s and keeps the old mode, so agy must not move later."""
+    budget = 0.5
+    pressed: list[float] = []
+
+    def press(_socket: str, *_args: str) -> None:
+        pressed.append(time.monotonic())
+        time.sleep(0.2)
+
+    async def look_up(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        await asyncio.sleep(budget * 2 if slow == "lookup" else 0)
+        return SimpleNamespace(status_code=404)
+
+    controls, server = _controls_and_server()
+    server.get = look_up
+    agy_bridge.write_tmux_target(tmp_path, socket_path=Path("/tmp/s"), tmux_target=slow)
+    monkeypatch.setattr(agy_bridge, "bridge_dir_for_bridge_id", lambda _id: tmp_path)
+    monkeypatch.setattr(agy_bridge, "_session_alive", lambda *_args: True)
+    monkeypatch.setattr(agy_bridge, "_run_tmux", press)
+    rule = "─" * 40
+    pane = f"{rule}\n>\n{rule}\n? for shortcuts    accept-edits · Gemini 3.1 Pro · low"
+    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda *_args: pane)
+    monkeypatch.setattr(native_controls, "_AGY_MODE_SWITCH_BUDGET_S", budget, raising=False)
+
+    started = time.monotonic()
+    response = await controls.handle_antigravity_native_permission_mode_change("s", "plan")
+
+    assert [at - started for at in pressed if at - started > budget] == []
+    assert response.status_code == 503
+    if slow == "presses":
+        assert pressed, "the switch never started"
+        assert json.loads(response.body)["permission_mode"] == "accept-edits"
+
+
+def test_the_mode_switch_ends_before_the_server_stops_waiting() -> None:
+    longest_wait = native_controls._AGY_MODE_SWITCH_BUDGET_S
+    assert longest_wait + 2 < _TUI_INJECT_FORWARD_TIMEOUT_S, "no time is left for the answer"

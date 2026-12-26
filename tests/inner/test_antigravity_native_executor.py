@@ -3296,6 +3296,64 @@ def test_stop_of_a_withheld_message_ends_the_older_turn(
     assert isinstance(event, ExecutorError), "the person is not told about the message"
 
 
+@pytest.mark.parametrize("draft", [False, True], ids=["before-paste", "after-paste"])
+@pytest.mark.parametrize("agy_runs", [True, False], ids=["older-turn", "idle"])
+def test_stop_of_a_withheld_message_succeeds_and_still_reports_the_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agy_runs: bool, draft: bool
+) -> None:
+    """Nothing runs after the Stop, but the person has to learn that agy has no message."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    if not agy_runs:
+        agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    typing = threading.Event()
+    error = (
+        executor_mod.AgyDeliveryStoppedWithDraftError
+        if draft
+        else executor_mod.AgyDeliveryStoppedError
+    )
+
+    def _inject(_bridge_dir: Path, *, stop: threading.Event, **_kw: object) -> None:
+        typing.set()
+        assert stop.wait(timeout=5)
+        raise error("stopped before the submit")
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    adapter = ExecutorAdapter(executor_factory=lambda: _executor(tmp_path), session_key="main")
+    app = adapter.build()
+    app.state.conversation_id = "main"
+    message = {
+        "type": "message",
+        "role": "user",
+        "model": "agy",
+        "content": [{"type": "input_text", "text": "long task"}],
+    }
+
+    async def _drive() -> tuple[int, str]:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://harness") as client:
+            url = "/v1/sessions/main/events"
+            turn = asyncio.create_task(client.post(url, json=message))
+            assert await asyncio.to_thread(typing.wait, 10)
+            stop = await client.post(url, json={"type": "interrupt"})
+            stream = (await asyncio.wait_for(turn, timeout=10)).text
+        await adapter.on_shutdown()
+        return stop.status_code, stream
+
+    status_code, stream = asyncio.run(_drive())
+    assert agy.cancels == ([_CONVERSATION_ID] if agy_runs else [])
+    assert status_code in (200, 204), "Stop reports a failure although nothing runs"
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in stream.splitlines()
+        if line.startswith("data: {")
+    ]
+    assert events[-1]["type"] == "response.failed", "the person is not told about the message"
+    assert "did not finish" in events[-1]["response"]["error"]["message"]
+
+
 @pytest.mark.parametrize("queued", [False, True], ids=["taken-in", "queued"])
 def test_stop_ends_the_older_turn_a_message_waits_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool

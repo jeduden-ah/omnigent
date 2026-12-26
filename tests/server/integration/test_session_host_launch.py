@@ -1892,6 +1892,39 @@ async def test_stop_session_stops_host_launched_runner(
     )
 
 
+async def test_a_refused_stop_session_leaves_the_hosts_runner_up(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After agy's /clear another session uses this runner, so the runner's 503 has to win."""
+    from omnigent.server.routes import sessions as sessions_module
+
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    agent_id = (await client.get(f"/v1/sessions/{session['id']}")).json()["agent_id"]
+    new = (await client.post("/v1/sessions", json={"agent_id": agent_id})).json()
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_runner_id(new["id"], session["runner_id"])
+
+    async with (
+        _HostFrameResponder(comm) as host,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(503)),
+            base_url="http://runner",
+        ) as runner,
+    ):
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        response = await client.post(
+            f"/v1/sessions/{session['id']}/events", json={"type": "stop_session"}
+        )
+
+    assert response.status_code == 503, response.text
+    assert host.stopped_runner_ids == []
+    for session_id in (session["id"], new["id"]):
+        stored = store.get_conversation(session_id)
+        assert stored is not None
+        assert stored.runner_id == session["runner_id"]
+
+
 @pytest.mark.parametrize("runner_status", ["alive", "dead", "unknown", "offline", None])
 async def test_stop_session_requires_confirmed_host_runner_exit(
     client: httpx.AsyncClient,

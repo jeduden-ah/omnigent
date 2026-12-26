@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.errors import ElicitationDeclinedError
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ
@@ -338,6 +339,52 @@ async def test_request_phase_ask_parks_server_side_and_collapses_to_allow(
     assert held.get("phase") == Phase.REQUEST
     # Approval collapses the ASK to a hard ALLOW — the hook never sees ASK.
     assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "expected"),
+    [("antigravity-native-ui", []), ("claude-code-native-ui", ["interrupt"])],  # control
+)
+async def test_declined_policy_approval_does_not_interrupt_agy(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    wrapper: str,
+    expected: list[str],
+) -> None:
+    """agy gets the refusal and goes on; an interrupt would cancel its whole turn."""
+    forwarded: list[str] = []
+
+    async def declined(_request: Any, **_kwargs: Any) -> bool:
+        raise ElicitationDeclinedError("no")
+
+    async def record_forward(_session: str, _router: object, event: dict[str, Any]) -> None:
+        forwarded.append(event["type"])
+
+    routes = "omnigent.server.routes.sessions"
+    monkeypatch.setattr(f"{routes}._hold_native_ask_gate", declined)
+    monkeypatch.setattr(f"{routes}._forward_session_change_to_runner", record_forward)
+    ask_policy = FunctionPolicySpec(
+        name="admin__ask",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._ask_on_request"),
+    )
+    caps = RuntimeCaps(
+        execution_timeout=get_caps().execution_timeout, default_policies=[ask_policy]
+    )
+    monkeypatch.setattr(f"{routes}.get_caps", lambda: caps)
+    agent = await create_test_agent(auth_client, user=OWNER)
+    session_id = await _create_session_as(auth_client, OWNER, agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omnigent.wrapper": wrapper})
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=_request_request("delete prod"),
+        headers={"X-Forwarded-Email": OWNER},
+    )
+
+    assert resp.json()["result"] == "POLICY_ACTION_DENY"
+    assert forwarded == expected
 
 
 async def test_request_phase_ask_decline_collapses_to_deny(

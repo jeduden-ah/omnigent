@@ -16,9 +16,11 @@ import datetime
 import ipaddress
 import json
 import logging
+import os
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,16 +37,32 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from omnigent.harnesses.antigravity_native import reader, rpc
+from omnigent.entities.session_resources import SessionResourceView
+from omnigent.harnesses.antigravity_native import bridge, interrupt, reader, rpc
 from omnigent.harnesses.antigravity_native.bridge import (
+    AntigravityNativeBridgeState,
     agy_conversation_db,
+    bridge_dir_for_bridge_id,
     interrupt_turn_via_tui,
     read_bridge_state,
+    write_bridge_state,
     write_tmux_target,
 )
 from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
+from omnigent.runner import create_runner_app
+from omnigent.runner.app import _session_event_queues_ref
+from omnigent.runner.native import interrupt as native_interrupt
+from omnigent.runner.native import orchestration
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+from tests.runner.conftest import (
+    _build_app_for_spec,
+    _FakeProcessManager,
+    _runner_client,
+    _ScriptedHarnessClient,
+)
+from tests.runner.helpers import NullServerClient
+from tests.runner.native_helpers import _harness_spec
 
 pytestmark = [
     pytest.mark.posix_only,
@@ -66,20 +84,39 @@ _LISTENERS = [
 # Stand-in agy. When it opens a TLS port the connect-RPC is there and the plain
 # port 404s; when it opens only a plain port the connect-RPC is on that one.
 _FAKE_AGY = r"""
-import json, os, ssl, struct, sys, threading
+import datetime, json, os, ssl, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 config = json.load(open(sys.argv[1]))
 flags = dict(arg.split("=", 1) for arg in sys.argv[2:])
 service = "/exa.language_server_pb.LanguageServerService/"
 cascade = config["cascade_id"]
-summary = {
-    "trajectoryId": cascade,
-    "status": "CASCADE_RUN_STATUS_" + config["run_status"],
-    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
-    "lastUserInputTime": "2026-12-25T12:35:29.232919Z",
-    "lastModifiedTime": "2026-12-25T12:35:32.565300Z",
+summaries = {
+    cascade: {
+        "trajectoryId": cascade,
+        "status": "CASCADE_RUN_STATUS_" + ("RUNNING" if config["running"] else "IDLE"),
+        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+        "lastUserInputTime": "2026-12-25T12:35:29.232919Z",
+        "lastModifiedTime": "2026-12-25T12:35:32.565300Z",
+    }
 }
+if config["also_running"]:
+    other = dict(summaries[cascade], trajectoryId=config["also_running"])
+    summaries[config["also_running"]] = other
+if config["running_sub_agent"]:
+    child = dict(summaries[cascade], trajectoryId=config["running_sub_agent"])
+    child["status"] = "CASCADE_RUN_STATUS_RUNNING"
+    child["trajectoryMetadata"] = {"parentConversationId": cascade, "rootConversationId": cascade}
+    summaries[config["running_sub_agent"]] = child
+if config["never_typed_into"]:
+    unused = dict(summaries[cascade], trajectoryId=config["never_typed_into"])
+    unused["status"] = "CASCADE_RUN_STATUS_IDLE"
+    del unused["lastUserInputTime"]
+    summaries[config["never_typed_into"]] = unused
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def frame(flag, body):
@@ -109,25 +146,48 @@ class Handler(BaseHTTPRequestHandler):
         method = self.path[len(service):]
         with open(config["calls"], "a") as calls:
             calls.write(json.dumps([method, raw.decode("latin-1")]) + "\n")
-        if method == "CancelCascadeInvocation":
-            summary["status"] = "CASCADE_RUN_STATUS_IDLE"
+        fault = config["faults"].get(method)
+        if fault and fault.get("spares", 0) > 0:
+            fault["spares"] -= 1  # this call is still answered as usual
+        elif fault and fault.get("cascadeId") in (None, json.loads(raw).get("cascadeId")):
+            time.sleep(fault.get("delay", 0))
+            if "body" in fault:
+                return self.reply(fault.get("status", 200), fault["body"].encode())
         if method == "StreamAgentStateUpdates":
             steps = {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": config["steps"]}}}
             body = frame(0, {"update": steps}) + frame(2, {})
             return self.reply(200, body, "application/connect+json")
         if method == "GetConversationMetadata":
-            if json.loads(raw).get("conversationId") != cascade:
+            asked = json.loads(raw).get("conversationId")
+            if asked not in summaries:
                 return self.reply(500, b'{"message":"trajectory not found"}')
-            answer = {"metadata": {"rootConversationId": cascade}}
+            answer = {"metadata": {"rootConversationId": asked}}
         else:
             answer = {
                 "Heartbeat": {},
-                "GetAllCascadeTrajectories": {"trajectorySummaries": {cascade: summary}},
+                "GetAllCascadeTrajectories": {"trajectorySummaries": summaries},
                 "GetCascadeTrajectorySteps": {"steps": config["steps"]},
                 "GetAvailableModels": {"response": {"models": {}}},
                 "HandleCascadeUserInteraction": {},
+                "CancelCascadeSteps": {},
                 "CancelCascadeInvocation": {},
+                "SendUserCascadeMessage": {},
             }.get(method)
+        if method == "SendUserCascadeMessage":
+            typed_into = summaries[json.loads(raw)["cascadeId"]]
+            typed_into["status"] = "CASCADE_RUN_STATUS_RUNNING"
+            typed_into["lastUserInputTime"] = now()
+        if method == "CancelCascadeInvocation":
+            cancelled = summaries.get(json.loads(raw).get("cascadeId"), {})
+            cancelled["status"] = "CASCADE_RUN_STATUS_IDLE"
+            if starts := config.pop("starts_on_cancel", None):
+                started = summaries.setdefault(starts, dict(cancelled, trajectoryId=starts))
+                started["status"] = "CASCADE_RUN_STATUS_RUNNING"
+                started["lastUserInputTime"] = now()
+                if starts != cascade:  # a sub-agent
+                    started["trajectoryMetadata"] = {
+                        "parentConversationId": cascade, "rootConversationId": cascade
+                    }
         if answer is None:
             return self.reply(404, b"{}")
         self.reply(200, json.dumps(answer).encode())
@@ -180,6 +240,46 @@ class _Agy:
         lines = path.read_text().splitlines() if path.exists() else []
         return [json.loads(raw) for name, raw in map(json.loads, lines) if name == method]
 
+    def bind(self, cascade_id: str = _CASCADE_ID) -> None:
+        """Record the session's conversation id, as the cold start and the reader do."""
+        state = AntigravityNativeBridgeState(session_id=_SESSION_ID, conversation_id=cascade_id)
+        write_bridge_state(self.bridge_dir, state)
+
+    def is_running(self, cascade_id: str = _CASCADE_ID) -> bool:
+        """Whether agy itself says that conversation's turn is still going."""
+        assert rpc.resolve_language_server_port(_CASCADE_ID) == self.rpc_port
+        summaries = rpc.get_all_cascade_trajectories(self.rpc_port)["trajectorySummaries"]
+        assert isinstance(summaries, dict)
+        return summaries[cascade_id]["status"] == "CASCADE_RUN_STATUS_RUNNING"
+
+    def tmux(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["tmux", "-S", str(self.socket), *args], capture_output=True, text=True, timeout=10
+        )
+
+    def exit(self, *, keep_pane: bool = False) -> None:
+        """agy ends on its own; its pane closes with it unless tmux is told to keep it."""
+        if keep_pane:
+            assert self.tmux("set-option", "-g", "remain-on-exit", "on").returncode == 0
+        os.kill(self.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while True:
+            pane = self.tmux("display-message", "-p", "-t", "main", "#{pane_dead}")
+            if pane.stdout.strip() == "1" if keep_pane else pane.returncode != 0:
+                return
+            assert time.monotonic() < deadline, "the pane outlived agy"
+            time.sleep(0.02)
+
+    def pane_text(self) -> str:
+        """What the pane shows; the stand-in reads no input, so typed keys are echoed there."""
+        return subprocess.run(
+            ["tmux", "-S", str(self.socket), "capture-pane", "-p", "-t", "main"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+
 
 StartAgy = Callable[..., _Agy]
 
@@ -225,6 +325,7 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
     root = Path(tempfile.mkdtemp(prefix="agy-", dir="/tmp"))
     started: list[_Agy] = []
     sockets: list[Path] = []
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", root / "bridges")
     monkeypatch.setattr(rpc, "_RPC_PORT_OWNERS", OrderedDict())
     list_agy_pids = rpc._list_agy_pids
     monkeypatch.setattr(
@@ -244,10 +345,18 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
         listeners: tuple[str, ...],
         cascade_id: str = _CASCADE_ID,
         steps: list[dict[str, Any]] | None = None,
-        run_status: str = "IDLE",
+        running: bool = False,
+        never_typed_into: str | None = None,
+        also_running: str | None = None,
+        running_sub_agent: str | None = None,
+        starts_on_cancel: str | None = None,
+        faults: dict[str, dict[str, Any]] | None = None,
     ) -> _Agy:
-        bridge_dir = root / f"bridge{len(sockets)}"
-        bridge_dir.mkdir(mode=0o700)
+        # The first agy is the session's own, where the runner looks for it.
+        bridge_dir = bridge_dir_for_bridge_id(
+            _SESSION_ID if not sockets else f"other{len(sockets)}"
+        )
+        bridge_dir.mkdir(mode=0o700, parents=True)
         socket = root / f"tmux{len(sockets)}.sock"
         ready = bridge_dir / "ready.json"
         config = bridge_dir / "config.json"
@@ -257,7 +366,12 @@ def start_agy(monkeypatch: pytest.MonkeyPatch) -> Iterator[StartAgy]:
                     "listeners": listeners,
                     "cascade_id": cascade_id,
                     "steps": steps or [_planner_step()],
-                    "run_status": run_status,
+                    "running": running,
+                    "never_typed_into": never_typed_into,
+                    "also_running": also_running,
+                    "running_sub_agent": running_sub_agent,
+                    "starts_on_cancel": starts_on_cancel,
+                    "faults": faults or {},
                     "calls": str(bridge_dir / "calls"),
                     "cert": str(cert),
                     "ready": str(ready),
@@ -417,7 +531,7 @@ async def test_approval_verdict_reaches_agy(
 @pytest.mark.parametrize("listeners", _LISTENERS)
 def test_stop_reaches_a_running_agy(start_agy: StartAgy, listeners: tuple[str, ...]) -> None:
     """The cancel request arrives, and agy reporting itself idle afterwards confirms the stop."""
-    agy = start_agy(listeners, run_status="RUNNING")
+    agy = start_agy(listeners, running=True)
     (agy.bridge_dir / "state.json").write_text(
         json.dumps({"session_id": _SESSION_ID, "conversation_id": _CASCADE_ID})
     )
@@ -425,6 +539,453 @@ def test_stop_reaches_a_running_agy(start_agy: StartAgy, listeners: tuple[str, .
     assert interrupt_turn_via_tui(agy.bridge_dir, timeout_s=10) is True
 
     assert [c["cascadeId"] for c in agy.calls("CancelCascadeInvocation")] == [_CASCADE_ID]
+
+
+@pytest.fixture
+def agy_pane_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner's own agy launch is replaced: ``start_agy`` already started this session's."""
+
+    async def launched(session_id: str, *_args: Any, **_kwargs: Any) -> SessionResourceView:
+        return SessionResourceView(
+            id="terminal_antigravity_main",
+            type="terminal",
+            session_id=session_id,
+            name="Antigravity",
+        )
+
+    async def looked_up(**_kwargs: Any) -> dict[str, str]:
+        return {"omnigent.wrapper": "antigravity-native-ui"}
+
+    monkeypatch.setattr(orchestration, "_auto_create_antigravity_terminal", launched)
+    monkeypatch.setattr(native_interrupt, "_session_labels_or_none", looked_up)
+    _session_event_queues_ref.pop(_SESSION_ID, None)  # shared by every app in the process
+
+
+async def _create_runner_session(client: httpx.AsyncClient) -> None:
+    created = await client.post(
+        "/v1/sessions", json={"session_id": _SESSION_ID, "agent_id": "agent_agy"}
+    )
+    assert created.status_code == 201, created.text
+
+
+_STOPS = ["interrupt", "stop_session"]
+
+
+async def _post_runner_event(client: httpx.AsyncClient, event: dict[str, Any]) -> httpx.Response:
+    return await client.post(f"/v1/sessions/{_SESSION_ID}/events", json=event)
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("event_type", ["interrupt", "stop_session"])
+@pytest.mark.parametrize("listeners", _LISTENERS)
+async def test_runner_stop_ends_a_turn_it_does_not_track(
+    start_agy: StartAgy, listeners: tuple[str, ...], event_type: str
+) -> None:
+    """Every agy turn is typed into its terminal, so while agy works the runner has no turn."""
+    agy = start_agy(listeners, running=True)
+    agy.bind()
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+        assert agy.is_running()
+
+        response = await _post_runner_event(client, {"type": event_type})
+
+    assert response.is_success, response.text
+    assert not agy.is_running(), "agy is still generating after Stop"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+async def test_runner_stop_ends_the_first_turn_before_the_reader_has_found_it(
+    start_agy: StartAgy,
+) -> None:
+    """agy puts the first turn in a new conversation, which the reader learns seconds later.
+
+    Until then the recorded id is the unused conversation the cold start made, and
+    cancelling that one succeeds without stopping anything.
+    """
+    agy = start_agy(("HTTP",), running=True, never_typed_into=_OTHER_CASCADE_ID)
+    agy.bind(_OTHER_CASCADE_ID)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+        assert agy.is_running()
+
+        response = await _post_runner_event(client, {"type": "interrupt"})
+
+    assert response.is_success, response.text
+    assert not agy.is_running(), "agy is still generating after Stop"
+
+
+_SILENT = {"status": 500, "body": "{}"}
+
+
+def _summaries(**statuses: str | None) -> dict[str, dict[str, Any]]:
+    """A fault that makes agy list the bound conversation and one named ``other``."""
+    ids = {"bound": _CASCADE_ID, "other": _OTHER_CASCADE_ID}
+    entries = {
+        ids[name]: {"trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE"}
+        | ({"status": f"CASCADE_RUN_STATUS_{status}"} if status else {})
+        for name, status in statuses.items()
+    }
+    return {"GetAllCascadeTrajectories": {"body": json.dumps({"trajectorySummaries": entries})}}
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("event_type", _STOPS)
+@pytest.mark.parametrize(
+    "faults",
+    [
+        pytest.param({"Heartbeat": _SILENT}, id="agy-not-found"),
+        pytest.param(_summaries(bound=None, other="IDLE"), id="bound-one-unreadable"),
+        pytest.param(_summaries(other="IDLE"), id="bound-one-missing"),
+        pytest.param({"GetAllCascadeTrajectories": {"status": 500, "body": "{}"}}, id="list-500"),
+        pytest.param({"GetAllCascadeTrajectories": {"body": "not json"}}, id="list-not-json"),
+        pytest.param({"GetAllCascadeTrajectories": {"body": "[]"}}, id="list-not-an-object"),
+        pytest.param({"GetAllCascadeTrajectories": {"body": "{}"}}, id="list-empty"),
+        pytest.param(
+            {"GetAllCascadeTrajectories": {"body": '{"trajectorySummaries": [1]}'}},
+            id="summaries-not-an-object",
+        ),
+        pytest.param(
+            {"GetAllCascadeTrajectories": {"body": '{"trajectorySummaries": {"a": null}}'}},
+            id="summary-not-an-object",
+        ),
+        pytest.param(
+            {
+                "GetAllCascadeTrajectories": {
+                    "body": '{"trajectorySummaries": {"a": {"trajectoryType":'
+                    ' "CORTEX_TRAJECTORY_TYPE_CASCADE"}}}'
+                }
+            },
+            id="summary-without-status",
+        ),
+        pytest.param({"CancelCascadeInvocation": {"status": 500, "body": "{}"}}, id="cancel-500"),
+    ],
+)
+async def test_runner_stop_reports_an_error_when_agy_does_not_stop(
+    start_agy: StartAgy, faults: dict[str, dict[str, Any]], event_type: str
+) -> None:
+    """A turn that agy still runs is not stopped, but that only counts when its runner stays."""
+    agy = start_agy(("HTTP",), running=True, faults=faults)
+    agy.bind()
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+        response = await _post_runner_event(client, {"type": event_type})
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == "antigravity_native_interrupt_failed"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize(("event_type", "expected"), [("interrupt", 503), ("stop_session", 503)])
+async def test_runner_stop_answers_before_the_server_gives_up_on_it(
+    start_agy: StartAgy, event_type: str, expected: int
+) -> None:
+    """The server waits 5 seconds for the runner's answer."""
+    agy = start_agy(
+        ("HTTP",), running=True, faults={"GetAllCascadeTrajectories": {"delay": 30, "body": "{}"}}
+    )
+    agy.bind()
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+        began = time.monotonic()
+        response = await _post_runner_event(client, {"type": event_type})
+        elapsed = time.monotonic() - began
+
+    assert response.status_code == expected, response.text
+    assert elapsed < 5
+
+
+async def _until(check: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not check():
+            await asyncio.sleep(0.02)
+
+
+def _published_statuses() -> list[str]:
+    """The session statuses the runner sent to the server."""
+    queue = _session_event_queues_ref.get(_SESSION_ID)
+    events = [queue.get_nowait() for _ in range(queue.qsize())] if queue is not None else []
+    return [
+        str(event["status"]) for event in events if event and event["type"] == "session.status"
+    ]
+
+
+async def _stop_over_http(event_type: str) -> httpx.Response:
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+        return await _post_runner_event(client, {"type": event_type})
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("event_type", ["interrupt", "stop_session"])
+@pytest.mark.parametrize("conversation_id", [_CASCADE_ID, "agy_conv_placeholder"])
+@pytest.mark.parametrize("keep_pane", [False, True], ids=["pane-closed", "pane-dead"])
+async def test_runner_stop_succeeds_when_agy_has_exited(
+    start_agy: StartAgy, keep_pane: bool, conversation_id: str, event_type: str
+) -> None:
+    """Nothing runs anymore, and the server stops the session's runner only after a success."""
+    agy = start_agy(("HTTP",))
+    agy.bind(conversation_id)
+    agy.exit(keep_pane=keep_pane)
+
+    response = await _stop_over_http(event_type)
+
+    assert response.status_code == 204, response.text
+    assert _published_statuses()[-1:] == ["idle"], "the session still shows as running"
+
+
+@pytest.mark.usefixtures("agy_pane_exists", "start_agy")
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [
+        ("antigravity-native", ["approval"]),
+        ("claude-native", ["interrupt", "approval"]),  # control
+    ],
+)
+async def test_declining_an_approval_does_not_interrupt_agy(
+    harness: str, expected: list[str]
+) -> None:
+    """agy gets the refusal and goes on; an interrupt would cancel its whole turn."""
+    app, processes = await _build_app_for_spec(_harness_spec(harness))
+    async with _runner_client(app) as client:
+        if harness == "antigravity-native":
+            await _create_runner_session(client)
+        await _post_runner_event(
+            client,
+            {"type": "approval", "data": {"elicitation_id": "elicit_x", "action": "decline"}},
+        )
+
+    assert [event["type"] for event in processes._client.patched_events] == expected
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+async def test_a_second_stop_ends_a_turn_that_started_after_the_first(
+    start_agy: StartAgy,
+) -> None:
+    """The documented gap: the first Stop finds agy idle, just before it takes the message."""
+    agy = start_agy(("HTTP",))
+    agy.bind()
+    assert (await _stop_over_http("interrupt")).is_success
+    rpc.send_user_cascade_message(agy.rpc_port, _CASCADE_ID, "typed before", plan_model="m")
+    assert agy.is_running()
+
+    assert (await _stop_over_http("interrupt")).status_code == 204
+
+    assert not agy.is_running(), "agy is still generating after the second Stop"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("answer", [{"status": 500, "body": "{}"}, {"body": "not json"}])
+async def test_stop_succeeds_when_agy_fails_after_an_accepted_cancel(
+    start_agy: StartAgy, answer: dict[str, Any]
+) -> None:
+    faults = {"GetAllCascadeTrajectories": {"spares": 1} | answer}
+    agy = start_agy(("HTTP",), running=True, faults=faults)
+    agy.bind()
+
+    assert (await _stop_over_http("interrupt")).status_code == 204
+    assert agy.calls("CancelCascadeInvocation") == [{"cascadeId": _CASCADE_ID}]
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("event_type", ["interrupt", "stop_session"])
+async def test_runner_stop_while_the_session_changes_its_agent(
+    start_agy: StartAgy, event_type: str
+) -> None:
+    """The first message can do that, and until the new spec is loaded the harness is unknown."""
+    agy = start_agy(("HTTP",), running=True)
+    agy.bind()
+    spec = _harness_spec("antigravity-native")
+    loading, load = asyncio.Event(), asyncio.Event()
+
+    async def resolve(agent_id: str, _session_id: str | None = None) -> Any:
+        if agent_id == "agent_new":
+            loading.set()
+            await load.wait()
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+        message = {
+            "type": "message",
+            "role": "user",
+            "agent_id": "agent_new",
+            "content": [{"type": "input_text", "text": "hi"}],
+        }
+        assert (await _post_runner_event(client, message)).status_code == 202
+        await asyncio.wait_for(loading.wait(), 5)
+
+        stop = asyncio.create_task(_post_runner_event(client, {"type": event_type}))
+        await asyncio.sleep(0.2)
+        load.set()
+        response = await stop
+
+    assert response.status_code == 204, response.text
+    assert not agy.is_running(), "agy is still generating after Stop"
+
+
+async def test_a_stopped_turn_is_not_reported_as_failed(start_agy: StartAgy) -> None:
+    """agy records a stopped reply as an ERROR step that says the user cancelled it."""
+    agy = start_agy(("HTTP",), steps=[_step("user_input"), _step("planner_response_cancelled")])
+    agy.bind()
+    statuses: list[str] = []
+    chat: list[str] = []
+
+    def omnigent_server(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else {}
+        data = body.get("data") or {}
+        if body.get("type") == "external_session_status":
+            statuses.append(data["status"])
+        item = data.get("item_data") or {}
+        if data.get("item_type") == "message" and item.get("role") == "assistant":
+            chat.extend(part["text"] for part in item["content"])
+        return httpx.Response(200, json={})
+
+    async def no_interaction(_cascade: str, _port: int, _pending: PendingInteraction) -> None:
+        raise AssertionError("the scripted turn asks nothing")
+
+    deadline = time.monotonic() + 10
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(omnigent_server), base_url="http://omnigent.test"
+    ) as client:
+        await reader.supervise_reader(
+            agy.bridge_dir,
+            _SESSION_ID,
+            client=client,
+            on_pending_interaction=no_interaction,
+            poll_interval_s=0.05,
+            stop=lambda: len(statuses) > 1 or time.monotonic() > deadline,
+        )
+
+    assert statuses == ["running", "idle"]
+    assert chat == ["Working on it"], "the part agy had already written is lost"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("running", [True, False], ids=["running", "idle"])
+async def test_runner_takes_a_message_after_stop(start_agy: StartAgy, running: bool) -> None:
+    """Stop types nothing into agy, idle or not, and the next message still gets through."""
+    agy = start_agy(("HTTP",), running=running)
+    agy.bind()
+    app, processes = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app) as client:
+        await _create_runner_session(client)
+
+        stopped = await _post_runner_event(client, {"type": "interrupt"})
+        assert stopped.is_success, stopped.text
+        assert agy.pane_text() == "", "Stop typed into agy's pane"
+        assert not agy.is_running(), "agy is still generating after Stop"
+
+        message = {
+            "type": "message",
+            "role": "user",
+            "agent_id": "agent_agy",
+            "content": [{"type": "input_text", "text": "after stop"}],
+        }
+        accepted = await _post_runner_event(client, message)
+        assert accepted.status_code == 202, accepted.text
+        harness = processes.registered_client
+        deadline = time.monotonic() + 5
+        while (sent := harness(_SESSION_ID)) is None or not sent.posted_bodies:
+            assert time.monotonic() < deadline, "the message never reached the harness"
+            await asyncio.sleep(0.02)
+
+    assert "after stop" in json.dumps(sent.posted_bodies)
+    assert _SESSION_ID not in app.state.interrupted_sessions, "Stop would cancel the new turn"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("event_type", _STOPS)
+@pytest.mark.parametrize("running", [True, False], ids=["root-running", "root-idle"])
+async def test_stop_ends_running_sub_agents(
+    start_agy: StartAgy, running: bool, event_type: str
+) -> None:
+    """Cancelling the root leaves its sub-agents running, as the real agy does."""
+    agy = start_agy(("HTTP",), running=running, running_sub_agent=_OTHER_CASCADE_ID)
+    agy.bind()
+
+    response = await _stop_over_http(event_type)
+
+    assert not agy.is_running()
+    assert not agy.is_running(_OTHER_CASCADE_ID), f"it still runs; Stop: {response.status_code}"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+async def test_stop_ends_a_sub_agent_that_starts_meanwhile(start_agy: StartAgy) -> None:
+    agy = start_agy(("HTTP",), running=True, starts_on_cancel=_OTHER_CASCADE_ID)
+    agy.bind()
+
+    response = await _stop_over_http("interrupt")
+
+    assert not agy.is_running(_OTHER_CASCADE_ID), f"it runs; Stop: {response.status_code}"
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+async def test_one_stop_leaves_the_message_agy_had_queued(start_agy: StartAgy) -> None:
+    """The real agy starts it in the same conversation, right after the cancel."""
+    agy = start_agy(("HTTP",), running=True, starts_on_cancel=_CASCADE_ID)
+    agy.bind()
+
+    first = await _stop_over_http("interrupt")
+    assert agy.is_running(), "one Stop ended the queued message too"
+    second = await _stop_over_http("interrupt")
+    assert not agy.is_running()
+
+    assert (first.status_code, second.status_code) == (204, 204)
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+@pytest.mark.parametrize("event_type", _STOPS)
+async def test_stop_of_the_session_before_clear_spares_the_new_one(
+    start_agy: StartAgy, event_type: str
+) -> None:
+    """After /clear another session has the bridge. Stopping the old one must not touch it.
+
+    A stop_session has to fail: success would end the runner, which the new session uses.
+    """
+    agy = start_agy(("HTTP",), running=True)
+    write_bridge_state(
+        agy.bridge_dir, AntigravityNativeBridgeState("conv_after_clear", _CASCADE_ID)
+    )
+
+    response = await _stop_over_http(event_type)
+
+    assert agy.is_running(), "Stop cancelled the new session's turn"
+    assert agy.calls("CancelCascadeInvocation") == []
+    if event_type == "stop_session":
+        assert response.status_code == 503
+
+
+@pytest.mark.usefixtures("agy_pane_exists")
+async def test_stop_while_the_reader_adopts_the_first_conversation(
+    start_agy: StartAgy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reader records the first turn's conversation some time after the turn began."""
+    agy = start_agy(("HTTP",), running=True, never_typed_into=_OTHER_CASCADE_ID)
+    agy.bind(_OTHER_CASCADE_ID)
+    list_cascades = interrupt.get_all_cascade_trajectories
+
+    def adopted_meanwhile(*args: Any, **kwargs: Any) -> dict[str, object]:
+        answer = list_cascades(*args, **kwargs)
+        agy.bind()
+        return answer
+
+    monkeypatch.setattr(interrupt, "get_all_cascade_trajectories", adopted_meanwhile)
+
+    response = await _stop_over_http("interrupt")
+
+    assert not agy.is_running(), f"agy still runs the turn; Stop: {response.status_code}"
+    assert response.status_code == 204, response.text
 
 
 @pytest.mark.parametrize("listeners", _LISTENERS)

@@ -1,0 +1,48 @@
+{
+  "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+  "status": "CORTEX_STEP_STATUS_ERROR",
+  "metadata": {
+    "createdAt": "2026-12-26T01:09:45.033102560Z",
+    "viewableAt": "2026-12-26T01:09:45.040132779Z",
+    "finishedGeneratingAt": "2026-12-26T01:09:50.151279225Z",
+    "startedAt": "2026-12-26T01:09:50.151279225Z",
+    "completedAt": "2026-12-26T01:09:50.151279225Z",
+    "source": "CORTEX_STEP_SOURCE_MODEL",
+    "modelUsage": {
+      "model": "MODEL_PLACEHOLDER_M36",
+      "inputTokens": "10",
+      "outputTokens": "5",
+      "responseOutputTokens": "5",
+      "apiProvider": "API_PROVIDER_GOOGLE_GEMINI"
+    },
+    "generatorModel": "MODEL_PLACEHOLDER_M36",
+    "executionId": "f2732138-c51f-4826-9257-e226e9ed395e",
+    "sourceTrajectoryStepInfo": {
+      "trajectoryId": "bdee5808-f2e3-4647-934b-620a17144e0d",
+      "stepIndex": 1,
+      "cascadeId": "8520d898-8b04-452a-a950-04ffa390e74c"
+    },
+    "internalMetadata": {
+      "statusTransitions": [
+        {
+          "updatedStatus": "CORTEX_STEP_STATUS_GENERATING",
+          "timestamp": "2026-12-26T01:09:45.040165731Z"
+        },
+        {
+          "updatedStatus": "CORTEX_STEP_STATUS_ERROR",
+          "timestamp": "2026-12-26T01:09:50.151299623Z"
+        }
+      ]
+    },
+    "modelApiContentId": "219c6d12ada64c7eb4f3a1eeb93c689e"
+  },
+  "error": {
+    "shortError": "context canceled by user",
+    "errorCode": 2
+  },
+  "plannerResponse": {
+    "response": "Working on it",
+    "modifiedResponse": "Working on it",
+    "stopReason": "STOP_REASON_CLIENT_STREAM_ERROR"
+  }
+}

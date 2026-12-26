@@ -31,13 +31,19 @@ _COMMENT_LEVEL = "3fd1939f09ed"
 _OPT_IN_MIGRATION = (
     "omnigent.db.migrations.versions.c7e1a94d2b60_add_git_credentials_opt_in_to_hosts"
 )
+_CONFIGURED_URI = os.environ.get("OMNIGENT_TEST_DB_URI")
 _DATABASES = [
     "sqlite",
     pytest.param(
         "configured",
-        marks=pytest.mark.skipif(
-            not os.environ.get("OMNIGENT_TEST_DB_URI"), reason="needs a configured database"
-        ),
+        marks=[
+            pytest.mark.skipif(not _CONFIGURED_URI, reason="needs a configured database"),
+            pytest.mark.skipif(
+                sa.engine.make_url(_CONFIGURED_URI or "sqlite://").get_backend_name()
+                == "cockroachdb",
+                reason="CockroachDB builds new databases from metadata, not this migration chain",
+            ),
+        ],
     ),
 ]
 
@@ -88,7 +94,7 @@ def _schema(engine: Engine) -> dict[str, dict[str, object]]:
 
 @pytest.fixture
 def root_uri(request: pytest.FixtureRequest) -> str | None:
-    return os.environ["OMNIGENT_TEST_DB_URI"] if request.param == "configured" else None
+    return _CONFIGURED_URI if request.param == "configured" else None
 
 
 @pytest.fixture

@@ -703,3 +703,85 @@ def test_pending_submitted_input_still_waits_for_its_start(
     assert not [
         request for request in requests if request.url.path.endswith("/CancelCascadeInvocation")
     ]
+
+
+def _record_after_read(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, conversation_id: str, *, read: int
+) -> None:
+    """The reader records *conversation_id* while agy answers the given status read."""
+    get_summaries = interrupt_module.get_all_cascade_trajectories
+    reads: list[int] = []
+
+    def read_and_record(port: int, *, timeout_s: float) -> dict[str, object]:
+        body = get_summaries(port, timeout_s=timeout_s)
+        reads.append(port)
+        if len(reads) == read:
+            write_bridge_state(
+                bridge_dir,
+                AntigravityNativeBridgeState(
+                    session_id="session-test", conversation_id=conversation_id
+                ),
+            )
+        return body
+
+    monkeypatch.setattr(interrupt_module, "get_all_cascade_trajectories", read_and_record)
+
+
+def test_idle_old_conversation_does_not_confirm_a_newly_recorded_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first turn runs in a conversation that the reader records during the stop."""
+    _bridge(tmp_path)
+    old = {_CONVERSATION_ID: _summary("IDLE", "2026-06-01T11:00:00Z")}
+    requests = _install_transport(
+        monkeypatch,
+        [
+            {"trajectorySummaries": old},
+            {
+                "trajectorySummaries": old
+                | {_NEXT_CASCADE_ID: _summary("RUNNING", "2026-06-01T12:00:00Z")}
+            },
+            {
+                "trajectorySummaries": old
+                | {_NEXT_CASCADE_ID: _summary("IDLE", "2026-06-01T12:00:00Z")}
+            },
+        ],
+    )
+    _record_after_read(monkeypatch, tmp_path, _NEXT_CASCADE_ID, read=1)
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path, deadline=time.monotonic() + 2.0, idle_stop_confirmed=True
+    )
+
+    cancels = [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
+    assert [json.loads(r.content)["cascadeId"] for r in cancels] == [_NEXT_CASCADE_ID]
+    assert stopped == _NEXT_CASCADE_ID
+
+
+@pytest.mark.parametrize(
+    ("status", "read", "cancels"),
+    [("RUNNING", 1, 0), ("RUNNING", 2, 1), ("IDLE", 1, 0)],
+    ids=["before-cancel", "after-cancel", "nothing-running"],
+)
+def test_an_unrelated_recorded_conversation_fails_the_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, read: int, cancels: int
+) -> None:
+    """The session now has a conversation that agy does not list, so nothing is known of it."""
+    _bridge(tmp_path)
+    requests = _install_transport(
+        monkeypatch,
+        [
+            {"trajectorySummaries": {_CONVERSATION_ID: _summary(state, "2026-06-01T12:00:00Z")}}
+            for state in (status, "IDLE")
+        ],
+    )
+    _record_after_read(monkeypatch, tmp_path, _NEXT_CASCADE_ID, read=read)
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path, deadline=time.monotonic() + 0.5, idle_stop_confirmed=True
+    )
+
+    assert stopped is None
+    assert read_confirmed_agy_interrupt(tmp_path) is None
+    sent = [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
+    assert len(sent) == cancels

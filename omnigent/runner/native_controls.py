@@ -1874,12 +1874,14 @@ def build_native_controls(
         """Reply flags for an agy refusal of a model or effort switch.
 
         A refusal sends no Enter, so agy kept its old setting: the server must roll
-        back the value it stored (``rollback_on_refusal``). A pending approval or a
-        running turn only needs the person, so it is a notice (``waiting_on_person``).
+        back the value it stored (``rollback_on_refusal``). A pending approval, a running
+        turn or a leftover draft only needs the person, so it is a notice
+        (``waiting_on_person``).
         """
         from omnigent.harnesses.antigravity_native.bridge import (
             AGY_APPROVAL_PENDING,
             AGY_CONTROL_REFUSALS,
+            AGY_DRAFT_IN_BOX,
             AGY_TURN_RUNNING,
         )
 
@@ -1887,7 +1889,7 @@ def build_native_controls(
         if not isinstance(exc, RuntimeError) or not text.startswith(AGY_CONTROL_REFUSALS):
             return {}
         flags = {"rollback_on_refusal": True}
-        if text.startswith((AGY_APPROVAL_PENDING, AGY_TURN_RUNNING)):
+        if text.startswith((AGY_APPROVAL_PENDING, AGY_TURN_RUNNING, AGY_DRAFT_IN_BOX)):
             flags["waiting_on_person"] = True
         return flags
 

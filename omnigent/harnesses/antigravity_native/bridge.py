@@ -1949,9 +1949,6 @@ _AGY_MENU_FOOTER_PREFIX = "↑/↓ Navigate"
 _AGY_PICKER_FOOTER_HINTS: tuple[str, ...] = ("enter Select", "tab Complete")
 # A narrow pane cuts the footer short; this much of it still names the picker.
 _AGY_PICKER_FOOTER_START = f"{_AGY_MENU_FOOTER_PREFIX} · enter Select"
-# Clears of a leftover picker per control or delivery; a picker that outlives them
-# is left alone (the wait then runs out as "not ready").
-_AGY_PICKER_MAX_CLEARS = 2
 _AGY_APPROVAL_FOOTER_HINTS: tuple[str, ...] = ("tab Amend", "enter Confirm")
 _AGY_MENU_BORDER = "│┃|"
 _AGY_MENU_PROMPT = "Run this command?"
@@ -1960,6 +1957,11 @@ _AGY_BOTTOM_ROWS = 8
 AGY_APPROVAL_PENDING = "agy is waiting for a tool approval"
 AGY_TURN_RUNNING = "agy is running a turn"
 AGY_INPUT_NOT_READY = "agy's input box is not ready"
+AGY_DRAFT_IN_BOX = "agy's input box still holds an earlier draft"
+_AGY_SWITCH_REFUSED_FOR_DRAFT = (
+    f"{AGY_DRAFT_IN_BOX}, so nothing was switched: "
+    "clear it in the Terminal (or press Enter there to send it), then retry"
+)
 _AGY_DELIVERY_REFUSED = (
     f"{AGY_APPROVAL_PENDING}, so its input box is not showing: "
     "answer the pending approval (in Omnigent or the agy "
@@ -1970,6 +1972,7 @@ AGY_CONTROL_REFUSALS: tuple[str, ...] = (
     AGY_APPROVAL_PENDING,
     AGY_TURN_RUNNING,
     AGY_INPUT_NOT_READY,
+    AGY_DRAFT_IN_BOX,
 )
 # agy's footer while a follow-up is queued behind the running turn (replaces the
 # active marker) and right after Alt+M sends it.
@@ -4416,16 +4419,6 @@ def _agy_picker_open(pane: str) -> bool:
     return _agy_menu_kind(pane) == "picker"
 
 
-def _clear_agy_draft(socket_path: str, tmux_target: str) -> None:
-    """Clear the composer (C-a C-k), which also closes the autocomplete picker.
-
-    Never Escape: the picker can sit over a running turn's composer, and Escape
-    there cancels the turn.
-    """
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
-
-
 def _agy_footer_mode(pane: str) -> str | None:
     """The permission mode agy's footer POSITIVELY shows (``"auto ·"`` and the like).
 
@@ -4476,7 +4469,9 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     Controls (``/model``, ``/effort``, Shift+Tab) only run on the IDLE composer:
     approval menus open during a running turn, and a key landing in one answers
     it. An open menu refuses at once; a running turn is waited out until
-    *timeout_s* and refused only then, as is no idle footer at all. Unlike delivery's
+    *timeout_s* and refused only then, as is a leftover draft whose picker hides
+    the idle footer, or no idle footer at all. A draft is never cleared: agy binds
+    Ctrl+K to approving a waiting sub-agent's step. Unlike delivery's
     :func:`_wait_for_agy_prompt_ready`, this does not fall through on timeout: a
     refused control is a visible, retryable 503, while keys typed into a screen
     nobody recognised can silently deny a tool call. A renamed footer in a future
@@ -4486,11 +4481,11 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for the idle footer.
     :returns: None once the idle footer shows with no menu open.
-    :raises RuntimeError: For an open menu, a running turn, or no idle footer in time.
+    :raises RuntimeError: For an open menu, a running turn, a leftover picker, or no
+        idle footer in time.
     """
     deadline = time.monotonic() + timeout_s
     running = False
-    clears = 0
     while True:
         # A failed capture shows nothing, so it reads as "not ready".
         pane = _capture_pane(socket_path, tmux_target) or ""
@@ -4505,29 +4500,51 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
         # One clock read per pass: two could straddle the deadline and report a
         # running turn as "not ready".
         expired = time.monotonic() >= deadline
-        if (
-            not expired
-            and not running
-            and clears < _AGY_PICKER_MAX_CLEARS
-            and _agy_picker_open(pane)
-        ):
-            # A leftover "/..." draft on an IDLE composer hides the idle footer
-            # under its picker: clear it. During a turn the draft is the terminal
-            # user's, so the turn is waited out instead.
-            _clear_agy_draft(socket_path, tmux_target)
-            clears += 1
-            time.sleep(_TMUX_POLL_INTERVAL_S)
-            continue
         if expired and running:
             raise RuntimeError(
                 f"{AGY_TURN_RUNNING}: tool approvals can open at any moment of a turn, so "
                 f"controls wait for it to end; it was still running after {timeout_s:.1f}s. "
                 "Retry when it finishes"
             )
+        if expired and _agy_picker_open(pane):
+            raise RuntimeError(_AGY_SWITCH_REFUSED_FOR_DRAFT)
         if expired:
             raise RuntimeError(
                 f"{AGY_INPUT_NOT_READY}: no idle prompt within {timeout_s:.1f}s, "
                 "so no keys were sent"
+            )
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
+def _require_empty_agy_box(socket_path: str, tmux_target: str) -> None:
+    """
+    Refuse a user's switch while agy's input box holds a draft; type nothing.
+
+    Runs after :func:`_require_agy_prompt_for_keys`. As in delivery, the box is read
+    again for up to :data:`_DRAFT_RECHECK_TIMEOUT_S`, since agy may still be redrawing it.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :raises RuntimeError: When a draft stays in the box, a menu opened, a turn started,
+        or the box is not on screen.
+    """
+    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+    while True:
+        pane = _capture_pane(socket_path, tmux_target) or ""
+        if _agy_menu_open(pane) or _agy_trust_prompt_shown(pane):
+            raise RuntimeError(
+                f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
+            )
+        if _agy_turn_running(pane):
+            raise RuntimeError(f"{AGY_TURN_RUNNING}: no keys were sent. Retry when it finishes")
+        rows = _agy_input_box_rows(pane)
+        if rows is not None and not _agy_draft_candidate_lines(rows):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{AGY_INPUT_NOT_READY}: it is not on screen, so no keys were sent"
+                if rows is None
+                else _AGY_SWITCH_REFUSED_FOR_DRAFT
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
@@ -4857,23 +4874,22 @@ def inject_slash_command(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
+    _require_empty_agy_box(socket_path, tmux_target)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-l", "-t", tmux_target, command)
     time.sleep(_TMUX_TYPE_SETTLE_S)
-    # A menu that opened while typing would take this Enter as "Allow once". The
-    # next control or delivery starts with C-a/C-k, which clears any leftover draft.
+    # A menu that opened while typing would take this Enter as "Allow once". The typed
+    # command then stays in the box, where only the terminal user may clear it.
     pane = _capture_pane(socket_path, tmux_target)
     if pane is None:
         raise RuntimeError(
             f"{AGY_INPUT_NOT_READY}: its terminal could not be read after {command!r} was "
-            "typed, so Enter was not sent. Check the terminal, then retry"
+            "typed, so Enter was not sent. Clear it in the Terminal, then retry"
         )
     if _agy_menu_open(pane):
         raise RuntimeError(
             f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal while {command!r} was "
             "typed; typed text may have reached the menu, and Enter was not sent. Answer it, "
-            "then retry"
+            "clear any typed text left in the input box, then retry"
         )
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
 
@@ -4929,6 +4945,7 @@ def inject_permission_mode(
         )
     try:
         _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+        _require_empty_agy_box(socket_path, tmux_target)
         try:
             settled = _cycle_agy_permission_mode(socket_path, tmux_target, target)
         except AgyPermissionModeRefused as exc:

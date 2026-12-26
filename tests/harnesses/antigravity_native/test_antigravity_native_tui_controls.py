@@ -218,13 +218,13 @@ _CONTROLS = [
     ],
     ids=["model", "effort"],
 )
-def test_slash_commands_clear_type_and_submit(
+def test_slash_commands_type_and_submit_without_clearing_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, call, typed: str
 ) -> None:
-    """The draft is cleared, the command typed literally, then Enter submits it."""
+    """Into an empty box: the command typed literally, then Enter, and no clearing keys."""
     calls = _fake_tmux(monkeypatch, _IDLE_PANE)
     call(_bridge(tmp_path))
-    assert _sent_keys(calls) == ["C-a", "C-k", typed, "Enter"]
+    assert _sent_keys(calls) == [typed, "Enter"]
 
 
 def test_slash_command_settle_is_defined() -> None:
@@ -275,7 +275,7 @@ def test_controls_wait_out_a_running_turn(
     """A turn that ends within the wait is not a refusal: the switch then runs."""
     calls = _fake_tmux(monkeypatch, _RUNNING_PANE, then=_IDLE_PANE, switch_after_captures=3)
     _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.5)
-    assert _sent_keys(calls) == ["C-a", "C-k", "/model gemini-4-neon", "Enter"]
+    assert _sent_keys(calls) == ["/model gemini-4-neon", "Enter"]
 
 
 def test_slash_command_stops_before_enter_when_a_menu_opens_mid_sequence(
@@ -710,7 +710,7 @@ def test_a_running_turn_at_the_deadline_is_reported_as_running(
 # "/model gemini-4-neon" sat typed in the composer (183x57 pane, blank rows
 # included). Its footer also starts with "↑/↓ Navigate", but it asks for nothing:
 # Enter submits the TYPED command (checked in tmux: with the highlight moved to
-# Low, "/model gemini-4-neon" still set Medium), and C-a C-k closes it.
+# Low, "/model gemini-4-neon" still set Medium), and clearing the draft closes it.
 _PICKER_FILE = (
     Path(__file__).parents[2] / "fixtures" / "antigravity" / "model_picker_1.5.25_183x57.txt"
 )
@@ -735,21 +735,47 @@ def test_a_slash_command_is_submitted_while_its_picker_is_open(
     """Typing "/model …" opens agy's autocomplete: that is no approval, Enter goes out."""
     calls = _fake_tmux(monkeypatch, _IDLE_PANE, then=_PICKER_PANE, switch_when=lambda c: "-l" in c)
     _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.5)
-    assert _sent_keys(calls) == ["C-a", "C-k", "/model gemini-4-neon", "Enter"]
+    assert _sent_keys(calls) == ["/model gemini-4-neon", "Enter"]
 
 
-def test_a_leftover_picker_is_cleared_before_a_control(
+@pytest.mark.parametrize("call", _CONTROLS)
+@pytest.mark.parametrize(
+    "pane",
+    [_PICKER_PANE, "> half a thought\n? for shortcuts", "> first line\n  second\n? for shortcuts"],
+    ids=["picker", "draft", "draft-of-two-lines"],
+)
+def test_controls_refuse_a_leftover_draft_or_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, pane: str, call
+) -> None:
+    """The terminal user's draft is never cleared or typed into: agy binds Ctrl+K to
+    approving a sub-agent's step. The refusal says where to clear it."""
+    calls = _fake_tmux(monkeypatch, pane)
+    with pytest.raises(RuntimeError, match="clear it in the Terminal") as err:
+        call(_bridge(tmp_path), 0.05)
+    assert str(err.value).startswith(_mod.AGY_CONTROL_REFUSALS)
+    assert not str(err.value).startswith(_mod.AGY_APPROVAL_PENDING)
+    assert _sent_keys(calls) == []
+
+
+def test_a_box_agy_is_still_emptying_is_no_draft(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:
-    """A draft "/model …" left with its picker open: clear it (C-a C-k), never Escape
-    (it would cancel a running turn), then switch."""
-    calls = _fake_tmux(
-        monkeypatch, _PICKER_PANE, then=_IDLE_PANE, switch_when=lambda c: c[-1] == "C-k"
-    )
+    """A draft gone at the next read was only being redrawn: the switch runs."""
+    calls = _fake_tmux(monkeypatch, _PICKER_PANE, then=_IDLE_PANE, switch_after_captures=1)
     _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon-high", timeout_s=0.5)
-    sent = _sent_keys(calls)
-    assert "Escape" not in sent
-    assert sent[-4:] == ["C-a", "C-k", "/model gemini-4-neon-high", "Enter"]
+    assert _sent_keys(calls) == ["/model gemini-4-neon-high", "Enter"]
+
+
+def test_auto_mode_is_reapplied_over_a_draft(monkeypatch: pytest.MonkeyPatch, _fast: None) -> None:
+    """The launch check only presses Shift+Tab, which leaves a draft as it is."""
+    calls = _fake_tmux(
+        monkeypatch,
+        "> half a thought\n? for shortcuts",
+        then="> half a thought\n? for shortcuts          auto · Gemini 4 Neon · high",
+        switch_when=lambda c: c[-1] == "BTab",
+    )
+    assert _mod._reapply_agy_auto_locked("/tmp/tmux.sock", "main") == "auto"
+    assert _sent_keys(calls) == ["BTab"]
 
 
 def test_message_delivery_leaves_a_leftover_picker_to_the_terminal_user(
@@ -823,7 +849,7 @@ def test_the_auto_mode_notice_shows_its_text_without_expanding(
     assert "running in default mode, so tools ask for approval" in item["message"]
 
 
-# --- picker review: bounded clears, never during a turn, narrow footers --------
+# --- picker review: bounded wait, never during a turn, narrow footers --------
 
 _PICKER_STATUS_ROW = [row for row in _PICKER_PANE.splitlines() if row.strip()][-1]
 # The picker over a RUNNING turn: the status row shows "esc to cancel".
@@ -836,22 +862,18 @@ _PICKER_NARROW_PANE = _PICKER_PANE.replace(
 )
 
 
-def _clears(calls: list[list[str]]) -> int:
-    return sum(1 for c in calls if "send-keys" in c and c[-1] == "C-k")
-
-
 def test_a_picker_that_never_closes_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:
-    """A picker C-a C-k cannot close: a couple of clears, then "not ready" in budget."""
+    """A picker that stays open is refused within the budget, with no key sent."""
     import time
 
     calls = _fake_tmux(monkeypatch, _PICKER_PANE)
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="not ready"):
+    with pytest.raises(RuntimeError, match="earlier draft"):
         _mod.inject_model_command(_bridge(tmp_path), model="gemini-4-neon", timeout_s=0.2)
     assert time.monotonic() - started < 1.0
-    assert _clears(calls) <= 2
+    assert _sent_keys(calls) == []
 
 
 def test_a_picker_over_a_running_turn_gets_no_keys(

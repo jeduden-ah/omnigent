@@ -81,6 +81,7 @@ def _raising(message: str):
 
 _APPROVAL = f"{agy_bridge.AGY_APPROVAL_PENDING}: a menu is open in its terminal"
 _RUNNING = f"{agy_bridge.AGY_TURN_RUNNING}; retry when it finishes"
+_DRAFT = f"{agy_bridge.AGY_DRAFT_IN_BOX}, so nothing was switched"
 _NOT_READY = f"{agy_bridge.AGY_INPUT_NOT_READY}: no idle prompt within 5.0s"
 
 
@@ -95,8 +96,8 @@ _NOT_READY = f"{agy_bridge.AGY_INPUT_NOT_READY}: no idle prompt within 5.0s"
 )
 @pytest.mark.parametrize(
     ("message", "waiting"),
-    [(_APPROVAL, True), (_RUNNING, True), (_NOT_READY, False)],
-    ids=["approval", "running", "not-ready"],
+    [(_APPROVAL, True), (_RUNNING, True), (_DRAFT, True), (_NOT_READY, False)],
+    ids=["approval", "running", "draft", "not-ready"],
 )
 async def test_an_agy_refusal_asks_the_server_to_roll_back(
     monkeypatch: pytest.MonkeyPatch,
@@ -107,7 +108,7 @@ async def test_an_agy_refusal_asks_the_server_to_roll_back(
     waiting: bool,
 ) -> None:
     """A refused switch was not applied: the server must restore the stored value,
-    and a refusal that only needs the person (a menu, a running turn) is a notice."""
+    and a refusal that only needs the person (a menu, a running turn, a draft) is a notice."""
     monkeypatch.setattr(agy_bridge, patched, _raising(message))
     response = await getattr(_controls(), handler)("sess-1", value)
     body = json.loads(response.body)

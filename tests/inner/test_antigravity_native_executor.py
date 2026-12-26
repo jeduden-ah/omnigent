@@ -3461,6 +3461,36 @@ def test_stop_after_the_turn_ended_cancels_its_sub_agent(
     assert agy.cancels == [_CHILD_ID]
 
 
+def test_all_steps_of_a_stop_share_one_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow status read leaves less time for the sub-agents, as the adapter waits 2.8 s."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    agy.sub_agent = _child_summary("RUNNING")
+    read_status = executor_mod.get_all_cascade_trajectories
+
+    def _slow(*args: Any, **kwargs: Any) -> dict[str, object]:
+        time.sleep(0.4)
+        return read_status(*args, **kwargs)
+
+    deadlines: list[float] = []
+
+    def _stop(_bridge_dir: Path, *, deadline: float, **_kwargs: object) -> str:
+        deadlines.append(deadline)
+        return ""
+
+    monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _slow)
+    monkeypatch.setattr(executor_mod, "stop_running_agy_turn", _stop)
+    began = time.monotonic()
+
+    asyncio.run(_executor(tmp_path).interrupt_session_outcome("main"))
+
+    (deadline,) = deadlines
+    assert deadline - began <= executor_mod._INTERRUPT_CONFIRM_TIMEOUT_S + 0.2
+
+
 def test_stop_of_a_turn_whose_agy_has_exited_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, injected: dict[str, object]
 ) -> None:
@@ -3481,11 +3511,43 @@ def test_stop_of_a_turn_whose_agy_has_exited_succeeds(
     async def _drive() -> InterruptOutcome:
         turn = asyncio.create_task(_run(executor, "long task"))
         await poll_until_async(lambda: bool(_injected(injected)), timeout_s=5)
+        began = time.monotonic()
         outcome = await executor.interrupt_session_outcome("main")
-        await asyncio.wait_for(turn, timeout=5)
+        took = time.monotonic() - began
+        (event,) = await asyncio.wait_for(turn, timeout=5)
+        assert isinstance(event, TurnCancelled)
+        assert took < 1, "Stop waited for an agy that is gone"
         return outcome
 
     assert asyncio.run(_drive()) is InterruptOutcome.INTERRUPTED
+
+
+def test_stop_of_an_exited_agy_still_reports_the_withheld_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """INTERRUPTED would make the adapter drop the error about the message."""
+    _seed_state(tmp_path)
+    typing = threading.Event()
+
+    def _inject(_bridge_dir: Path, *, stop: threading.Event, **_kw: object) -> None:
+        typing.set()
+        assert stop.wait(timeout=5)
+        raise executor_mod.AgyDeliveryStoppedError("stopped before the submit")
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    monkeypatch.setattr(executor_mod, "agy_has_exited", lambda _bridge_dir: True)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[InterruptOutcome, list[ExecutorEvent]]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        assert await asyncio.to_thread(typing.wait, 10)
+        outcome = await executor.interrupt_session_outcome("main")
+        return outcome, await asyncio.wait_for(turn, timeout=5)
+
+    outcome, (event,) = asyncio.run(_drive())
+    assert outcome is InterruptOutcome.ALREADY_FINISHED
+    assert isinstance(event, ExecutorError)
+    assert event.undelivered is True
 
 
 @pytest.mark.parametrize("disconnect", [False, True], ids=["connected", "disconnect"])

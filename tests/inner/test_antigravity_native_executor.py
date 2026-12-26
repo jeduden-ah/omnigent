@@ -3326,9 +3326,13 @@ def test_stop_before_the_turn_was_seen_spares_the_message_queued_behind_it(
     """agy already runs the message, which Omnigent has not read yet when Stop arrives."""
     _seed_state(tmp_path)
     agy = _BusyAgy(monkeypatch, queued=True)
-    agy.summary = _summary("RUNNING", _FRESH_INPUT_AT)
     typed = threading.Event()
-    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", lambda *_a, **_k: typed.set())
+
+    def _inject(*_args: object, **_kwargs: object) -> None:
+        agy.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
+        typed.set()
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
 
     def _unread(*_args: object, **_kwargs: object) -> dict[str, object]:
         raise httpx.ConnectError("not read yet")

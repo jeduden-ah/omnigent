@@ -3320,6 +3320,34 @@ def test_stop_ends_the_older_turn_a_message_waits_behind(
     assert agy.summary["status"] == "CASCADE_RUN_STATUS_IDLE"
 
 
+def test_stop_before_the_turn_was_seen_spares_the_message_queued_behind_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy already runs the message, which Omnigent has not read yet when Stop arrives."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch, queued=True)
+    agy.summary = _summary("RUNNING", _FRESH_INPUT_AT)
+    typed = threading.Event()
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", lambda *_a, **_k: typed.set())
+
+    def _unread(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise httpx.ConnectError("not read yet")
+
+    monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _unread)
+    monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: True)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> InterruptOutcome:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        assert await asyncio.to_thread(typed.wait, 10)
+        outcome = await executor.interrupt_session_outcome("main")
+        await asyncio.wait_for(turn, timeout=5)
+        return outcome
+
+    assert asyncio.run(_drive()) is InterruptOutcome.INTERRUPTED
+    assert agy.cancels == [_CONVERSATION_ID], "one Stop ended the queued message too"
+
+
 def test_stop_after_the_turn_ended_cancels_its_sub_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

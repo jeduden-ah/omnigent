@@ -992,6 +992,10 @@ def configure_clone_credentials(server_url: str, host_id: str) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from omnigent.runner.identity import drop_server_secrets
+
+    # git may start this in a shell that exports them, and the login lookup starts a CLI.
+    drop_server_secrets()
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--server", required=True)
     parser.add_argument("--host-id", required=True)

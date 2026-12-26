@@ -178,6 +178,8 @@ class _TurnInterrupt:
     deadline: float | None = None
     interrupted_at: str | None = None
     typed_at: datetime | None = None
+    # Whether agy may have the message.
+    submitted: bool = False
     running_cascade_id: str | None = None
     running_input_at: datetime | None = None
 
@@ -388,37 +390,48 @@ class AntigravityNativeExecutor(Executor):
     async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
         """Stop the registered turn or confirm it finished on its own."""
         del session_key
-        turn = self._turn_interrupt
-        outcome = await self._interrupt_registered_turn(turn)
-        if outcome is InterruptOutcome.FAILED:
-            with contextlib.suppress(_ReadOutlastedBudget):
-                read_until = time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S
-                if await _read_within(read_until, agy_has_exited, self._bridge_dir):
-                    # Nothing runs anymore, whatever became of the turn.
-                    return (
-                        InterruptOutcome.ALREADY_FINISHED
-                        if turn is None
-                        else InterruptOutcome.INTERRUPTED
-                    )
-        return outcome
-
-    async def _interrupt_registered_turn(self, turn: _TurnInterrupt | None) -> InterruptOutcome:
-        """Stop *turn* and wait for agy's confirmation, or confirm that agy is idle."""
-        if turn is None:
-            return await self._confirm_finished_turn(None)
+        # The adapter gives up a little later, so every step shares this deadline.
         deadline = time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
-        turn.deadline = deadline if turn.deadline is None else min(turn.deadline, deadline)
-        if turn.interrupted_at is None:
-            turn.interrupted_at = (
-                datetime.fromtimestamp(time.time(), UTC).isoformat().replace("+00:00", "Z")
+        turn = self._turn_interrupt
+        if turn is not None:
+            turn.deadline = deadline if turn.deadline is None else min(turn.deadline, deadline)
+            if turn.interrupted_at is None:
+                turn.interrupted_at = (
+                    datetime.fromtimestamp(time.time(), UTC).isoformat().replace("+00:00", "Z")
+                )
+            turn.typing_stop.set()
+        exited = False
+        with contextlib.suppress(_ReadOutlastedBudget):
+            exited = await _read_within(
+                time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S, agy_has_exited, self._bridge_dir
             )
+        if exited:
+            # Nothing runs anymore. A message agy never got still has to be reported, which
+            # the adapter does not do for an interrupted turn.
+            outcome = (
+                InterruptOutcome.INTERRUPTED
+                if turn is not None and turn.submitted
+                else InterruptOutcome.ALREADY_FINISHED
+            )
+            if turn is not None:
+                if not turn.outcome.done():
+                    turn.outcome.set_result(outcome)
+                turn.requested.set()
+            return outcome
+        if turn is None:
+            return await self._confirm_finished_turn(None, deadline=deadline)
+        return await self._interrupt_registered_turn(turn, deadline=turn.deadline or deadline)
+
+    async def _interrupt_registered_turn(
+        self, turn: _TurnInterrupt, *, deadline: float
+    ) -> InterruptOutcome:
+        """Stop *turn* and wait for agy's confirmation."""
         turn.requested.set()
-        turn.typing_stop.set()
         try:
-            async with asyncio.timeout(max(0.0, turn.deadline - time.monotonic())):
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 outcome = await asyncio.shield(turn.outcome)
                 if outcome is InterruptOutcome.ALREADY_FINISHED:
-                    return await self._confirm_finished_turn(turn, deadline=turn.deadline)
+                    return await self._confirm_finished_turn(turn, deadline=deadline)
                 return outcome
         except TimeoutError:
             if not turn.outcome.done():
@@ -427,16 +440,14 @@ class AntigravityNativeExecutor(Executor):
             return InterruptOutcome.FAILED
 
     async def _confirm_finished_turn(
-        self, turn: _TurnInterrupt | None, *, deadline: float | None = None
+        self, turn: _TurnInterrupt | None, *, deadline: float
     ) -> InterruptOutcome:
         """Confirm readable idle without mistaking a newer turn for this one."""
         generation = self._turn_generation
         deliveries = self._deliveries
         if turn is not None and turn.generation != generation:
             return InterruptOutcome.FAILED
-        read_deadline = time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S
-        if deadline is not None:
-            read_deadline = min(read_deadline, deadline)
+        read_deadline = min(time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S, deadline)
         try:
             status = await _read_within(
                 read_deadline, self._read_agy_run_status, stopping=True, deadline=read_deadline
@@ -454,11 +465,10 @@ class AntigravityNativeExecutor(Executor):
             return InterruptOutcome.FAILED
         if status.sub_agent_running:
             # Its parent finished the turn, but Stop ends everything agy runs.
-            stop_deadline = deadline or time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
             stopped = await asyncio.to_thread(
                 stop_running_agy_turn,
                 self._bridge_dir,
-                deadline=stop_deadline,
+                deadline=deadline,
                 expected_session_id=self._request_session_id,
                 idle_stop_confirmed=True,
                 should_cancel=lambda: self._turn_generation == generation,
@@ -631,6 +641,7 @@ class AntigravityNativeExecutor(Executor):
             except AgyDeliveryStoppedAfterSubmitError:
                 # The submitted message may have started a turn; confirm its stop.
                 outcome, delivery = None, self._deliveries
+            interrupt.submitted = True
             if outcome is not None:
                 yield outcome
                 return
@@ -689,6 +700,11 @@ class AntigravityNativeExecutor(Executor):
                 await asyncio.wait(
                     {observer}, timeout=min(_STOP_STATUS_READ_TIMEOUT_S, remaining / 4)
                 )
+            if (
+                interrupt.outcome.done()
+                and interrupt.outcome.result() is InterruptOutcome.INTERRUPTED
+            ):
+                return TurnCancelled()  # agy has exited
             check_completion = observer.done()
             if not check_completion:
                 confirmed = await self._stop_agy_turn(interrupt)

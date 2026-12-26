@@ -748,12 +748,12 @@ def test_a_waiting_sub_agent_is_not_approved_by_omnigent(
     _send(session, f"Delegate {marker}.")
     _wait_until(lambda: "needs approval" in _pane(session), "the sub-agent never asked", 90)
     _wait_until(lambda: "Command settled." in _chat_text(session), "the parent never replied", 60)
-    time.sleep(2)
+    time.sleep(2)  # custom-lint: disable=sleep-then-assert -- nothing may run
     assert not marker.exists(), "the command ran before Omnigent did anything"
 
     act(session)
 
-    time.sleep(3)
+    time.sleep(3)  # custom-lint: disable=sleep-then-assert -- nothing may run
     assert not marker.exists(), "Omnigent approved the sub-agent's command"
     assert "needs approval" in _pane(session), "the sub-agent no longer waits"
     _press(session, "C-k")  # the person approves it, so the marker does show an approval
@@ -781,7 +781,7 @@ def test_a_sub_agent_view_opened_while_a_switch_is_typed_is_not_answered(
     with contextlib.suppress(RuntimeError):
         bridge.inject_effort_command(session.bridge_dir, effort="high")
 
-    time.sleep(3)
+    time.sleep(3)  # custom-lint: disable=sleep-then-assert -- nothing may run
     assert not marker.exists(), "Omnigent approved the sub-agent's command"
     _press(session, "Enter")  # the person approves it, so the marker does show an approval
     _wait_until(marker.exists, "the approved command did not run", 30)
@@ -801,7 +801,7 @@ def test_an_answer_to_a_question_is_typed_only_into_that_question(
     _wait_until(lambda: "1. Yes, run command" in _pane(session), "agy asked no approval", 60)
     with contextlib.suppress(RuntimeError):
         bridge.send_interaction_keys_via_tui(session.bridge_dir, *answer)
-    time.sleep(3)
+    time.sleep(3)  # custom-lint: disable=sleep-then-assert -- nothing may run
     assert "1. Yes, run command" in _pane(session), "Omnigent answered the approval"
     assert not marker.exists()
 

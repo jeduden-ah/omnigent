@@ -6943,7 +6943,7 @@ async def test_a_cancelled_sub_agent_says_whether_its_parent_was_stopped_too(
             )
         )
         if stop in ("confirmed-later", "failed-later"):
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- it must wait
             assert sink.statuses() == ["running"], "the status did not wait for the Stop"
             settle = (
                 bridge.confirm_sub_agent_stop

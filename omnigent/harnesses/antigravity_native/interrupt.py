@@ -96,7 +96,7 @@ def _pane_agy_rpc_port(bridge_dir: Path, *, deadline: float) -> int | None:
     of a stop's time; it stays the fallback for a port not attributable to the pane.
     """
     pane = read_tmux_info(bridge_dir)
-    pane_pid = pane and _pane_pid(Path(pane["socket_path"]), pane["tmux_target"])
+    pane_pid = _pane_pid(Path(pane["socket_path"]), pane["tmux_target"]) if pane else None
     agy_pid = _agy_pid_in_pane_subtree(pane_pid) if pane_pid else None
     if agy_pid is None:
         return None

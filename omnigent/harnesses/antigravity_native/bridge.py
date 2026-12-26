@@ -4961,17 +4961,28 @@ def inject_permission_mode(
     *,
     mode: str,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    deadline: float | None = None,
 ) -> str:
     """Switch the live agy session onto *mode* by cycling ``Shift+Tab``.
 
     Verifies the footer marker after each ``BTab`` press so a mode unavailable
     on the user's account (e.g. ``auto`` on enterprise accounts) fails clearly
     rather than leaving the session on an unexpected mode.
+
+    :param timeout_s: Longest single wait, e.g. for agy's idle prompt.
+    :param deadline: :func:`time.monotonic` time after which no key is sent and no wait
+        goes on, or ``None`` for no overall limit.
     """
+
+    def wait_s() -> float:
+        if deadline is None:
+            return timeout_s
+        return min(timeout_s, max(0.0, deadline - time.monotonic()))
+
     target = mode.strip()
     if target not in AGY_SWITCHABLE_PERMISSION_MODES:
         raise RuntimeError(f"antigravity-native does not expose switchable mode {mode!r}")
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=wait_s())
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     if not _session_alive(socket_path, tmux_target):
@@ -4980,16 +4991,18 @@ def inject_permission_mode(
         )
     pane_keys = _agy_pane_keys(socket_path, tmux_target)
     # Bounded: a wedged holder costs a retryable refusal, never a hung control.
-    if not pane_keys.lock.acquire(timeout=timeout_s):
+    if not pane_keys.lock.acquire(timeout=wait_s()):
         raise RuntimeError(
-            f"{AGY_INPUT_NOT_READY}: another permission-mode switch held its terminal for "
-            f"{timeout_s:.1f}s, so no keys were sent. Retry"
+            f"{AGY_INPUT_NOT_READY}: another permission-mode switch held its terminal, "
+            "so no keys were sent. Retry"
         )
     try:
-        _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
+        _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=wait_s())
         _require_empty_agy_box(socket_path, tmux_target)
         try:
-            settled = _cycle_agy_permission_mode(socket_path, tmux_target, target)
+            settled = _cycle_agy_permission_mode(
+                socket_path, tmux_target, target, deadline=deadline
+            )
         except AgyPermissionModeRefused as exc:
             if exc.presses != 0:
                 # Keys went out, so agy may have moved, possibly into *target*:
@@ -5031,11 +5044,13 @@ def _stamp_user_switch(pane_keys: _AgyPaneKeys, target: str, *, reached: bool) -
     pane_keys.user_switched_at = max(pane_keys.user_switched_at, time.monotonic())
 
 
-def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) -> str:
+def _cycle_agy_permission_mode(
+    socket_path: str, tmux_target: str, target: str, *, deadline: float | None = None
+) -> str:
     """Press Shift+Tab until agy's footer shows *target*; the caller checked the composer.
 
     :raises AgyPermissionModeRefused: When a menu opens or a turn starts between
-        presses, or *target* never shows.
+        presses, *target* never shows, or *deadline* passes.
     """
     # The mode the footer last POSITIVELY showed during this cycle. A refusal
     # reports it (the server pins it), so a menu hiding the footer, or a bare row
@@ -5068,6 +5083,13 @@ def _cycle_agy_permission_mode(socket_path: str, tmux_target: str, target: str) 
                 f"{'a turn started' if running else 'the idle prompt went away'} in its "
                 f"terminal after {_press} Shift+Tab press(es); no further keys were sent. "
                 "Retry when it is idle",
+                settled_mode=last_read,
+                presses=_press,
+            )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AgyPermissionModeRefused(
+                f"{AGY_INPUT_NOT_READY}: the switch took too long and was stopped after "
+                f"{_press} Shift+Tab press(es). Retry",
                 settled_mode=last_read,
                 presses=_press,
             )

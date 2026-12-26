@@ -63,6 +63,9 @@ _logger = logging.getLogger("omnigent.runner.app")
 # How long an agy control waits for agy's idle prompt before refusing (a 503 the
 # user can retry). Long enough for a just-finished turn's footer to settle.
 _AGY_CONTROL_READY_TIMEOUT_S = 5.0
+# The whole of an agy permission-mode switch. The server waits 20 s for the answer and then
+# keeps the old mode, so agy may get no key after that.
+_AGY_MODE_SWITCH_BUDGET_S = 15.0
 
 
 # After a stale-pane recreate the TUI reboots with ``--resume``. Poll until
@@ -1966,13 +1969,16 @@ def build_native_controls(
 
         if mode is None or not mode.strip():
             return Response(status_code=204)
-        bridge_dir = await _antigravity_native_bridge_dir(conv_id)
+        deadline = time.monotonic() + _AGY_MODE_SWITCH_BUDGET_S
         try:
+            async with asyncio.timeout(_AGY_MODE_SWITCH_BUDGET_S):
+                bridge_dir = await _antigravity_native_bridge_dir(conv_id)
             settled = await asyncio.to_thread(
                 inject_permission_mode,
                 bridge_dir,
                 mode=mode.strip(),
                 timeout_s=_AGY_CONTROL_READY_TIMEOUT_S,
+                deadline=deadline,
             )
         except Exception as exc:  # noqa: BLE001 — any failure is a 503 with a reason, never a bare 500
             return JSONResponse(

@@ -1,0 +1,24 @@
+     ▀▀▀▀▀▀       Gemini API key
+    ▀▀▀▀▀▀▀▀      Gemini 3.1 Pro (Low)
+   ▄▀▀    ▀▀▄     /work/repo
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Ask two.
+
+? Which colour do you like?
+? And which one now?
+
+Question
+────────────────────────────────────────────────────────────────────────────────
+
+Question 1/2: Which colour do you like?
+
+> 1. Red
+  2. Green
+  3. A much longer option that will certainly wrap in a narrow terminal because
+it goes on and on and on and on
+  4. Write-in...
+
+  ↑/↓ Navigate · → Next · enter Select · esc Skip
+esc to cancel                                               Gemini 3.1 Pro · low

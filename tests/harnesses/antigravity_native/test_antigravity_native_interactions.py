@@ -52,6 +52,10 @@ _TRAJ = "test-trajectory-id"
 # ---------------------------------------------------------------------------
 
 
+# Names the question of _question_step, so the keys can only answer that one.
+_QUESTION_KEY = "agy-question:Pick one"
+
+
 def _question_step(
     *,
     step_index: int,
@@ -308,7 +312,7 @@ async def test_happy_path_delivers_selected_option_to_fresh_step() -> None:
     assert len(elicit_calls) == 1
     assert elicit_calls[0][0] == agy_elicitation_id(_CASCADE, _TRAJ, 3)
     # The TUI prompt was dismissed by typing the selected option id + Enter.
-    assert inject_tui.calls == [["2", "Enter"]]
+    assert inject_tui.calls == [[_QUESTION_KEY, "2", "Enter"]]
 
 
 @pytest.mark.asyncio
@@ -343,7 +347,7 @@ async def test_changed_fallback_question_requires_a_new_answer() -> None:
     assert len(deliver.calls) == 1
     assert deliver.calls[0]["step_index"] == 4
     assert deliver.calls[0]["payload"]["askQuestion"]["responses"][0]["selectedOptionIds"] == ["1"]
-    assert inject_tui.calls == [["1", "Enter"]]
+    assert inject_tui.calls == [[_QUESTION_KEY, "1", "Enter"]]
 
 
 # ---------------------------------------------------------------------------

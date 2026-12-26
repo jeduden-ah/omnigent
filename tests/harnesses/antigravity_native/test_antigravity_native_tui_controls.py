@@ -361,7 +361,7 @@ def test_answering_an_approval_sends_keys_while_the_menu_is_on_screen(
 ) -> None:
     """The verdict path is exempt from the menu refusals: it is how a menu is answered."""
     calls = _fake_tmux(monkeypatch, _APPROVAL_PANE)
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "1", "Enter")
+    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
     assert [c[-2:] for c in calls if "send-keys" in c] == [["1", "Enter"]]
 
 

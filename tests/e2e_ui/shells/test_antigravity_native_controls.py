@@ -71,6 +71,7 @@ def mock_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Moc
     ``Hold on.`` starts a reply and never ends it. ``Spawn one.`` starts a sub-agent
     that is told to ``Hold on.``, and ``Fork one.`` does so and then holds its own reply
     too. ``Delegate <path>.`` starts a sub-agent that is told to ``Touch <path>.``
+    ``Ask colour.`` asks the person which colour they like.
     """
     model = _MockModel()
 
@@ -116,7 +117,7 @@ def mock_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Moc
                 text = "\n".join(
                     item.get("text", "") for content in contents for item in content["parts"]
                 )
-                asked = re.findall(r"\b(Touch|Reply|Hold|Spawn|Fork|Delegate) (\S+)\.", text)
+                asked = re.findall(r"\b(Touch|Reply|Hold|Spawn|Fork|Delegate|Ask) (\S+)\.", text)
                 verb, argument = asked[-1] if asked else ("", "")
                 if answered and verb == "Fork" and streaming:
                     self._hold()
@@ -132,6 +133,14 @@ def mock_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Moc
                     prompt = f"Touch {argument}." if verb == "Delegate" else "Hold on."
                     args = {"TypeName": "self", "Role": "Test Helper", "Prompt": prompt}
                     part = {"functionCall": {"name": "invoke_subagent", "args": args}}
+                elif verb == "Ask":
+                    question = {
+                        "question": f"Which {argument} do you like?",
+                        "is_multi_select": False,
+                        "options": ["Red", "Green"],
+                    }
+                    args = {"questions": [question]}
+                    part = {"functionCall": {"name": "ask_question", "args": args}}
                 elif verb == "Touch":
                     time.sleep(model.thinks)
                     part = {
@@ -768,6 +777,25 @@ def test_a_sub_agent_view_opened_while_a_switch_is_typed_is_not_answered(
     assert not marker.exists(), "Omnigent approved the sub-agent's command"
     _press(session, "Enter")  # the person approves it, so the marker does show an approval
     _wait_until(marker.exists, "the approved command did not run", 30)
+
+
+def test_an_answer_to_a_question_is_typed_only_into_that_question(
+    session: AntigravitySession, tmp_path: Path
+) -> None:
+    answer = ("agy-question:Which colour do you like?", "2", "Enter")
+    _send(session, "Ask colour.")
+    _wait_until(lambda: "1. Red" in _pane(session), "agy never asked", 60)
+    bridge.send_interaction_keys_via_tui(session.bridge_dir, *answer)
+    _wait_until(lambda: "> Green" in _pane(session), "agy did not take the answer", 20)
+
+    marker = tmp_path / "the-command-ran"
+    _send(session, f"Touch {marker}.")
+    _wait_until(lambda: "1. Yes, run command" in _pane(session), "agy asked no approval", 60)
+    with contextlib.suppress(RuntimeError):
+        bridge.send_interaction_keys_via_tui(session.bridge_dir, *answer)
+    time.sleep(3)
+    assert "1. Yes, run command" in _pane(session), "Omnigent answered the approval"
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("draft", ["half a thought", "/model gem"], ids=["text", "picker"])

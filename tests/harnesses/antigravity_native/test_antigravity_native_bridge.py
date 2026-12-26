@@ -1358,6 +1358,12 @@ _AGY_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\n? for shortcuts"
 _AGY_RUNNING_PANE = f"{'─' * 60}\n>\n{'─' * 60}\nesc to cancel"
 # agy asking to approve a tool call, the menu an approval's keys answer.
 _AGY_TOOL_APPROVAL_PANE = "Run `npm test`?\n> 1. Yes\n  2. Yes, and don't ask again\n  4. No\n"
+# A question agy asks, and the key that names it.
+_AGY_QUESTION_PANE = (
+    "Question 1/1: Which colour?\n\n> 1. Red\n  2. Green\n  3. Write-in...\n\n"
+    "  ↑/↓ Navigate · enter Select · esc Skip\nesc to cancel      Gemini 3.1 Pro · low"
+)
+_AGY_QUESTION = "agy-question:Which colour?"
 _AGY_SOCKET = "/tmp/ex/tmux.sock"
 
 
@@ -3942,8 +3948,8 @@ def test_trust_written_after_omnigent_typed_into_agy_is_never_recorded(
         agy_pane.screen = _AGY_IDLE_COMPOSER_PANE
         inject_user_message_via_tui(session, content="hi", timeout_s=0.0)
     else:
-        agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
-        send_interaction_keys_via_tui(session, "1", "Enter")
+        agy_pane.screen = _AGY_QUESTION_PANE
+        send_interaction_keys_via_tui(session, _AGY_QUESTION, "1", "Enter")
     assert agy_pane.typed
     _record_agy_trust(session, repo)
     _check_agy_ready(session, agy_pane)
@@ -4992,9 +4998,9 @@ def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
     """The verdict keys go out as ONE ``send-keys`` so digit + Enter stay together."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+    agy_pane.screen = _AGY_QUESTION_PANE
 
-    send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
+    send_interaction_keys_via_tui(bridge_dir, _AGY_QUESTION, "1", "Enter")
 
     assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "1", "Enter"]]
 
@@ -5002,14 +5008,14 @@ def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
 def test_send_interaction_keys_via_tui_reject_sequence(
     tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
-    """A reject verdict's ``4`` + Enter sequence is forwarded verbatim."""
+    """A skipped question's Escape is forwarded verbatim."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+    agy_pane.screen = _AGY_QUESTION_PANE
 
-    send_interaction_keys_via_tui(bridge_dir, "4", "Enter")
+    send_interaction_keys_via_tui(bridge_dir, _AGY_QUESTION, "Escape")
 
-    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "4", "Enter"]]
+    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]]
 
 
 @pytest.mark.parametrize("menu_pane", [_AGY_TRUST_MENU_PANE, _AGY_BOXED_TRUST_MENU_PANE])

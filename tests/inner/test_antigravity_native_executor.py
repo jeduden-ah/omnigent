@@ -3709,7 +3709,17 @@ def test_stop_does_not_take_a_late_sub_agent_for_the_message(
     at_once = sub_agent == "completes-as-message-starts"
     agy = _BusyAgy(monkeypatch, queued=not at_once, start_delay_s=0.6)
     agy.typed_meanwhile = at_once
-    agy.sub_agent_delay_s = 0.15
+    agy.sub_agent_delay_s = None if at_once else 0.15
+    calls: list[None] = []
+    stop_turn = executor_mod.stop_running_agy_turn
+
+    def _stop(*args: Any, **kwargs: Any) -> executor_mod.AgyStop | None:
+        calls.append(None)
+        if at_once and len(calls) == 4:  # the last idle read after the older turn's cancel
+            agy.sub_agent = _child_summary("RUNNING")
+        return stop_turn(*args, **kwargs)
+
+    monkeypatch.setattr(executor_mod, "stop_running_agy_turn", _stop)
     # Completing resumes the older turn, unless the message starts at once.
     agy.sub_agent_completes = sub_agent != "cancelled"
     typed = threading.Event()

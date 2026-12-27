@@ -485,7 +485,8 @@ class AntigravityNativeExecutor(Executor):
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 outcome = await asyncio.shield(turn.outcome)
-                if outcome is InterruptOutcome.ALREADY_FINISHED:
+                # If the stop left a later message running, agy is not idle and need not be.
+                if outcome is InterruptOutcome.ALREADY_FINISHED and sub_agent_stops.parent_idle:
                     return await self._confirm_finished_turn(
                         turn, deadline=deadline, sub_agent_stops=sub_agent_stops
                     )
@@ -616,7 +617,7 @@ class AntigravityNativeExecutor(Executor):
                         if started_at is not None and started_at >= turn.typed_at:
                             break
                         # agy may also have resumed the older turn for a sub-agent.
-                        idle = then is not None and root is None and not then.sub_agents
+                        idle = (then and then.idle) and not (root or then.sub_agents)
                         idle_reads = idle_reads + 1 if idle else 0
                         time.sleep(_STOP_IDLE_READ_INTERVAL_S)
                 return stopped
@@ -770,6 +771,14 @@ class AntigravityNativeExecutor(Executor):
             if not check_completion and not interrupt.outcome.done():
                 stop = await self._stop_agy_turn(interrupt)
                 outcome = None
+                seen, steered = interrupt.running_input_at, self._last_delivery_typed_at
+                if (stop and not stop.root and not stop.idle) and (
+                    seen is not None and seen >= max(typed_at, steered or typed_at)
+                ):
+                    # The stop found this turn idle; what runs now was typed later.
+                    if not interrupt.outcome.done():
+                        interrupt.outcome.set_result(InterruptOutcome.ALREADY_FINISHED)
+                    return TurnComplete(response=None)
                 if stop is not None and stop.exited:
                     # The observer cannot tell while tmux keeps the dead pane.
                     outcome = await asyncio.to_thread(self._outcome_of_exit, interrupt)

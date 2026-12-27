@@ -884,7 +884,9 @@ def test_a_failed_cancel_of_one_sub_agent_does_not_spare_the_others(
         child for child in children if summaries[child]["status"] == "CASCADE_RUN_STATUS_RUNNING"
     ]
     assert running == (faulty[:1] if fault == "rejects" else [])
-    ended = interrupt_module.AgyStop(sub_agents=frozenset(children))
+    # One that ended by itself was not stopped.
+    accepted = set(children) - set(faulty if fault == "had-finished" else [])
+    ended = interrupt_module.AgyStop(sub_agents=frozenset(accepted))
     assert stopped == (None if fault == "rejects" else ended)
 
 

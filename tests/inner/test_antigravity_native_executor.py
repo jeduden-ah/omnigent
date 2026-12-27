@@ -3234,6 +3234,8 @@ class _BusyAgy:
         self.sub_agent: dict[str, object] | None = None
         self.sub_agent_ends = True
         self.sub_agent_completes = False
+        self.other_root: dict[str, object] | None = None
+        self.typed_meanwhile = False
         self.sub_agent_delay_s: float | None = None
         self.sub_agent_at: float | None = None
         self.queued = queued
@@ -3260,6 +3262,12 @@ class _BusyAgy:
         if request.url.path.endswith("/CancelCascadeInvocation"):
             cascade_id = json.loads(request.content)["cascadeId"]
             self.cancels.append(cascade_id)
+            if cascade_id == _OTHER_ROOT_ID:
+                self.other_root = _summary("IDLE", _STALE_INPUT_AT)
+                return httpx.Response(200, json={})
+            if cascade_id != _CONVERSATION_ID and self.typed_meanwhile:
+                self.typed_meanwhile = False
+                self.starts_at = time.monotonic()
             if cascade_id != _CONVERSATION_ID and self.sub_agent_completes:
                 # It ended by itself just before, so agy resumes its idle parent.
                 self.sub_agent = None
@@ -3280,10 +3288,13 @@ class _BusyAgy:
             return httpx.Response(200, json={})
         summaries = {_CONVERSATION_ID: self.summary}
         summaries[_CHILD_ID] = self.sub_agent or _child_summary("IDLE")
+        if self.other_root is not None:
+            summaries[_OTHER_ROOT_ID] = self.other_root
         return httpx.Response(200, json={"trajectorySummaries": summaries})
 
 
 _CHILD_ID = "0b0f6a51-5f0e-4a43-9d0c-2f6b1f6a7c11"
+_OTHER_ROOT_ID = "5d1c7e0a-9b1f-4c55-8f8e-6a3f0b7d2e42"
 
 
 def _child_summary(status: str) -> dict[str, object]:
@@ -3570,7 +3581,17 @@ def test_the_parent_is_not_woken_only_when_the_whole_stop_left_it_idle(
 @pytest.mark.parametrize("presses", [1, 2])
 @pytest.mark.parametrize("sub_agent", [None, "runs", "completes"])
 @pytest.mark.parametrize(
-    "parent", ["idle", "just-finished", "runs", "runs-and-queued", "idle-exited", "runs-exited"]
+    "parent",
+    [
+        "idle",
+        "idle-and-typed-meanwhile",
+        "just-finished",
+        "runs",
+        "runs-and-queued",
+        "runs-beside-another-root",
+        "idle-exited",
+        "runs-exited",
+    ],
 )
 def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
     tmp_path: Path,
@@ -3579,7 +3600,7 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
     sub_agent: str | None,
     presses: int,
 ) -> None:
-    """Only a message queued behind the stopped turn may run after a success."""
+    """Only a message queued behind the stopped turn, or typed later, may run after a success."""
     from omnigent.harnesses.antigravity_native import interrupt
 
     _seed_state(tmp_path)
@@ -3589,6 +3610,10 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
     agy.summary = _summary("IDLE", _STALE_INPUT_AT)
     agy.sub_agent = _child_summary("RUNNING") if sub_agent else None
     agy.sub_agent_completes = sub_agent == "completes"
+    agy.typed_meanwhile = parent == "idle-and-typed-meanwhile"
+    if parent == "runs-beside-another-root":
+        agy.other_root = _summary("RUNNING", _STALE_INPUT_AT)
+    message_starts = queued or (agy.typed_meanwhile and sub_agent is not None)
     typed = threading.Event()
 
     def _inject(*_args: object, **_kwargs: object) -> None:
@@ -3629,7 +3654,8 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
     parent_runs = agy.is_running() and not exited
     assert InterruptOutcome.FAILED not in answers
     assert len(set(answers)) == 1
-    assert parent_runs is queued, f"the parent runs after {answers}"
+    assert _OTHER_ROOT_ID not in agy.cancels, "that is another conversation"
+    assert parent_runs is message_starts, f"the parent runs after {answers}"
     if exited:
         return  # an agy that is gone reports no sub-agent
     assert agy.sub_agent is None, f"the sub-agent runs after {answers}"
@@ -3637,13 +3663,15 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
         assert woken is parent_runs
 
 
+@pytest.mark.parametrize("completes", [False, True], ids=["cancelled", "completes"])
 def test_stop_does_not_take_a_late_sub_agent_for_the_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completes: bool
 ) -> None:
     """The older turn was starting a sub-agent, which shows before the message starts."""
     _seed_state(tmp_path)
-    agy = _BusyAgy(monkeypatch, queued=True, start_delay_s=0.45)
+    agy = _BusyAgy(monkeypatch, queued=True, start_delay_s=0.6)
     agy.sub_agent_delay_s = 0.15
+    agy.sub_agent_completes = completes  # which resumes the older turn
     typed = threading.Event()
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", lambda *_a, **_k: typed.set())
     executor = _executor(tmp_path)
@@ -3658,7 +3686,8 @@ def test_stop_does_not_take_a_late_sub_agent_for_the_message(
     outcome = asyncio.run(_drive())
     time.sleep(agy.start_delay_s)
     assert not agy.is_running(), f"the message runs after Stop answered {outcome}"
-    assert agy.cancels == [_CONVERSATION_ID, _CHILD_ID, _CONVERSATION_ID]
+    resumed = [_CONVERSATION_ID] if completes else []
+    assert agy.cancels == [_CONVERSATION_ID, _CHILD_ID, *resumed, _CONVERSATION_ID]
     assert outcome is InterruptOutcome.INTERRUPTED
 
 
@@ -3695,6 +3724,43 @@ def test_stop_after_agy_completed_the_turn_and_exited_reports_it_completed(
     outcome, events = asyncio.run(_drive())
     assert [type(event) for event in events] == [TurnComplete]
     assert outcome is InterruptOutcome.ALREADY_FINISHED
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_turn_whose_agy_exits_during_delivery_completes_only_on_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    """agy may have the message, but nothing tells that it answered."""
+    from omnigent.harnesses.antigravity_native.bridge import record_completed_agy_turn
+
+    _seed_state(tmp_path)
+    typing = threading.Event()
+
+    def _inject(_bridge_dir: Path, *, stop: threading.Event, **_kw: object) -> None:
+        typing.set()
+        assert stop.wait(timeout=5)
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    monkeypatch.setattr(executor_mod, "agy_has_exited", lambda _bridge_dir: True)
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda *_a, **_k: None)
+    monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: True)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 5.0)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> list[ExecutorEvent]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        assert await asyncio.to_thread(typing.wait, 10)
+        if answered:
+            record_completed_agy_turn(
+                tmp_path,
+                cascade_id=_CONVERSATION_ID,
+                last_user_input_time=datetime.now(UTC).isoformat(),
+            )
+        await executor.interrupt_session_outcome("main")
+        return await asyncio.wait_for(turn, timeout=5)
+
+    events = asyncio.run(_drive())
+    assert [type(event) for event in events] == [TurnComplete if answered else ExecutorError]
 
 
 def test_stop_of_an_exited_agy_still_reports_a_failed_delivery(

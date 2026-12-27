@@ -400,27 +400,35 @@ class AntigravityNativeExecutor(Executor):
                     datetime.fromtimestamp(time.time(), UTC).isoformat().replace("+00:00", "Z")
                 )
             turn.typing_stop.set()
-        exited = False
-        with contextlib.suppress(_ReadOutlastedBudget):
-            exited = await _read_within(
-                time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S, agy_has_exited, self._bridge_dir
-            )
-        if exited:
-            # Nothing runs anymore. A message agy never got still has to be reported, which
-            # the adapter does not do for an interrupted turn.
-            outcome = (
-                InterruptOutcome.INTERRUPTED
-                if turn is not None and turn.submitted
-                else InterruptOutcome.ALREADY_FINISHED
-            )
-            if turn is not None:
-                if not turn.outcome.done():
-                    turn.outcome.set_result(outcome)
-                turn.requested.set()
-            return outcome
-        if turn is None:
-            return await self._confirm_finished_turn(None, deadline=deadline)
-        return await self._interrupt_registered_turn(turn, deadline=turn.deadline or deadline)
+        if not await self._agy_has_exited(deadline):
+            if turn is None:
+                outcome = await self._confirm_finished_turn(None, deadline=deadline)
+            else:
+                outcome = await self._interrupt_registered_turn(
+                    turn, deadline=turn.deadline or deadline
+                )
+            # tmux can take a moment to report that agy is gone.
+            if outcome is not InterruptOutcome.FAILED or not await self._agy_has_exited(deadline):
+                return outcome
+        # Nothing runs anymore. A message agy never got still has to be reported, which the
+        # adapter does not do for an interrupted turn.
+        if turn is None or not turn.submitted:
+            outcome = InterruptOutcome.ALREADY_FINISHED
+        else:
+            outcome = InterruptOutcome.INTERRUPTED
+        if turn is not None:
+            if not turn.outcome.done():
+                turn.outcome.set_result(outcome)
+            turn.requested.set()
+        return outcome
+
+    async def _agy_has_exited(self, deadline: float) -> bool:
+        """Return whether agy has certainly exited, as far as a short look can tell."""
+        look_until = min(time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S, deadline)
+        try:
+            return await _read_within(look_until, agy_has_exited, self._bridge_dir)
+        except _ReadOutlastedBudget:
+            return False
 
     async def _interrupt_registered_turn(
         self, turn: _TurnInterrupt, *, deadline: float

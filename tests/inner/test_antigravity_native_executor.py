@@ -3586,6 +3586,7 @@ def test_the_parent_is_not_woken_only_when_the_whole_stop_left_it_idle(
         "idle",
         "idle-and-typed-meanwhile",
         "just-finished",
+        "just-finished-and-typed-meanwhile",
         "runs",
         "runs-and-queued",
         "runs-beside-another-root",
@@ -3610,7 +3611,7 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
     agy.summary = _summary("IDLE", _STALE_INPUT_AT)
     agy.sub_agent = _child_summary("RUNNING") if sub_agent else None
     agy.sub_agent_completes = sub_agent == "completes"
-    agy.typed_meanwhile = parent == "idle-and-typed-meanwhile"
+    agy.typed_meanwhile = parent.endswith("typed-meanwhile")
     if parent == "runs-beside-another-root":
         agy.other_root = _summary("RUNNING", _STALE_INPUT_AT)
     message_starts = queued or (agy.typed_meanwhile and sub_agent is not None)
@@ -3638,7 +3639,7 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
             turn = asyncio.create_task(_run(executor, "long task"))
             assert await asyncio.to_thread(typed.wait, 10)
             await poll_until_async(_turn_is_seen, timeout_s=5)
-        if parent == "just-finished":
+        if parent.startswith("just-finished"):
             agy.summary = agy.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
         if exited:
             monkeypatch.setattr(executor_mod, "agy_has_exited", lambda _bridge_dir: True)
@@ -3647,7 +3648,9 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
             *(executor.interrupt_session_outcome("main") for _ in range(presses))
         )
         if turn is not None:
-            await asyncio.wait_for(turn, timeout=5)
+            (event,) = await asyncio.wait_for(turn, timeout=5)
+            if parent.startswith("just-finished") and sub_agent != "completes":
+                assert isinstance(event, TurnComplete)
         return answers, not await reader_mod._stopped_with_parent(tmp_path, _CHILD_ID)
 
     answers, woken = asyncio.run(_drive())
@@ -3663,15 +3666,52 @@ def test_a_stop_answers_truly_and_wakes_the_parent_only_when_it_should(
         assert woken is parent_runs
 
 
-@pytest.mark.parametrize("completes", [False, True], ids=["cancelled", "completes"])
+def test_stop_does_not_complete_a_turn_whose_steer_starts_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The turn also waits for the steer, which agy runs only after its first answer."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.sub_agent = _child_summary("RUNNING")
+    agy.typed_meanwhile = True
+
+    def _inject(*_args: object, **_kwargs: object) -> None:
+        agy.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    def _turn_is_seen() -> bool:
+        turn = executor._turn_interrupt
+        return turn is not None and turn.running_cascade_id is not None
+
+    async def _drive() -> tuple[InterruptOutcome, ExecutorEvent]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        await poll_until_async(_turn_is_seen, timeout_s=5)
+        executor._last_delivery_typed_at = datetime.now(UTC)
+        agy.summary = agy.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
+        outcome = await executor.interrupt_session_outcome("main")
+        (event,) = await asyncio.wait_for(turn, timeout=5)
+        return outcome, event
+
+    outcome, event = asyncio.run(_drive())
+    assert agy.is_running()
+    assert outcome is InterruptOutcome.FAILED
+    assert isinstance(event, ExecutorError)
+
+
+@pytest.mark.parametrize("sub_agent", ["cancelled", "completes", "completes-as-message-starts"])
 def test_stop_does_not_take_a_late_sub_agent_for_the_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completes: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sub_agent: str
 ) -> None:
     """The older turn was starting a sub-agent, which shows before the message starts."""
     _seed_state(tmp_path)
-    agy = _BusyAgy(monkeypatch, queued=True, start_delay_s=0.6)
+    at_once = sub_agent == "completes-as-message-starts"
+    agy = _BusyAgy(monkeypatch, queued=not at_once, start_delay_s=0.6)
+    agy.typed_meanwhile = at_once
     agy.sub_agent_delay_s = 0.15
-    agy.sub_agent_completes = completes  # which resumes the older turn
+    # Completing resumes the older turn, unless the message starts at once.
+    agy.sub_agent_completes = sub_agent != "cancelled"
     typed = threading.Event()
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", lambda *_a, **_k: typed.set())
     executor = _executor(tmp_path)
@@ -3686,7 +3726,7 @@ def test_stop_does_not_take_a_late_sub_agent_for_the_message(
     outcome = asyncio.run(_drive())
     time.sleep(agy.start_delay_s)
     assert not agy.is_running(), f"the message runs after Stop answered {outcome}"
-    resumed = [_CONVERSATION_ID] if completes else []
+    resumed = [_CONVERSATION_ID] if sub_agent == "completes" else []
     assert agy.cancels == [_CONVERSATION_ID, _CHILD_ID, *resumed, _CONVERSATION_ID]
     assert outcome is InterruptOutcome.INTERRUPTED
 

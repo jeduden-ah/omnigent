@@ -791,10 +791,13 @@ def test_an_unrelated_recorded_conversation_fails_the_stop(
 
 @pytest.mark.parametrize("parent", ["RUNNING", "IDLE"], ids=["parent-runs", "parent-idle"])
 @pytest.mark.parametrize("ends", [True, False], ids=["stopped", "stop-fails"])
+@pytest.mark.parametrize("queued", [False, True], ids=["nothing-queued", "queued-starts"])
 def test_a_stop_marks_the_sub_agents_it_cancels_until_it_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str, ends: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str, ends: bool, queued: bool
 ) -> None:
-    """The runner wakes the parent for a cancelled sub-agent, unless Stop cancelled both."""
+    """The runner wakes the parent for a cancelled sub-agent, unless Stop left it idle."""
+    if queued and parent == "IDLE":
+        pytest.skip("an idle parent has nothing queued")
     _bridge(tmp_path)
     child = _summary("RUNNING", "2026-06-01T12:00:00Z") | {
         "trajectoryMetadata": {
@@ -805,6 +808,8 @@ def test_a_stop_marks_the_sub_agents_it_cancels_until_it_fails(
     }
     finished = child | {"status": "CASCADE_RUN_STATUS_IDLE"}
     idle = _summary("IDLE", "2026-06-01T12:00:00Z")
+    if queued:  # agy starts the message in the same cascade, right after the cancel
+        idle = _summary("RUNNING", "2026-06-01T12:00:05Z")
     first = _summary(parent, "2026-06-01T12:00:00Z")
     reads = [{_CONVERSATION_ID: first, _NEXT_CASCADE_ID: child}]
     if parent == "RUNNING":
@@ -829,7 +834,7 @@ def test_a_stop_marks_the_sub_agents_it_cancels_until_it_fails(
     assert marks_at_cancel[_NEXT_CASCADE_ID], "no undecided mark before the cancel"
     assert marks_at_cancel.get(_CONVERSATION_ID) is None
     mark = bridge.read_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID)
-    assert mark == (bridge.SUB_AGENT_STOP_CONFIRMED if ends else None)
+    assert mark == (bridge.SUB_AGENT_STOP_CONFIRMED if ends and not queued else None)
     assert bridge.read_sub_agent_stop(tmp_path, _RUNNING_CASCADE_ID) is None
 
 

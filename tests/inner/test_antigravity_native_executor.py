@@ -3232,6 +3232,7 @@ class _BusyAgy:
 
         self.summary = _summary("RUNNING", _STALE_INPUT_AT)
         self.sub_agent: dict[str, object] | None = None
+        self.sub_agent_ends = True
         self.queued = queued
         self.start_delay_s = start_delay_s
         self.starts_at: float | None = None
@@ -3254,7 +3255,7 @@ class _BusyAgy:
             cascade_id = json.loads(request.content)["cascadeId"]
             self.cancels.append(cascade_id)
             if cascade_id != _CONVERSATION_ID:
-                self.sub_agent = None
+                self.sub_agent = None if self.sub_agent_ends else self.sub_agent
             else:
                 self.summary = self.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
                 if self.queued:
@@ -3488,6 +3489,67 @@ def test_all_steps_of_a_stop_share_one_deadline(
 
     (deadline,) = deadlines
     assert deadline - began <= executor_mod._INTERRUPT_CONFIRM_TIMEOUT_S + 0.2
+
+
+@pytest.mark.parametrize(
+    ("scenario", "outcome", "parent_runs"),
+    [
+        ("stopped", InterruptOutcome.INTERRUPTED, False),
+        ("already-idle", InterruptOutcome.ALREADY_FINISHED, False),
+        ("older-turn-and-message", InterruptOutcome.INTERRUPTED, False),
+        ("queued-message-started", InterruptOutcome.INTERRUPTED, True),
+        ("sub-agent-hangs", InterruptOutcome.FAILED, False),
+        ("message-never-starts", InterruptOutcome.FAILED, False),
+    ],
+)
+def test_the_parent_is_not_woken_only_when_the_whole_stop_left_it_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    outcome: InterruptOutcome,
+    parent_runs: bool,
+) -> None:
+    """In every other case it has to hear that its sub-agent was cancelled."""
+    _seed_state(tmp_path)
+    queued = scenario in ("older-turn-and-message", "queued-message-started")
+    agy = _BusyAgy(monkeypatch, queued=queued)
+    agy.sub_agent = _child_summary("RUNNING")
+    agy.sub_agent_ends = scenario != "sub-agent-hangs"
+    if scenario in ("already-idle", "message-never-starts"):
+        agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    if outcome is InterruptOutcome.FAILED:
+        monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 1.0)
+    message_runs = scenario in ("stopped", "queued-message-started", "sub-agent-hangs")
+    typed = threading.Event()
+
+    def _inject(*_args: object, **_kwargs: object) -> None:
+        if message_runs:
+            agy.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
+        typed.set()
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    def _turn_is_seen() -> bool:
+        turn = executor._turn_interrupt
+        return turn is not None and turn.running_cascade_id is not None
+
+    async def _drive() -> tuple[InterruptOutcome, bool]:
+        turn = None
+        if scenario != "already-idle":
+            turn = asyncio.create_task(_run(executor, "long task"))
+            assert await asyncio.to_thread(typed.wait, 10)
+            if message_runs:
+                await poll_until_async(_turn_is_seen, timeout_s=5)
+        answer = await executor.interrupt_session_outcome("main")
+        if turn is not None:
+            await asyncio.wait_for(turn, timeout=5)
+        return answer, not await reader_mod._stopped_with_parent(tmp_path, _CHILD_ID)
+
+    answer, woken = asyncio.run(_drive())
+    assert _CHILD_ID in agy.cancels
+    assert (answer, agy.is_running()) == (outcome, parent_runs)
+    assert woken is (outcome is InterruptOutcome.FAILED or parent_runs)
 
 
 def test_stop_of_a_turn_whose_agy_has_exited_succeeds(

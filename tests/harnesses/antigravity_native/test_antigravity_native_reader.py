@@ -6957,3 +6957,50 @@ async def test_a_cancelled_sub_agent_says_whether_its_parent_was_stopped_too(
     assert last["turn_outcome"] == "cancelled"
     assert last.get("stopped_with_parent", False) is (stop in ("confirmed", "confirmed-later"))
     assert bridge.read_sub_agent_stop(tmp_path, child) is None, "the mark outlived its sub-agent"
+
+
+@pytest.mark.parametrize("answer", ["accepted", "refused", "torn-down"])
+async def test_a_stop_note_is_kept_until_the_status_is_acknowledged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str
+) -> None:
+    """The next reader posts the status again and needs the note for it."""
+    child = "child-aaa"
+    planner = _done_planner("", step_index=9)
+    planner["status"] = "CORTEX_STEP_STATUS_ERROR"
+    monkeypatch.setattr(reader, "_is_cancelled_planner_error", lambda step: step is planner)
+    monkeypatch.setattr(reader, "_subagent_turn_step", lambda step, _parent: step)
+    monkeypatch.setattr(
+        reader, "get_trajectory_steps", lambda _p, _c: [_load("user_input"), planner]
+    )
+    bridge.mark_sub_agent_stop(tmp_path, child, expires_at=bridge.SUB_AGENT_STOP_CONFIRMED)
+    posting = asyncio.Event()
+
+    async def _post(*, payload: dict[str, Any], **_kwargs: object) -> httpx.Response | None:
+        if not payload["data"].get("stopped_with_parent"):
+            return httpx.Response(202)
+        posting.set()
+        if answer == "torn-down":
+            await asyncio.Event().wait()
+        return httpx.Response(202) if answer == "accepted" else None
+
+    monkeypatch.setattr(reader, "post_session_event_with_retry", _post)
+    client, _captured = _subagent_client()
+    async with client:
+        mirror = asyncio.create_task(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id=child,
+                client=client,
+                child_session_id="conv_child_a",
+                parent_bridge_dir=tmp_path,
+            )
+        )
+        await asyncio.wait_for(posting.wait(), timeout=_MIRROR_HANG_GUARD_S)
+        if answer == "torn-down":
+            mirror.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
+
+    note = bridge.read_sub_agent_stop(tmp_path, child)
+    assert note == (None if answer == "accepted" else bridge.SUB_AGENT_STOP_CONFIRMED)

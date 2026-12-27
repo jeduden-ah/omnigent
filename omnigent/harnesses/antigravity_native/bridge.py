@@ -659,6 +659,7 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
 
 def seed_isolated_agy_home(
     bridge_dir: Path,
+    workspace: Path | None = None,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -668,7 +669,8 @@ def seed_isolated_agy_home(
     (NEVER moving or modifying the real files) into
     ``<bridge_dir>/agy-home/.gemini``. Workspace trust the user already granted
     (real settings, and answers recorded at agy's trust menu in earlier sessions) is
-    merged into the isolated ``trustedWorkspaces`` so agy does not ask again.
+    merged into the isolated ``trustedWorkspaces`` so agy does not ask again. With
+    :data:`TRUST_SESSION_WORKSPACE_ENV_VAR` set, *workspace* is trusted as well.
     The runner keeps agy's real ``HOME`` intact and passes this directory through
     ``--gemini_dir``; on macOS that is required because agy uses keyring-backed
     auth that is not portable to a relocated ``HOME``. The ``mcp_config.json``
@@ -677,6 +679,7 @@ def seed_isolated_agy_home(
     the user's real ``~/.gemini`` (the footgun this whole design avoids).
 
     :param bridge_dir: Native Antigravity bridge directory.
+    :param workspace: Folder agy is started in.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
     """
@@ -700,7 +703,7 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_settings(real_home, iso_gemini)
     _strip_isolated_agy_status_line(bridge_dir)
     _seed_isolated_agy_mcp_permissions(bridge_dir)
-    _seed_isolated_agy_trusted_workspaces(bridge_dir, real_home)
+    _seed_isolated_agy_trusted_workspaces(bridge_dir, real_home, workspace)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -896,6 +899,10 @@ _HOST_TRUST_FILE = "trusted_workspaces.json"
 # trusted then. Dropped whenever Omnigent types into the pane.
 _TRUST_PENDING_FILE = "trust_pending.json"
 _TRUSTED_WORKSPACES_KEY = "trustedWorkspaces"
+# Set this to 1 on a host to trust each session's own folder, so agy never asks there.
+# agy then runs the hooks of any repository a session is opened in. agy matches the exact
+# path only, so trusting a parent folder in its settings does not have this effect.
+TRUST_SESSION_WORKSPACE_ENV_VAR = "OMNIGENT_ANTIGRAVITY_TRUST_SESSION_WORKSPACE"
 # Bound on waiting for another process's host-record update.
 _HOST_TRUST_LOCK_TIMEOUT_S = 5.0
 
@@ -1250,9 +1257,13 @@ def _isolated_trusted_workspaces(bridge_dir: Path) -> list[object] | None:
     return _trusted_workspaces_of(loaded[1], loaded[0])
 
 
-def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> None:
+def _seed_isolated_agy_trusted_workspaces(
+    bridge_dir: Path, real_home: Path, workspace: Path | None = None
+) -> None:
     """
     Merge the workspace trust the user already granted into this session's settings.
+
+    With :data:`TRUST_SESSION_WORKSPACE_ENV_VAR` set, *workspace* is added too, here only.
 
     Sources are the user's real agy ``settings.json`` (read only, honored as agy wrote
     it) and the host record of answers seen at agy's trust menu. Seeding never writes
@@ -1263,12 +1274,16 @@ def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> 
 
     :param bridge_dir: Native Antigravity bridge directory being seeded.
     :param real_home: The user's real home directory, read only.
+    :param workspace: Folder agy is started in.
     """
     real_path = real_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_entries = [
         entry for entry in _read_trusted_workspaces(real_path) or [] if isinstance(entry, str)
     ]
     additions = [*real_entries, *_host_trusted_workspaces(real_home)]
+    opt_in = os.environ.get(TRUST_SESSION_WORKSPACE_ENV_VAR, "").strip().lower()
+    if workspace is not None and opt_in in ("1", "true", "yes"):
+        additions += [str(workspace), os.path.realpath(workspace)]
     if not additions:
         return
     loaded = _load_isolated_agy_settings(bridge_dir)

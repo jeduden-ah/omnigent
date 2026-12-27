@@ -494,6 +494,13 @@ not installed, too old to accept the request, or does not respond within five
 seconds. URLs with base paths or query/fragment selectors stay in the browser
 to preserve their destination.
 
+Antigravity asks whether you trust a folder the first time a session opens in it.
+To trust each session's folder without the question, set
+`OMNIGENT_ANTIGRAVITY_TRUST_SESSION_WORKSPACE=1` for the host and restart it. Use
+this only on a host where you trust every repository: Antigravity then loads the
+repository's hooks, which can run commands. Your own Antigravity settings are not
+changed, and new sessions ask again once you unset it.
+
 A session can also start itself: the **Automations** page runs an agent on a
 recurring schedule. See the [automations guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/AUTOMATIONS.md)
 for the schedule format, the REST API, and the current limits.

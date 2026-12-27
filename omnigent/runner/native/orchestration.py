@@ -8019,6 +8019,7 @@ async def _auto_create_antigravity_terminal(
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
+            workspace,
         ),
     }
     memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)

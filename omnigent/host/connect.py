@@ -1001,6 +1001,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Antigravity's hidepid refusal switch; the runner runs the agy
         # launch check, so a host-set value must reach it.
         "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
+        # Opt-in to trust the folder of each Antigravity session; the runner starts agy.
+        "OMNIGENT_ANTIGRAVITY_TRUST_SESSION_WORKSPACE",
         # The opencode-native relay-only policy switch, a non-secret boolean. The
         # runner reads it at launch, so a host that set it must reach the runner or
         # the fallback bearer is still provisioned.

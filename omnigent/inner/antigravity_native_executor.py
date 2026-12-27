@@ -716,6 +716,11 @@ class AntigravityNativeExecutor(Executor):
             check_completion = observer.done()
             if not check_completion:
                 confirmed = await self._stop_agy_turn(interrupt)
+                if confirmed == "" and await self._agy_has_exited(
+                    interrupt.deadline or time.monotonic()
+                ):
+                    # The observer cannot tell while tmux keeps the dead pane.
+                    confirmed = "exited"
                 if confirmed == "":
                     # Let the observer verify the normal completion and its planner outcome.
                     remaining = max(

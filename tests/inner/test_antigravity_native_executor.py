@@ -3521,15 +3521,21 @@ def test_stop_of_a_turn_whose_agy_has_exited_succeeds(
     assert asyncio.run(_drive()) is InterruptOutcome.INTERRUPTED
 
 
+@pytest.mark.parametrize("stopped", [None, ""], ids=["rpc-gone", "stop-saw-the-exit"])
 def test_stop_succeeds_when_tmux_reports_the_exit_a_moment_later(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, injected: dict[str, object]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injected: dict[str, object],
+    stopped: str | None,
 ) -> None:
     """agy dies just before the Stop, so its RPC is gone but the first look finds the pane."""
     _seed_state(tmp_path)
     looks = iter([False])
     monkeypatch.setattr(executor_mod, "agy_has_exited", lambda _bridge_dir: next(looks, True))
     monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda *_a, **_k: None)
-    monkeypatch.setattr(executor_mod, "stop_running_agy_turn", lambda *_a, **_k: None)
+    monkeypatch.setattr(executor_mod, "stop_running_agy_turn", lambda *_a, **_k: stopped)
+    # tmux keeps the dead pane.
+    monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: True)
     executor = _executor(tmp_path)
 
     async def _drive() -> InterruptOutcome:

@@ -533,7 +533,8 @@ class AntigravityNativeExecutor(Executor):
             )
             if stopped is None:
                 return InterruptOutcome.FAILED
-        sub_agent_stops.parent_idle = True
+        else:
+            sub_agent_stops.parent_idle = True
         return InterruptOutcome.ALREADY_FINISHED
 
     async def _stop_agy_turn(
@@ -610,9 +611,13 @@ class AntigravityNativeExecutor(Executor):
                         if time.monotonic() >= deadline or turn.outcome.done():
                             return None
                         then = stop(idle_stop_confirmed=True)
-                        if then is not None and then.root is not None:
+                        root = then.root if then is not None else None
+                        started_at = _parse_activity_timestamp(root[1]) if root else None
+                        if started_at is not None and started_at >= turn.typed_at:
                             break
-                        idle_reads = idle_reads + 1 if then and not then.sub_agents else 0
+                        # agy may also have resumed the older turn for a sub-agent.
+                        idle = then is not None and root is None and not then.sub_agents
+                        idle_reads = idle_reads + 1 if idle else 0
                         time.sleep(_STOP_IDLE_READ_INTERVAL_S)
                 return stopped
         return stop(
@@ -782,7 +787,11 @@ class AntigravityNativeExecutor(Executor):
             if interrupt.outcome.done():
                 if interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
                     return TurnCancelled()
-                if interrupt.outcome.result() is InterruptOutcome.ALREADY_FINISHED:
+                # That may date from before agy got the message, so the record decides.
+                if interrupt.outcome.result() is InterruptOutcome.ALREADY_FINISHED and (
+                    await asyncio.to_thread(self._outcome_of_exit, interrupt)
+                    is InterruptOutcome.ALREADY_FINISHED
+                ):
                     return TurnComplete(response=None)
             if check_completion and observer.done() and not observer.cancelled():
                 failure = observer.result()

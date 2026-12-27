@@ -112,9 +112,9 @@ class AgyStop:
     What a successful :func:`stop_running_agy_turn` stopped and left behind.
 
     :param root: The cancelled root cascade and its ``lastUserInputTime``, or ``None``.
-    :param sub_agents: The sub-agents that this call set out to cancel.
-    :param idle: Whether nothing runs. If not, agy runs a message that was queued behind
-        the cancelled turn.
+    :param sub_agents: The sub-agents whose cancel agy accepted.
+    :param idle: Whether no root runs. If not, agy runs a message that was queued behind
+        the cancelled turn or typed after the Stop, or another conversation.
     :param exited: Whether agy has exited.
     """
 
@@ -268,7 +268,7 @@ def _cancel_running_sub_agents(
     :param deadline: When to give up, on :func:`time.monotonic`.
     :param still_owned: Whether this session still owns agy, asked before each cancel.
     :param sub_agent_stops: Where each sub-agent is noted before its cancel.
-    :returns: The sub-agents that ran and agy's latest ``trajectorySummaries``, or ``None``
+    :returns: The sub-agents that agy cancelled and its latest ``trajectorySummaries``, or ``None``
         when one may still run.
     """
     tried: set[str] = set()
@@ -303,7 +303,7 @@ def _cancel_running_sub_agents(
             if isinstance(answer, dict) and tried <= answer.keys():
                 summaries = answer
                 break
-    return tried, summaries
+    return cancelled, summaries
 
 
 def _is_newer_input(summary: object, input_time: str | None) -> bool:
@@ -464,15 +464,20 @@ def _stop_with_lock(
                 sub_agents, summaries = ended
                 stop = replace(stop, sub_agents=stop.sub_agents | sub_agents)
                 running = _running_root_cascade_id(summaries)
-                if running is not None and not _is_newer_input(
-                    summaries[running], stop.root and stop.root[1]
+                # Another conversation that runs in agy's terminal is not this Stop's to end.
+                root = summaries.get(target_cascade_id or running or "")
+                root_runs = (
+                    isinstance(root, dict) and root.get("status") == _CASCADE_RUN_STATUS_RUNNING
+                )
+                if root_runs and not _is_newer_input(
+                    root, stop.root[1] if stop.root else interrupted_at
                 ):
                     # agy resumed the root, as it does for a sub-agent that completed.
                     cancel_sent = False
                     continue
                 if stop.root is None and sub_agents and not still_owned():
                     return None
-                sub_agent_stops.parent_idle = running is None
+                sub_agent_stops.parent_idle = not root_runs
                 return replace(stop, idle=running is None)
             if status == _CASCADE_RUN_STATUS_RUNNING and not cancel_sent:
                 if not isinstance(observed_input, str) or not observed_input:

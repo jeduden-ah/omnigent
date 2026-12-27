@@ -50,7 +50,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.runtime.harnesses import _scaffold
-from tests._helpers.polling import poll_until_async
+from tests._helpers.polling import poll_until, poll_until_async
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 _NEXT_CASCADE_ID = "5d9a5a0e-00ad-4bd3-97f1-f09ddb08635b"
@@ -3739,6 +3739,9 @@ def test_a_turn_whose_agy_exits_during_delivery_completes_only_on_record(
     def _inject(_bridge_dir: Path, *, stop: threading.Event, **_kw: object) -> None:
         typing.set()
         assert stop.wait(timeout=5)
+        turn = executor._turn_interrupt
+        assert turn is not None
+        poll_until(turn.outcome.done, timeout_s=5)  # Stop saw the exit before this ends
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     monkeypatch.setattr(executor_mod, "agy_has_exited", lambda _bridge_dir: True)

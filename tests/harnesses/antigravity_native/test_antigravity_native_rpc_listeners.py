@@ -555,7 +555,8 @@ def test_stop_does_not_wait_for_another_sessions_agy(start_agy: StartAgy) -> Non
         agy.bridge_dir, deadline=time.monotonic() + 1.5, idle_stop_confirmed=True
     )
 
-    assert stopped == _CASCADE_ID
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _CASCADE_ID
 
 
 @pytest.fixture

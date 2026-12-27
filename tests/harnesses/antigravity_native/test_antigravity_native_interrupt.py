@@ -93,7 +93,8 @@ def test_cancel_generation_waits_for_the_target_cascade_to_become_idle(
         interrupted_at="2026-06-01T12:00:01Z",
     )
 
-    assert stopped == _RUNNING_CASCADE_ID
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _RUNNING_CASCADE_ID
     assert read_confirmed_agy_interrupt(tmp_path) == (
         _RUNNING_CASCADE_ID,
         "2026-06-01T12:00:00Z",
@@ -137,7 +138,8 @@ def test_delayed_start_cancels_the_newly_running_cascade(
         wait_for_running=True,
     )
 
-    assert stopped == _NEXT_CASCADE_ID
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _NEXT_CASCADE_ID
     cancel = next(
         request for request in requests if request.url.path.endswith("/CancelCascadeInvocation")
     )
@@ -230,12 +232,11 @@ def test_waiting_approval_is_cancelled_without_answering_it(
     monkeypatch.setattr(
         interrupt_module, "resolve_language_server_port", lambda *_args, **_kw: _PORT
     )
-    assert (
-        interrupt_module.stop_running_agy_turn(
-            tmp_path, deadline=time.monotonic() + 1, wait_for_running=True
-        )
-        == _RUNNING_CASCADE_ID
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path, deadline=time.monotonic() + 1, wait_for_running=True
     )
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _RUNNING_CASCADE_ID
     assert step_status == "CANCELED"
     assert not tool_ran
     assert "HandleCascadeUserInteraction" not in calls
@@ -314,7 +315,7 @@ def test_rpc_response_after_deadline_never_sends_cancel(
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
-        ("same-input", ""),
+        ("same-input", interrupt_module.AgyStop()),
         ("new-input", None),
         ("different-root", None),
         ("running-root", None),
@@ -325,7 +326,7 @@ def test_rpc_response_after_deadline_never_sends_cancel(
     ],
 )
 def test_previously_observed_idle_requires_same_input_and_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: object
 ) -> None:
     """Only the observed input's idle root can finish without a cancellation."""
     _bridge(tmp_path)
@@ -447,15 +448,14 @@ def test_delayed_start_does_not_cancel_an_older_running_turn(
             {"trajectorySummaries": {_NEXT_CASCADE_ID: _summary("IDLE", "2026-06-01T12:00:01Z")}},
         ],
     )
-    assert (
-        interrupt_module.stop_running_agy_turn(
-            tmp_path,
-            deadline=time.monotonic() + 1,
-            wait_for_running=True,
-            not_before=datetime(2026, 6, 1, 12, tzinfo=UTC),
-        )
-        == _NEXT_CASCADE_ID
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 1,
+        wait_for_running=True,
+        not_before=datetime(2026, 6, 1, 12, tzinfo=UTC),
     )
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _NEXT_CASCADE_ID
     cancels = [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
     assert len(cancels) == 1
     assert json.loads(cancels[0].content) == {"cascadeId": _NEXT_CASCADE_ID}
@@ -543,7 +543,7 @@ def test_idle_agy_with_no_submitted_input_confirms_the_stop_without_a_cancel(
         idle_stop_confirmed=True,
     )
 
-    assert stopped == ""
+    assert stopped == interrupt_module.AgyStop()
     assert time.monotonic() - started < 1.0
     assert not [
         request for request in requests if request.url.path.endswith("/CancelCascadeInvocation")
@@ -646,7 +646,7 @@ def test_idle_agy_confirms_once_a_retried_read_shows_the_session_idle(
         idle_stop_confirmed=True,
     )
 
-    assert stopped == ""
+    assert stopped == interrupt_module.AgyStop()
     reads = [r for r in requests if r.url.path.endswith("/GetAllCascadeTrajectories")]
     assert len(reads) == 2
     assert not [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
@@ -680,7 +680,8 @@ def test_running_agy_is_cancelled_then_confirmed_idle_without_waiting_for_a_star
         idle_stop_confirmed=True,
     )
 
-    assert stopped == _RUNNING_CASCADE_ID
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _RUNNING_CASCADE_ID
     assert any(request.url.path.endswith("/CancelCascadeInvocation") for request in requests)
     assert read_confirmed_agy_interrupt(tmp_path) is not None
 
@@ -757,7 +758,8 @@ def test_idle_old_conversation_does_not_confirm_a_newly_recorded_one(
 
     cancels = [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
     assert [json.loads(r.content)["cascadeId"] for r in cancels] == [_NEXT_CASCADE_ID]
-    assert stopped == _NEXT_CASCADE_ID
+    assert stopped is not None and stopped.root is not None
+    assert stopped.root[0] == _NEXT_CASCADE_ID
 
 
 @pytest.mark.parametrize(
@@ -882,7 +884,8 @@ def test_a_failed_cancel_of_one_sub_agent_does_not_spare_the_others(
         child for child in children if summaries[child]["status"] == "CASCADE_RUN_STATUS_RUNNING"
     ]
     assert running == (faulty[:1] if fault == "rejects" else [])
-    assert stopped == (None if fault == "rejects" else _CONVERSATION_ID)
+    ended = interrupt_module.AgyStop(sub_agents=frozenset(children))
+    assert stopped == (None if fault == "rejects" else ended)
 
 
 def test_a_new_launch_drops_the_marks_of_the_last_one(tmp_path: Path) -> None:

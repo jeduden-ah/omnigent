@@ -6,8 +6,8 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 
 import httpx
@@ -106,21 +106,40 @@ def _pane_agy_rpc_port(bridge_dir: Path, *, deadline: float) -> int | None:
     return next(_answering_rpc_ports(ports, timeout_s=deadline - time.monotonic()), None)
 
 
+@dataclass(frozen=True)
+class AgyStop:
+    """
+    What a successful :func:`stop_running_agy_turn` stopped and left behind.
+
+    :param root: The cancelled root cascade and its ``lastUserInputTime``, or ``None``.
+    :param sub_agents: The sub-agents that this call set out to cancel.
+    :param idle: Whether nothing runs. If not, agy runs a message that was queued behind
+        the cancelled turn.
+    :param exited: Whether agy has exited.
+    """
+
+    root: tuple[str, str] | None = None
+    sub_agents: frozenset[str] = frozenset()
+    idle: bool = True
+    exited: bool = False
+
+
 class SubAgentStops:
     """
     The notes on the sub-agents that one Stop cancels, settled once with its outcome.
 
     The runner wakes a parent whose sub-agent was cancelled. A confirmed note prevents
     that, so it needs a Stop that succeeded and left the parent idle. A Stop may take
-    several :func:`stop_running_agy_turn` calls, which then share one instance.
+    several :func:`stop_running_agy_turn` calls, which then share one instance; the last
+    one that succeeds sets :attr:`parent_idle`.
     """
 
     def __init__(self, bridge_dir: Path) -> None:
+        self.parent_idle = True
         self._bridge_dir = bridge_dir
         self._lock = threading.Lock()
         self._noted: set[str] = set()
         self._settled = False
-        self._parent_idle = False
 
     def note(self, cascade_id: str, *, deadline: float) -> None:
         """Note a sub-agent before its cancel; a Stop decides right after its *deadline*."""
@@ -130,25 +149,13 @@ class SubAgentStops:
                 self._noted.add(cascade_id)
                 mark_sub_agent_stop(self._bridge_dir, cascade_id, expires_at=expires.isoformat())
 
-    def saw(self, summaries: dict[str, object]) -> None:
-        """Take in agy's latest ``trajectorySummaries``; the last ones decide."""
-        self._parent_idle = _running_root_cascade_id(summaries) is None
-
-    def saw_exit(self) -> None:
-        """Take in that agy has exited, which ends the parent too."""
-        self._parent_idle = True
-
     def settle(self, *, stopped: bool) -> None:
         """Confirm the notes, or drop them when the parent may run or the Stop failed."""
+        settle = confirm_sub_agent_stop if stopped and self.parent_idle else clear_sub_agent_stop
         with self._lock:
-            if self._settled:
-                return
             self._settled = True
-            confirm = stopped and self._parent_idle
-            for cascade_id in self._noted:
-                (confirm_sub_agent_stop if confirm else clear_sub_agent_stop)(
-                    self._bridge_dir, cascade_id
-                )
+            while self._noted:
+                settle(self._bridge_dir, self._noted.pop())
 
 
 def stop_running_agy_turn(
@@ -165,11 +172,12 @@ def stop_running_agy_turn(
     should_cancel: Callable[[], bool] | None = None,
     idle_stop_confirmed: bool = False,
     sub_agent_stops: SubAgentStops | None = None,
-) -> str | None:
-    """Return the cancelled cascade id, an empty string for already idle, or None on failure.
+) -> AgyStop | None:
+    """Return what was stopped, or None on failure.
 
     An agy that has certainly exited counts as idle. A stop also cancels every running
-    sub-agent. A message agy had queued starts in the same cascade right after the
+    sub-agent, and the root again if agy resumes it for one that completed meanwhile. A
+    message agy had queued starts in the same cascade right after the
     cancel and is left running: the turn before it is over.
 
     A pending turn waits for a RUNNING cascade; idle or unreadable state alone
@@ -185,7 +193,7 @@ def stop_running_agy_turn(
     """
     if sub_agent_stops is None:
         sub_agent_stops = SubAgentStops(bridge_dir)
-        stopped: str | None = None
+        stopped: AgyStop | None = None
         try:
             stopped = stop_running_agy_turn(
                 bridge_dir,
@@ -215,8 +223,8 @@ def stop_running_agy_turn(
     ):
         return None
     if agy_has_exited(bridge_dir):
-        sub_agent_stops.saw_exit()
-        return "" if should_cancel is None or should_cancel() else None
+        sub_agent_stops.parent_idle = True
+        return AgyStop(exited=True) if should_cancel is None or should_cancel() else None
     if is_placeholder_conversation_id(state.conversation_id):
         return None
     if expected_cascade_id is not None and not expected_cascade_id.strip():
@@ -249,7 +257,7 @@ def _cancel_running_sub_agents(
     deadline: float,
     still_owned: Callable[[], bool],
     sub_agent_stops: SubAgentStops,
-) -> bool | None:
+) -> tuple[set[str], dict[str, object]] | None:
     """
     Cancel each running sub-agent and wait until none runs.
 
@@ -260,7 +268,8 @@ def _cancel_running_sub_agents(
     :param deadline: When to give up, on :func:`time.monotonic`.
     :param still_owned: Whether this session still owns agy, asked before each cancel.
     :param sub_agent_stops: Where each sub-agent is noted before its cancel.
-    :returns: Whether any was cancelled, or ``None`` when one may still run.
+    :returns: The sub-agents that ran and agy's latest ``trajectorySummaries``, or ``None``
+        when one may still run.
     """
     tried: set[str] = set()
     cancelled: set[str] = set()
@@ -293,9 +302,18 @@ def _cancel_running_sub_agents(
             answer = body.get("trajectorySummaries") if isinstance(body, dict) else None
             if isinstance(answer, dict) and tried <= answer.keys():
                 summaries = answer
-                sub_agent_stops.saw(summaries)
                 break
-    return bool(cancelled)
+    return tried, summaries
+
+
+def _is_newer_input(summary: object, input_time: str | None) -> bool:
+    """Whether *summary* shows a later user input than the cancelled one."""
+    latest = summary.get("lastUserInputTime") if isinstance(summary, dict) else None
+    latest_at, cancelled_at = (
+        _parse_activity_timestamp(latest),
+        _parse_activity_timestamp(input_time),
+    )
+    return latest_at is not None and cancelled_at is not None and latest_at > cancelled_at
 
 
 def _stop_with_lock(
@@ -313,7 +331,7 @@ def _stop_with_lock(
     interrupted_at: str,
     should_cancel: Callable[[], bool] | None,
     idle_stop_confirmed: bool,
-) -> str | None:
+) -> AgyStop | None:
     if port is None:
         port = _pane_agy_rpc_port(bridge_dir, deadline=deadline)
     if port is None:
@@ -330,6 +348,7 @@ def _stop_with_lock(
     target_cascade_id = expected_cascade_id
     input_time: str | None = None
     cancel_sent = False
+    stop = AgyStop()
     marker_written = False
     stop_time = _parse_activity_timestamp(interrupted_at)
     if stop_time is None:
@@ -345,14 +364,6 @@ def _stop_with_lock(
             and (should_cancel is None or should_cancel())
         )
 
-    cancel_sub_agents = partial(
-        _cancel_running_sub_agents,
-        port,
-        deadline=deadline,
-        still_owned=still_owned,
-        sub_agent_stops=sub_agent_stops,
-    )
-
     try:
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
@@ -367,7 +378,7 @@ def _stop_with_lock(
             if not isinstance(summaries, dict):
                 time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
                 continue
-            sub_agent_stops.saw(summaries)
+            root_over = False
             if target_cascade_id is None:
                 target_cascade_id = _running_root_cascade_id(summaries)
             elif wait_for_running and not cancel_sent:
@@ -392,15 +403,12 @@ def _stop_with_lock(
                 # An input that registered during the RPC may still run, so idle is not a stop.
                 if should_cancel is not None and not should_cancel():
                     return None
-                stopped_sub_agents = cancel_sub_agents(summaries)
-                if stopped_sub_agents is None or (stopped_sub_agents and not still_owned()):
-                    return None
-                # An empty result distinguishes already idle from a cancelled cascade.
-                return conversation_id if stopped_sub_agents else ""
+                root_over = True
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
             status = summary.get("status") if isinstance(summary, dict) else None
             if (
-                status == _CASCADE_RUN_STATUS_IDLE
+                not root_over
+                and status == _CASCADE_RUN_STATUS_IDLE
                 and isinstance(summary, dict)
                 and not cancel_sent
                 and not wait_for_running
@@ -408,7 +416,7 @@ def _stop_with_lock(
                 and expected_input_at is not None
             ):
                 observed_input = _parse_activity_timestamp(summary.get("lastUserInputTime"))
-                if (
+                if not (
                     observed_input == expected_input_at
                     and observed_input is not None
                     and observed_input < stop_time
@@ -418,21 +426,13 @@ def _stop_with_lock(
                     and time.monotonic() < deadline
                     and still_owned()
                 ):
-                    stopped_sub_agents = cancel_sub_agents(summaries)
-                    return None if stopped_sub_agents is None else ""
-                return None
-            cancelled_input = _parse_activity_timestamp(input_time)
+                    return None
+                root_over = True
             observed_input = (
                 summary.get("lastUserInputTime") if isinstance(summary, dict) else None
             )
-            latest_input = _parse_activity_timestamp(observed_input)
             # Newer input means the cancelled turn is over and agy started a queued message.
-            queued_started = (
-                cancel_sent
-                and cancelled_input is not None
-                and latest_input is not None
-                and latest_input > cancelled_input
-            )
+            queued_started = cancel_sent and _is_newer_input(summary, input_time)
             if cancel_sent and (status == _CASCADE_RUN_STATUS_IDLE or queued_started):
                 if (
                     (observed_input != input_time and not queued_started)
@@ -449,8 +449,31 @@ def _stop_with_lock(
                     interrupted_at=interrupted_at,
                 ):
                     return None
-                stopped_sub_agents = cancel_sub_agents(summaries)
-                return None if stopped_sub_agents is None else target_cascade_id
+                stop = replace(stop, root=(target_cascade_id, input_time))
+                root_over = True
+            if root_over:
+                ended = _cancel_running_sub_agents(
+                    port,
+                    summaries,
+                    deadline=deadline,
+                    still_owned=still_owned,
+                    sub_agent_stops=sub_agent_stops,
+                )
+                if ended is None:
+                    return None
+                sub_agents, summaries = ended
+                stop = replace(stop, sub_agents=stop.sub_agents | sub_agents)
+                running = _running_root_cascade_id(summaries)
+                if running is not None and not _is_newer_input(
+                    summaries[running], stop.root and stop.root[1]
+                ):
+                    # agy resumed the root, as it does for a sub-agent that completed.
+                    cancel_sent = False
+                    continue
+                if stop.root is None and sub_agents and not still_owned():
+                    return None
+                sub_agent_stops.parent_idle = running is None
+                return replace(stop, idle=running is None)
             if status == _CASCADE_RUN_STATUS_RUNNING and not cancel_sent:
                 if not isinstance(observed_input, str) or not observed_input:
                     return None

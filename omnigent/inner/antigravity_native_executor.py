@@ -90,9 +90,9 @@ from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id,
     read_bridge_state,
     read_completed_agy_turn,
-    read_confirmed_agy_interrupt,
 )
 from omnigent.harnesses.antigravity_native.interrupt import (
+    AgyStop,
     SubAgentStops,
     agy_has_exited,
     stop_running_agy_turn,
@@ -181,7 +181,7 @@ class _TurnInterrupt:
     typed_at: datetime | None = None
     # Whether agy may have the message.
     submitted: bool = False
-    # Set by the stop, whose outcome settles it.
+    # Set by each stop, whose outcome settles it.
     sub_agent_stops: SubAgentStops | None = None
     running_cascade_id: str | None = None
     running_input_at: datetime | None = None
@@ -334,6 +334,8 @@ class AntigravityNativeExecutor(Executor):
         self._last_delivery_began = 0.0
         # Set by interrupt_session, so a stopped turn stops waiting on agy.
         self._turn_interrupt: _TurnInterrupt | None = None
+        # The latest stop and its turn.
+        self._stop: tuple[_TurnInterrupt | None, asyncio.Task[InterruptOutcome]] | None = None
         self._turn_generation = 0
 
     def supports_streaming(self) -> bool:
@@ -391,14 +393,25 @@ class AntigravityNativeExecutor(Executor):
         return await self.interrupt_session_outcome(session_key) is not InterruptOutcome.FAILED
 
     async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
-        """Stop the registered turn or confirm it finished on its own."""
+        """Stop the registered turn or confirm it finished on its own.
+
+        A second call joins a stop that is still at work, unless a newer turn began.
+        """
         del session_key
         turn = self._turn_interrupt
-        sub_agent_stops = turn.sub_agent_stops if turn is not None else None
-        if sub_agent_stops is None:
-            sub_agent_stops = SubAgentStops(self._bridge_dir)
-            if turn is not None:
-                turn.sub_agent_stops = sub_agent_stops
+        if (
+            self._stop is None
+            or self._stop[1].done()
+            or (turn is not None and self._stop[0] is not turn)
+        ):
+            self._stop = turn, asyncio.ensure_future(self._stop_and_settle(turn))
+        return await asyncio.shield(self._stop[1])
+
+    async def _stop_and_settle(self, turn: _TurnInterrupt | None) -> InterruptOutcome:
+        """Run one stop and settle its notes on sub-agents with the outcome."""
+        sub_agent_stops = SubAgentStops(self._bridge_dir)
+        if turn is not None:
+            turn.sub_agent_stops = sub_agent_stops
         outcome = InterruptOutcome.FAILED
         try:
             outcome = await self._interrupt(turn, sub_agent_stops)
@@ -431,18 +444,30 @@ class AntigravityNativeExecutor(Executor):
             # tmux can take a moment to report that agy is gone.
             if outcome is not InterruptOutcome.FAILED or not await self._agy_has_exited(deadline):
                 return outcome
-        # Nothing runs anymore. A message agy never got still has to be reported, which the
-        # adapter does not do for an interrupted turn.
-        sub_agent_stops.saw_exit()
-        if turn is None or not turn.submitted:
-            outcome = InterruptOutcome.ALREADY_FINISHED
-        else:
-            outcome = InterruptOutcome.INTERRUPTED
+        sub_agent_stops.parent_idle = True
+        outcome = await asyncio.to_thread(self._outcome_of_exit, turn)
         if turn is not None:
             if not turn.outcome.done():
                 turn.outcome.set_result(outcome)
             turn.requested.set()
         return outcome
+
+    def _outcome_of_exit(self, turn: _TurnInterrupt | None) -> InterruptOutcome:
+        """
+        Return what an agy that has exited did to *turn*.
+
+        A turn the reader saw complete was not interrupted. Neither was one whose message
+        agy never got: the adapter would then drop the error about that message.
+        """
+        if turn is None or turn.typed_at is None or not turn.submitted:
+            return InterruptOutcome.ALREADY_FINISHED
+        completed = read_completed_agy_turn(self._bridge_dir)
+        completed_at = _parse_activity_timestamp(completed[1]) if completed else None
+        # A steer typed into the turn counts as its latest input.
+        latest = max(turn.typed_at, self._last_delivery_typed_at or turn.typed_at)
+        if completed_at is not None and completed_at >= latest:
+            return InterruptOutcome.ALREADY_FINISHED
+        return InterruptOutcome.INTERRUPTED
 
     async def _agy_has_exited(self, deadline: float) -> bool:
         """Return whether agy has certainly exited, as far as a short look can tell."""
@@ -508,11 +533,14 @@ class AntigravityNativeExecutor(Executor):
             )
             if stopped is None:
                 return InterruptOutcome.FAILED
+        sub_agent_stops.parent_idle = True
         return InterruptOutcome.ALREADY_FINISHED
 
-    async def _stop_agy_turn(self, turn: _TurnInterrupt, *, submitted: bool = True) -> str | None:
+    async def _stop_agy_turn(
+        self, turn: _TurnInterrupt, *, submitted: bool = True
+    ) -> AgyStop | None:
         """
-        Return the cancelled root, an empty string for natural idle, or None.
+        Return what was stopped, or None on failure.
 
         :param submitted: Whether agy got the turn's message. Without it only what agy
             already ran can be stopped.
@@ -550,7 +578,7 @@ class AntigravityNativeExecutor(Executor):
 
     def _stop_agy_turn_blocking(
         self, turn: _TurnInterrupt, deadline: float, submitted: bool
-    ) -> str | None:
+    ) -> AgyStop | None:
         """Stop *turn*, and first an older one that agy still runs before its message."""
         stop = partial(
             stop_running_agy_turn,
@@ -566,11 +594,10 @@ class AntigravityNativeExecutor(Executor):
             return stop(interrupted_at=typed_at, idle_stop_confirmed=True)
         if turn.running_cascade_id is None:
             stopped = stop(interrupted_at=turn.interrupted_at, idle_stop_confirmed=True)
-            if stopped != "" and not stopped:
-                return None
-            confirmed = read_confirmed_agy_interrupt(self._bridge_dir)
-            if stopped and confirmed is not None and confirmed[2] == turn.interrupted_at:
-                cancelled_input_at = _parse_activity_timestamp(confirmed[1])
+            if stopped is None or stopped.exited:
+                return stopped
+            if stopped.root is not None:
+                cancelled_input_at = _parse_activity_timestamp(stopped.root[1])
                 if (
                     turn.typed_at is not None
                     and cancelled_input_at is not None
@@ -582,10 +609,10 @@ class AntigravityNativeExecutor(Executor):
                     while idle_reads < _STOP_IDLE_READS:
                         if time.monotonic() >= deadline or turn.outcome.done():
                             return None
-                        started = stop(idle_stop_confirmed=True)
-                        if started:
+                        then = stop(idle_stop_confirmed=True)
+                        if then is not None and then.root is not None:
                             break
-                        idle_reads = idle_reads + 1 if started == "" else 0
+                        idle_reads = idle_reads + 1 if then and not then.sub_agents else 0
                         time.sleep(_STOP_IDLE_READ_INTERVAL_S)
                 return stopped
         return stop(
@@ -675,7 +702,7 @@ class AntigravityNativeExecutor(Executor):
             except AgyDeliveryStoppedAfterSubmitError:
                 # The submitted message may have started a turn; confirm its stop.
                 outcome, delivery = None, self._deliveries
-            interrupt.submitted = True
+            interrupt.submitted = outcome is None or not outcome.undelivered
             if outcome is not None:
                 yield outcome
                 return
@@ -734,31 +761,29 @@ class AntigravityNativeExecutor(Executor):
                 await asyncio.wait(
                     {observer}, timeout=min(_STOP_STATUS_READ_TIMEOUT_S, remaining / 4)
                 )
-            if (
-                interrupt.outcome.done()
-                and interrupt.outcome.result() is InterruptOutcome.INTERRUPTED
-            ):
-                return TurnCancelled()  # agy has exited
             check_completion = observer.done()
-            if not check_completion:
-                confirmed = await self._stop_agy_turn(interrupt)
-                if confirmed == "" and await self._agy_has_exited(
-                    interrupt.deadline or time.monotonic()
-                ):
+            if not check_completion and not interrupt.outcome.done():
+                stop = await self._stop_agy_turn(interrupt)
+                outcome = None
+                if stop is not None and stop.exited:
                     # The observer cannot tell while tmux keeps the dead pane.
-                    confirmed = "exited"
-                if confirmed == "":
+                    outcome = await asyncio.to_thread(self._outcome_of_exit, interrupt)
+                elif stop is not None and stop.root is not None:
+                    outcome = InterruptOutcome.INTERRUPTED
+                elif stop is not None:
                     # Let the observer verify the normal completion and its planner outcome.
                     remaining = max(
                         0.0, (interrupt.deadline or time.monotonic()) - time.monotonic()
                     )
                     await asyncio.wait({observer}, timeout=remaining)
                     check_completion = True
-                elif confirmed:
-                    if not interrupt.outcome.done():
-                        interrupt.outcome.set_result(InterruptOutcome.INTERRUPTED)
-                    if interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
-                        return TurnCancelled()
+                if outcome is not None and not interrupt.outcome.done():
+                    interrupt.outcome.set_result(outcome)
+            if interrupt.outcome.done():
+                if interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
+                    return TurnCancelled()
+                if interrupt.outcome.result() is InterruptOutcome.ALREADY_FINISHED:
+                    return TurnComplete(response=None)
             if check_completion and observer.done() and not observer.cancelled():
                 failure = observer.result()
                 if not interrupt.outcome.done():

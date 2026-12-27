@@ -3492,9 +3492,9 @@ def test_all_steps_of_a_stop_share_one_deadline(
 
     deadlines: list[float] = []
 
-    def _stop(_bridge_dir: Path, *, deadline: float, **_kwargs: object) -> str:
+    def _stop(_bridge_dir: Path, *, deadline: float, **_kwargs: object) -> executor_mod.AgyStop:
         deadlines.append(deadline)
-        return ""
+        return executor_mod.AgyStop()
 
     monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _slow)
     monkeypatch.setattr(executor_mod, "stop_running_agy_turn", _stop)
@@ -3753,12 +3753,14 @@ def test_stop_of_a_turn_whose_agy_has_exited_succeeds(
     assert asyncio.run(_drive()) is InterruptOutcome.INTERRUPTED
 
 
-@pytest.mark.parametrize("stopped", [None, ""], ids=["rpc-gone", "stop-saw-the-exit"])
+@pytest.mark.parametrize(
+    "stopped", [None, executor_mod.AgyStop(exited=True)], ids=["rpc-gone", "stop-saw-the-exit"]
+)
 def test_stop_succeeds_when_tmux_reports_the_exit_a_moment_later(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     injected: dict[str, object],
-    stopped: str | None,
+    stopped: executor_mod.AgyStop | None,
 ) -> None:
     """agy dies just before the Stop, so its RPC is gone but the first look finds the pane."""
     _seed_state(tmp_path)
@@ -4153,9 +4155,8 @@ def test_stop_after_initial_submit_keeps_delivery_ambiguous(
         assert stop.wait(timeout=5)
         raise executor_mod.AgyDeliveryStoppedAfterSubmitError("submit may have landed")
 
-    def _stop(*_args: object, **_kwargs: object) -> bool:
+    def _stop(*_args: object, **_kwargs: object) -> None:
         stops.append(True)
-        return False
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     monkeypatch.setattr(executor_mod, "stop_running_agy_turn", _stop)
@@ -4506,7 +4507,8 @@ def test_stop_during_readiness_does_not_hold_the_cancel_fence(
             result = await asyncio.to_thread(
                 interrupt.stop_running_agy_turn, tmp_path, deadline=time.monotonic() + 1
             )
-            assert result == _CONVERSATION_ID
+            assert result is not None and result.root is not None
+            assert result.root[0] == _CONVERSATION_ID
             assert cancelled == [_CONVERSATION_ID]
             assert not typed
         finally:
@@ -4571,9 +4573,9 @@ def test_cancel_cannot_land_between_stop_check_and_submit_key(
     assert not worker.is_alive()
     assert not errors
     assert sent == ["Enter"]
-    assert interrupt.stop_running_agy_turn(tmp_path, deadline=time.monotonic() + 1) == (
-        _CONVERSATION_ID
-    )
+    result = interrupt.stop_running_agy_turn(tmp_path, deadline=time.monotonic() + 1)
+    assert result is not None and result.root is not None
+    assert result.root[0] == _CONVERSATION_ID
     assert cancelled == [_CONVERSATION_ID]
 
 

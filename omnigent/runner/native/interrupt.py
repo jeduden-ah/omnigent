@@ -981,7 +981,7 @@ class NativeInterruptRunner:
             bridge_root,
             read_bridge_state,
         )
-        from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
+        from omnigent.harnesses.antigravity_native.interrupt import AgyStop, stop_running_agy_turn
 
         bridge_dir = None if self._cached_bridge_dir is None else self._cached_bridge_dir(conv_id)
         state = None
@@ -1057,7 +1057,7 @@ class NativeInterruptRunner:
                     )
                 )
 
-                def _observe_worker(task: asyncio.Task[str | None]) -> None:
+                def _observe_worker(task: asyncio.Task[AgyStop | None]) -> None:
                     if not task.cancelled():
                         error = task.exception()
                         if error is not None:
@@ -1084,7 +1084,7 @@ class NativeInterruptRunner:
                     "detail": "agy's turn was not confirmed stopped before the deadline.",
                 },
             )
-        if not stopped:
+        if stopped.root is None and not stopped.sub_agents:
             return Response(status_code=200)
         self._logger.info("antigravity native stop: RPC confirmed IDLE")
         return Response(status_code=204)

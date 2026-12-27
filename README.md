@@ -499,7 +499,9 @@ To trust each session's folder without the question, set
 `OMNIGENT_ANTIGRAVITY_TRUST_SESSION_WORKSPACE=1` for the host and restart it. Use
 this only on a host where you trust every repository: Antigravity then loads the
 repository's hooks, which can run commands. Your own Antigravity settings are not
-changed, and new sessions ask again once you unset it.
+changed. Once you unset it and restart the host, new sessions ask again, but sessions
+already started while it was on stay trusted, and
+`omni agy --forget-trusted-folders` does not clear them.
 
 A session can also start itself: the **Automations** page runs an agent on a
 recurring schedule. See the [automations guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/AUTOMATIONS.md)

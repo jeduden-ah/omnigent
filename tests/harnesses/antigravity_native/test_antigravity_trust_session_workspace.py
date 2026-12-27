@@ -161,6 +161,9 @@ async def test_a_launch_by_the_cli_follows_the_setting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_settings: Path, enabled: bool
 ) -> None:
     """``omni agy`` starts the terminal itself when the runner has none."""
+    monkeypatch.setattr(  # the unit CI job has no agy
+        "omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: "agy"
+    )
     monkeypatch.chdir(_make_workspace(tmp_path, "symlink"))
     if enabled:
         monkeypatch.setenv(_SETTING, "1")

@@ -1283,6 +1283,7 @@ def _seed_isolated_agy_trusted_workspaces(
     additions = [*real_entries, *_host_trusted_workspaces(real_home)]
     opt_in = os.environ.get(TRUST_SESSION_WORKSPACE_ENV_VAR, "").strip().lower()
     if workspace is not None and opt_in in ("1", "true", "yes"):
+        # Even the home folder, on purpose: agy matches the exact path, not what is below it.
         additions += [str(workspace), os.path.realpath(workspace)]
     if not additions:
         return

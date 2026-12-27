@@ -890,3 +890,14 @@ def test_a_new_launch_drops_the_marks_of_the_last_one(tmp_path: Path) -> None:
     bridge.mark_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID, expires_at="2026-06-01T12:00:00Z")
     bridge.clear_bridge_state(tmp_path)
     assert bridge.read_sub_agent_stop(tmp_path, _NEXT_CASCADE_ID) is None
+
+
+def test_a_call_that_outlasts_its_stop_leaves_no_note(tmp_path: Path) -> None:
+    _bridge(tmp_path)
+    stops = interrupt_module.SubAgentStops(tmp_path)
+    stops.note(_NEXT_CASCADE_ID, deadline=time.monotonic() + 1)
+    stops.settle(stopped=False)
+    stops.note(_RUNNING_CASCADE_ID, deadline=time.monotonic() + 1)
+    stops.settle(stopped=True)
+    for cascade_id in (_NEXT_CASCADE_ID, _RUNNING_CASCADE_ID):
+        assert bridge.read_sub_agent_stop(tmp_path, cascade_id) is None

@@ -874,20 +874,20 @@ async def _post_event(
     client: httpx.AsyncClient,
     session_id: str,
     event: OutboundEvent,
-) -> None:
+) -> bool:
     """
     POST one mapped event with the shared bounded-retry delivery loop.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: The mapped event to deliver.
-    :returns: None. Delivery failures are logged inside the retry loop; an
-        ambiguous conversation-item failure is intentionally not retried (a
-        re-post would duplicate the item).
+    :returns: Whether the server accepted it. Delivery failures are logged inside the
+        retry loop; an ambiguous conversation-item failure is intentionally not retried
+        (a re-post would duplicate the item).
     """
     url = f"/v1/sessions/{url_component(session_id)}/events"
     payload: dict[str, object] = {"type": event.event_type, "data": event.data}
-    await post_session_event_with_retry(
+    response = await post_session_event_with_retry(
         client=client,
         url=url,
         payload=payload,
@@ -898,6 +898,7 @@ async def _post_event(
         retry_delay=lambda attempt: _POST_RETRY_DELAY_SECONDS * attempt,
         logger_name=__name__,
     )
+    return response is not None and response.is_success
 
 
 def _resolve_cascade_id(
@@ -1974,7 +1975,6 @@ async def _stopped_with_parent(bridge_dir: Path, cascade_id: str) -> bool:
         if expires is None or datetime.now(UTC) >= expires:
             break
         await asyncio.sleep(0.05)
-    await asyncio.to_thread(clear_sub_agent_stop, bridge_dir, cascade_id)
     return stop == SUB_AGENT_STOP_CONFIRMED
 
 
@@ -2067,11 +2067,6 @@ async def _process_committed_step(
                 prefixes=state.prefixes,
                 delta_chunks=state.delta_chunks,
             )
-            stopped_with_parent = (
-                interrupted
-                and state.parent_bridge_dir is not None
-                and await _stopped_with_parent(state.parent_bridge_dir, cascade_id)
-            )
             state.turn_active = await _emit_step(
                 step,
                 client=client,
@@ -2082,7 +2077,7 @@ async def _process_committed_step(
                 interrupted=interrupted,
                 standalone_cancel=standalone_cancel,
                 suppress_running=suppress_running,
-                stopped_with_parent=stopped_with_parent,
+                parent_bridge_dir=state.parent_bridge_dir,
             )
         finally:
             if interrupted or cancelled_tool:
@@ -2892,7 +2887,7 @@ async def _emit_step(
     interrupted: bool = False,
     standalone_cancel: bool = False,
     suppress_running: bool = False,
-    stopped_with_parent: bool = False,
+    parent_bridge_dir: Path | None = None,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2910,7 +2905,7 @@ async def _emit_step(
     :param close_on_reply: Whether a text reply can close the turn without a status check.
     :param interrupted: Whether this step ended in a user cancellation.
     :param suppress_running: Whether this turn was already confirmed interrupted.
-    :param stopped_with_parent: Whether the interruption was a Stop of the parent session.
+    :param parent_bridge_dir: In a sub-agent's mirror, where a Stop of its parent notes it.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
@@ -2940,13 +2935,21 @@ async def _emit_step(
         close_status = (
             _STATUS_FAILED if _step_is_error_planner(step) and not interrupted else _STATUS_IDLE
         )
-        await _post_event(
+        stopped_with_parent = (
+            interrupted
+            and parent_bridge_dir is not None
+            and await _stopped_with_parent(parent_bridge_dir, cascade_id)
+        )
+        accepted = await _post_event(
             client,
             session_id,
             _status_event(
                 close_status, cancelled=interrupted, stopped_with_parent=stopped_with_parent
             ),
         )
+        if accepted and parent_bridge_dir is not None:
+            # Until then another reader may have to post this status again.
+            await asyncio.to_thread(clear_sub_agent_stop, parent_bridge_dir, cascade_id)
 
     return turn_active
 

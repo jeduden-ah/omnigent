@@ -6912,10 +6912,7 @@ async def test_a_cancelled_sub_agent_says_whether_its_parent_was_stopped_too(
 ) -> None:
     """A sub-agent may end while the Stop is undecided; its status waits for the outcome."""
     child = "child-aaa"
-    planner = _done_planner("", step_index=9)
-    planner["status"] = "CORTEX_STEP_STATUS_ERROR"
-    planner["error"] = {"userErrorMessage": "The request was cancelled: context canceled"}
-    monkeypatch.setattr(reader, "_is_cancelled_planner_error", lambda step: step is planner)
+    planner = _load("planner_response_cancelled")
     monkeypatch.setattr(reader, "_subagent_turn_step", lambda step, _parent: step)
     monkeypatch.setattr(
         reader, "get_trajectory_steps", lambda _p, _c: [_load("user_input"), planner]
@@ -6965,9 +6962,7 @@ async def test_a_stop_note_is_kept_until_the_status_is_acknowledged(
 ) -> None:
     """The next reader posts the status again and needs the note for it."""
     child = "child-aaa"
-    planner = _done_planner("", step_index=9)
-    planner["status"] = "CORTEX_STEP_STATUS_ERROR"
-    monkeypatch.setattr(reader, "_is_cancelled_planner_error", lambda step: step is planner)
+    planner = _load("planner_response_cancelled")
     monkeypatch.setattr(reader, "_subagent_turn_step", lambda step, _parent: step)
     monkeypatch.setattr(
         reader, "get_trajectory_steps", lambda _p, _c: [_load("user_input"), planner]

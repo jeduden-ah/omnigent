@@ -111,16 +111,15 @@ ExecutionSource: TypeAlias = Literal["interactive", "automation", "unknown"]
 EXECUTION_SOURCES: frozenset[str] = frozenset({"interactive", "automation", "unknown"})
 
 # Secrets only the server uses: the credential store's encryption key, which
-# decrypts every user's stored logins. Unlike the binding token below, not even
+# decrypts every user's stored logins, and the client secrets it connects users'
+# accounts with. Unlike the binding token below, not even
 # the runner may have it, so whoever starts a runner removes it with
 # :func:`strip_server_secrets`. The older prefixes are listed because
 # ``omnigent/__init__`` copies them onto the current name in every process.
 SERVER_SECRET_ENV_VARS: frozenset[str] = frozenset(
-    {
-        "OMNIGENT_CREDENTIAL_ENC_KEY",
-        "OMNIGENTS_CREDENTIAL_ENC_KEY",
-        "OMNIAGENTS_CREDENTIAL_ENC_KEY",
-    }
+    f"{prefix}_{name}"
+    for prefix in ("OMNIGENT", "OMNIGENTS", "OMNIAGENTS")
+    for name in ("CREDENTIAL_ENC_KEY", "FORGEJO_CLIENT_SECRET", "GITHUB_APP_CLIENT_SECRET")
 )
 
 # Env vars that must never reach a child of the runner. The tunnel

@@ -31,7 +31,11 @@ MARKER = "OMNIGENT_TEST_MARKER"
 
 # ``omnigent/__init__`` copies the older prefixes onto OMNIGENT_ in every process, so a
 # child that receives one of these names ends up with the key under its current name.
-KEY_NAMES = [ENC_KEY_ENV_VAR, "OMNIGENTS_CREDENTIAL_ENC_KEY", "OMNIAGENTS_CREDENTIAL_ENC_KEY"]
+KEY_NAMES = [
+    f"{prefix}{secret}"
+    for prefix in ("OMNIGENT_", "OMNIGENTS_", "OMNIAGENTS_")
+    for secret in ("CREDENTIAL_ENC_KEY", "FORGEJO_CLIENT_SECRET", "GITHUB_APP_CLIENT_SECRET")
+]
 
 
 @pytest.fixture(params=KEY_NAMES)

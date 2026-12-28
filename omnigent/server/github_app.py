@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 
 import jwt
 
+from omnigent.runner.identity import server_environment
+
 _logger = logging.getLogger(__name__)
 
 _AUTHORIZE_ENDPOINT = "https://github.com/login/oauth/authorize"
@@ -168,7 +170,7 @@ class GitHubAppConfig:
             rather than silently run without app-level calls.
         """
         client_id = os.environ.get("OMNIGENT_GITHUB_APP_CLIENT_ID", "").strip()
-        client_secret = os.environ.get("OMNIGENT_GITHUB_APP_CLIENT_SECRET", "").strip()
+        client_secret = server_environment().get("OMNIGENT_GITHUB_APP_CLIENT_SECRET", "").strip()
         if not client_id or not client_secret:
             return None
 

@@ -161,7 +161,8 @@ to revoke the key short of changing it. With KMS or Vault, such an attacker can 
 call `Decrypt` while the server's access lasts.
 
 **Only the server needs it.** `SERVER_SECRET_ENV_VARS` in `omnigent/runner/identity.py`
-names the variable. Whoever starts a runner removes it, a host removes it from its own
+names the variable, and beside it the client secrets of the GitHub and Forgejo
+connections, which are handled the same way. Whoever starts a runner removes it, a host removes it from its own
 environment once the local server is running, sandbox launchers do not inject it, and no
 passthrough setting can admit it to an agent. These steps clean the environment that
 children inherit. They do not hide the key from an unsandboxed agent that runs as the

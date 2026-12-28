@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
 
 from omnigent.forgejo_host import is_forgejo_host
+from omnigent.runner.identity import server_environment
 
 _logger = logging.getLogger(__name__)
 
@@ -95,8 +96,9 @@ class ForgejoConfig:
         leaves the connection off.
         """
         names = ("URL", "CLIENT_ID", "CLIENT_SECRET")
+        environment = server_environment()  # the client secret is withheld from os.environ
         values = {
-            f"OMNIGENT_FORGEJO_{name}": os.environ.get(f"OMNIGENT_FORGEJO_{name}", "").strip()
+            f"OMNIGENT_FORGEJO_{name}": environment.get(f"OMNIGENT_FORGEJO_{name}", "").strip()
             for name in names
         }
         if not any(values.values()):

@@ -6,6 +6,9 @@ only Forgejo account is one the test creates.
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -98,9 +101,18 @@ def start_stack(
         yield start
 
 
+def _documented_api_command(forgejo_host: str) -> str:
+    """The shell command the session instructions give for an API request."""
+    from omnigent.server.forgejo_instructions import forgejo_instructions
+
+    commands = re.findall(r"```sh\n(.*?)```", forgejo_instructions(forgejo_host), re.DOTALL)
+    (command,) = [command for command in commands if "credential fill" in command]
+    return command
+
+
 @pytest.mark.timeout(300)
 def test_session_clones_pushes_and_opens_pull_requests(
-    start_stack: Callable[[int], _Stack], tmp_path: Path
+    start_stack: Callable[[int], _Stack], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stack = start_stack(3600)
     remote = f"{stack.forgejo.url}/{USER}/private.git"
@@ -126,6 +138,19 @@ def test_session_clones_pushes_and_opens_pull_requests(
         ("By git", USER),
         ("By API", USER),
     }
+
+    # A session runs the documented command as it stands, with the token out of sight.
+    command = _documented_api_command(stack.forgejo.host)
+    comment = command.replace("PATH", f"{_REPO}/issues/{created.json()['number']}/comments")
+    (clone / "body.json").write_text('{"body": "From a session"}')
+    monkeypatch.setenv("CURL_CA_BUNDLE", str(stack.forgejo.ca))
+    ran = subprocess.run(
+        ["sh", "-c", comment], cwd=clone, capture_output=True, text=True, timeout=60
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert json.loads(ran.stdout)["body"] == "From a session"
+    assert token not in ran.stdout + ran.stderr
+    assert "$(" not in command  # a substitution would put the token in argv
 
     # The user is an administrator. What the token was not asked for stays closed.
     assert stack.forgejo.api("GET", "/admin/users").status_code == 200

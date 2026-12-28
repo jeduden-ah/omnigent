@@ -28,6 +28,7 @@ from tests._helpers.forgejo import (
     configure_forgejo_env,
     serve_forgejo,
 )
+from tests._helpers.polling import poll_until
 
 pytestmark = pytest.mark.usefixtures("restore_process_state")
 
@@ -90,8 +91,7 @@ def test_connect_asks_forgejo_for_a_code_with_pkce_and_limited_scopes(
     assert query["redirect_uri"] == REDIRECT_URI
     assert query["code_challenge_method"] == "S256"
     # Without a scope that Forgejo knows, the token could do everything the user can.
-    assert {"read:user", "write:repository"} <= set(query["scope"].split())
-    assert set(query["scope"].split()) <= {"read:user", "write:repository", "write:issue"}
+    assert query["scope"] == "read:user write:repository write:issue"
 
 
 def test_connecting_reports_the_account_and_disconnecting_forgets_it(
@@ -249,6 +249,22 @@ def test_two_refreshes_at_once_keep_the_connection(
 
     # The stored refresh token must be the newest one, or this and all later ones fail.
     forgejo.refresh_rivals = None
+    known = set(forgejo.issued)
+    assert _vended(server.credential("forgejo")) not in known
+
+
+def test_connecting_again_during_a_refresh_keeps_the_new_sign_in(
+    server: DeployedServer, forgejo: FakeForgejo
+) -> None:
+    forgejo.expires_in = 60
+    _connect(server, forgejo)
+    forgejo.release_refresh_reply = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        refreshing = pool.submit(server.credential, "forgejo")
+        poll_until(lambda: len(forgejo.issued) == 4, timeout_s=10, interval_s=0.02)
+        _connect(server, forgejo)  # ends the refresh token whose reply is still under way
+        forgejo.release_refresh_reply.set()
+        _vended(refreshing.result())
     known = set(forgejo.issued)
     assert _vended(server.credential("forgejo")) not in known
 

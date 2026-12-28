@@ -215,6 +215,23 @@ def test_disconnecting_forgejo_leaves_github_and_personal_helpers(broker: _Broke
     assert (broker.password(forgejo), broker.password(github)) == ("personal", "ghu_owner")
 
 
+def test_starting_again_leaves_the_git_config_as_it_is(broker: _Broker) -> None:
+    broker.start()
+    assert broker.password(f"protocol=https\nhost={_HOST}") == _TOKEN
+    installed = broker.host.gitconfig.read_text()
+    broker.start()  # the GitHub and Forgejo entries must not keep swapping places
+    assert broker.host.gitconfig.read_text() == installed
+
+
+def test_a_new_forgejo_address_replaces_the_old_entry(broker: _Broker) -> None:
+    broker.start()
+    assert broker.password(f"protocol=https\nhost={_HOST}") == _TOKEN
+    broker.forgejo = _forgejo_answer("git.other.test")
+    broker.start()
+    assert broker.password("protocol=https\nhost=git.other.test") == _TOKEN
+    assert _HOST not in broker.host.gitconfig.read_text()
+
+
 def test_uninstall_removes_the_forgejo_helper(broker: _Broker) -> None:
     broker.host.git("config", "--global", "--add", _KEY, _PERSONAL)
     broker.host.git("config", "--global", "user.name", "Me")

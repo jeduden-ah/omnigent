@@ -63,6 +63,8 @@ class FakeForgejo:
     redirects: dict[str, str] = field(default_factory=dict)
     # Holds a refresh until a second one arrives, or for a second when none does.
     refresh_rivals: threading.Barrier | None = None
+    # Holds the reply of a refresh that has taken effect, for a second at most.
+    release_refresh_reply: threading.Event | None = None
     received: list[Received] = field(default_factory=list)
     issued: list[str] = field(default_factory=list)
     _codes: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -112,7 +114,10 @@ class FakeForgejo:
             with self._lock:
                 if form.get("refresh_token") != self._refresh:
                     return 400, {**refused, "error_description": "token was already used"}
-                return self._tokens()
+                renewed = self._tokens()
+            if self.release_refresh_reply is not None:
+                self.release_refresh_reply.wait(timeout=1)
+            return renewed
         with self._lock:
             asked = self._codes.pop(form.get("code", ""), None)
             if asked is None or form.get("redirect_uri") != asked["redirect_uri"]:

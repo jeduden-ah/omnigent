@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from omnigent.host.frames import CAP_FORGEJO_GIT_CREDENTIALS
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
 
 if TYPE_CHECKING:
     from omnigent.connections.forgejo import ForgejoConnectionStore
     from omnigent.entities import Conversation
+    from omnigent.server.host_registry import HostRegistry
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.host_store import HostStore
 
@@ -16,6 +18,10 @@ _INSTRUCTIONS = """\
 ## Pull requests on {host}
 `git` is signed in to https://{host} on this machine, for HTTPS remotes. That server \
 runs Forgejo, so `gh` does not work there.
+
+If git is refused there or asks for a password, the machine may not have the sign-in \
+yet: it can take 30 minutes after the user connected, or until they restart the host. \
+Tell the user, and do not ask them for a password or token.
 
 Open a pull request with git alone. `main` is the target branch and `<topic>` a short \
 name of your choice:
@@ -55,8 +61,10 @@ class ForgejoInstructionsProvider:
         connections: ForgejoConnectionStore,
         host_store: HostStore,
         conversation_store: ConversationStore,
+        host_registry: HostRegistry,
     ) -> None:
         self._host = host
+        self._host_registry = host_registry
         self._connections = connections
         self._host_store = host_store
         self._conversation_store = conversation_store
@@ -71,7 +79,10 @@ class ForgejoInstructionsProvider:
         host = self._host_store.get_host(session.host_id)
         if host is None or host.sandbox_provider is not None or not host.git_credentials_opt_in:
             return None
-        connection = self._connections.get(host.user_id)
-        if connection is None or connection.forgejo_host != self._host:
+        # An older host has no Forgejo helper. One that is not connected here is unknown.
+        live = self._host_registry.get(session.host_id)
+        if live is None or CAP_FORGEJO_GIT_CREDENTIALS not in live.hello.capabilities:
+            return None
+        if self._connections.get(host.user_id) is None:
             return None
         return forgejo_instructions(self._host)

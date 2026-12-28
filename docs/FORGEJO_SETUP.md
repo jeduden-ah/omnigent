@@ -84,4 +84,11 @@ API, add SSH keys or create access tokens.
   revoke it in Forgejo and connect again.
 - Connecting the same Forgejo account from a second Omnigent server that uses the same
   OAuth2 application ends the first connection. Create an application for each server.
+- A Forgejo account belongs to one Omnigent user at a time. A second user who signs in
+  with it is refused, without being told who has it, and the first user stays connected.
 - If you change `OMNIGENT_FORGEJO_URL` to another host, every user connects again.
+- A sign-in ends when the user revokes the application, or when the token was not used
+  for as long as Forgejo's `REFRESH_TOKEN_EXPIRATION_TIME`. The settings page then says
+  so and offers the button again.
+- Sessions are told about Forgejo only on hosts that run a version with the Forgejo
+  helper. Update the hosts as well as the server.

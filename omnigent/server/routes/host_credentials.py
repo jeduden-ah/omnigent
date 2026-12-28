@@ -45,7 +45,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from starlette.requests import HTTPConnection
 
 from omnigent.connections import ConnectionStore
-from omnigent.server.auth import AuthProvider, auth_mode
+from omnigent.server.auth import AuthProvider, verifies_bearer_logins
 from omnigent.server.connections_registry import connection_providers
 from omnigent.server.oidc import RUNNER_TOKEN_CLAIM
 from omnigent.stores.host_store import Host, HostStore
@@ -62,7 +62,7 @@ def _bearer_login(request: Request, auth_provider: AuthProvider | None) -> tuple
     import jwt
 
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-    if auth_provider is None or auth_mode(auth_provider) not in ("oidc", "accounts"):
+    if auth_provider is None or not verifies_bearer_logins(auth_provider):
         return None
     if scheme != "Bearer" or not token:
         return None
@@ -112,6 +112,7 @@ def create_host_credentials_router(
     self_hosted_providers = {
         provider.name for provider in connection_providers() if provider.self_hosted
     }
+    managed_providers = {provider.name for provider in connection_providers() if provider.managed}
 
     router = APIRouter()
 
@@ -169,7 +170,7 @@ def create_host_credentials_router(
         if (
             resolver is None
             or store is None
-            or (self_hosted and provider not in self_hosted_providers)
+            or provider not in (self_hosted_providers if self_hosted else managed_providers)
         ):
             raise HTTPException(status_code=404, detail="unknown credential provider")
         try:

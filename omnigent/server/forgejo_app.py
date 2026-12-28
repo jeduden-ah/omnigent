@@ -28,6 +28,10 @@ class ForgejoAppError(Exception):
     """Raised when a Forgejo OAuth2 or API interaction fails."""
 
 
+class ForgejoSignInEndedError(ForgejoAppError):
+    """Forgejo refused a refresh token for good: it was used, has expired or was revoked."""
+
+
 @dataclass(frozen=True)
 class ForgejoTokenSet:
     """Result of a code exchange or refresh.

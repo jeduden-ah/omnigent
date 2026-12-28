@@ -110,6 +110,8 @@ class FakeForgejo:
     def _token(self, form: dict[str, str]) -> tuple[int, dict[str, object]]:
         refused = {"error": "unauthorized_client"}
         if {key: form.get(key) for key in APPLICATION} != APPLICATION:
+            if form.get("grant_type") == "refresh_token":
+                refused = {"error": "invalid_client"}
             return 400, {**refused, "error_description": "invalid client secret"}
         if form.get("grant_type") == "refresh_token":
             if self.refresh_refusal is not None:

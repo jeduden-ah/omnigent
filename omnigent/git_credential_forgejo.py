@@ -66,7 +66,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     request = read_git_request()
-    if request.get("protocol") != "https" or request.get("host") != args.git_host:
+    # git passes the host as the remote spells it; the entry's name has no default port.
+    asked = request.get("host", "").lower().removesuffix(":443")
+    if request.get("protocol") != "https" or asked != args.git_host:
         return 0  # decline before asking the server; git tries the next helper
 
     # The owner's login is in the host's data directory, not the session's.

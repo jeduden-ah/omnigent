@@ -37,6 +37,8 @@ class ConnectionProvider:
     :param self_hosted: Whether an opted-in self-hosted host may fetch the
         credential with its owner's login. Its ``store.get(user_id)`` must return
         ``None`` only for an owner who has not linked the provider.
+    :param managed: Whether a managed sandbox may fetch the credential with its
+        launch token.
     """
 
     name: str
@@ -45,6 +47,7 @@ class ConnectionProvider:
     credential_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
     owner_identity_resolver: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
     self_hosted: bool = False
+    managed: bool = True
 
 
 def connection_providers() -> list[ConnectionProvider]:
@@ -86,6 +89,7 @@ def connection_providers() -> list[ConnectionProvider]:
             router_factory=create_connections_forgejo_router,
             credential_resolver=resolve_forgejo_credential,
             self_hosted=True,
+            managed=False,
         ),
         ConnectionProvider(
             name="databricks",

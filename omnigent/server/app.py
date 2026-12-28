@@ -132,6 +132,7 @@ from omnigent.server.auth import (
     auth_mode,
     authentication_requires_identity,
     env_var_is_truthy,
+    verifies_bearer_logins,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -3769,7 +3770,7 @@ def create_app(
         unregister_fork_environment_instructions = register_session_instructions_provider(
             ForkEnvironmentInstructionsProvider(conversation_store)
         )
-        # Registered only with a Forgejo client; it reads at most a few rows by key.
+        # Only where the broker can serve a host's Forgejo helper; reads a few rows by key.
         unregister_forgejo_instructions = (
             register_session_instructions_provider(
                 ForgejoInstructionsProvider(
@@ -3777,9 +3778,12 @@ def create_app(
                     app.state.forgejo_store,
                     host_store,
                     conversation_store,
+                    host_registry,
                 )
             )
-            if app.state.forgejo_store is not None and host_store is not None
+            if app.state.forgejo_store is not None
+            and host_store is not None
+            and verifies_bearer_logins(auth_provider)
             else None
         )
         # Gated per project inside the provider; it reads nothing with the flag off.

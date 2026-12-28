@@ -13,7 +13,8 @@ import hashlib
 import hmac
 import logging
 import secrets
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
 
 from fastapi import APIRouter, Request
 from httpx import HTTPError
@@ -21,7 +22,12 @@ from httpx import HTTPError
 from omnigent.connections.forgejo import ForgejoConnectionStore
 from omnigent.server.auth import AuthProvider
 from omnigent.server.databricks_app import derive_pkce
-from omnigent.server.forgejo_app import ForgejoAppError, ForgejoConfig, authorize_url
+from omnigent.server.forgejo_app import (
+    ForgejoAppError,
+    ForgejoConfig,
+    ForgejoTokenSet,
+    authorize_url,
+)
 from omnigent.server.forgejo_app_client import ForgejoAppClient
 from omnigent.server.routes.connections_base import (
     ConnectionError,
@@ -33,6 +39,27 @@ _logger = logging.getLogger(__name__)
 
 # Keeps the state key apart from every other use of the client secret.
 _STATE_KEY_INFO = b"omnigent.connections.forgejo.oauth-state.v1"
+
+_ATTEMPTS = 3
+_RETRY_DELAY_S = 0.3
+
+_T = TypeVar("_T")
+
+
+async def _persistently(step: str, attempt: Callable[[], Awaitable[_T]]) -> _T:
+    """Run *attempt* until it succeeds, a few times at most.
+
+    :raises ConnectionError: When the last attempt fails too. The error names its type
+        only, because a database error quotes the values it was given.
+    """
+    for remaining in reversed(range(_ATTEMPTS)):
+        try:
+            return await attempt()
+        except Exception as exc:  # whatever the store or the network raises
+            if not remaining:
+                raise ConnectionError(f"{step} failed: {type(exc).__name__}") from exc
+        await asyncio.sleep(_RETRY_DELAY_S)
+    raise AssertionError("unreachable")
 
 
 class ForgejoConnectionHooks:
@@ -80,18 +107,54 @@ class ForgejoConnectionHooks:
         async with self.api.user_lock(user_id):
             try:
                 tokens = await self.api.exchange_code(code, code_verifier=verifier)
-                login, forgejo_user_id = await self.api.fetch_user(tokens.access_token)
             except (ForgejoAppError, HTTPError, ValueError) as exc:
                 raise ConnectionError(str(exc)) from exc
-            await asyncio.to_thread(
-                self.store.upsert,
-                user_id,
-                forgejo_host=self.config.host,
-                forgejo_login=login,
-                forgejo_user_id=forgejo_user_id,
-                tokens=tokens,
+            # The exchange ended the account's earlier refresh token, so a short fault
+            # from here on must not cost the user a connection that worked.
+            login, forgejo_user_id = await _persistently(
+                "account lookup", lambda: self.api.fetch_user(tokens.access_token)
+            )
+            if await _persistently(
+                "account check",
+                lambda: asyncio.to_thread(self._give_to_holder, user_id, forgejo_user_id, tokens),
+            ):
+                raise ConnectionError(
+                    "another user has this Forgejo account", status="account-in-use"
+                )
+            await _persistently(
+                "store",
+                lambda: asyncio.to_thread(
+                    self.store.upsert,
+                    user_id,
+                    forgejo_host=self.config.host,
+                    forgejo_login=login,
+                    forgejo_user_id=forgejo_user_id,
+                    tokens=tokens,
+                ),
             )
         _logger.info("Forgejo account %s connected for %s", login, user_id)
+
+    def _give_to_holder(self, user_id: str, forgejo_user_id: int, tokens: ForgejoTokenSet) -> bool:
+        """Whether another user holds this account; if so, hand them the new tokens.
+
+        Forgejo names the account only after the exchange, which has ended the holder's
+        refresh token by then. The new tokens are for the same account and application.
+        """
+        holder = next(
+            (
+                each.user_id
+                for each in self.store.list_all()
+                if each.forgejo_user_id == forgejo_user_id and each.user_id != user_id
+            ),
+            None,
+        )
+        if holder is None:
+            return False
+        for _ in range(_ATTEMPTS):  # a refresh of theirs may be storing older tokens
+            connection = self.store.get(holder, with_tokens=True)
+            if connection is None or self.store.replace_tokens(connection, tokens):
+                break
+        return True
 
 
 def create_connections_forgejo_router(
@@ -103,5 +166,7 @@ def create_connections_forgejo_router(
 ) -> APIRouter:
     """Build the Forgejo adapter over the shared ``/connections/{provider}/*`` flow."""
     return create_connection_router(
-        ForgejoConnectionHooks(config, store, client), auth_provider=auth_provider
+        ForgejoConnectionHooks(config, store, client),
+        auth_provider=auth_provider,
+        extra_status=lambda user_id: {"needs_sign_in": store.needs_sign_in(user_id)},
     )

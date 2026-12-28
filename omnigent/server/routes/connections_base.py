@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urlencode
@@ -42,7 +43,14 @@ _DEFAULT_RETURN_TO = "/settings"
 
 class ConnectionError(Exception):
     """A provider hook failed in a way that should land on the graceful
-    ``?<provider>=error`` redirect rather than surface a raw 500."""
+    ``?<provider>=<status>`` redirect rather than surface a raw 500.
+
+    :param status: The marker the web app shows a message for.
+    """
+
+    def __init__(self, message: str, *, status: str = "error") -> None:
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass
@@ -109,6 +117,7 @@ def create_connection_router(
     *,
     auth_provider: AuthProvider | None = None,
     extra_routes: Any = None,
+    extra_status: Callable[[str], dict[str, Any]] | None = None,
 ) -> APIRouter:
     """Build the shared ``/connections/{provider}/*`` router for *hooks*.
 
@@ -116,6 +125,8 @@ def create_connection_router(
     :param auth_provider: Identity resolution, or ``None`` (single-user/local).
     :param extra_routes: Optional ``(router) -> None`` to mount provider-only
         endpoints (e.g. GitHub's repo/branch listing) on the same router.
+    :param extra_status: Optional ``(user_id) -> fields`` with more ``status`` fields,
+        for what the connection alone does not tell. Runs in a worker thread.
     :returns: A FastAPI router with status / connect / callback / disconnect.
     """
     provider = hooks.provider
@@ -135,11 +146,13 @@ def create_connection_router(
         """Return the caller's connection status. Never surfaces tokens."""
         user_id = _current_user(request)
         connection = await asyncio.to_thread(store.get, user_id)
+        more = await asyncio.to_thread(extra_status, user_id) if extra_status is not None else {}
         return {
             "enabled": True,
             "connected": connection is not None,
             "connected_at": connection.created_at if connection is not None else None,
             **hooks.status_fields(connection),
+            **more,
         }
 
     @router.get(f"/connections/{provider}/connect")
@@ -175,7 +188,8 @@ def create_connection_router(
 
         The signed state is rebound to the authenticated caller so a callback
         can't be replayed or cross-bound to another user. Redirects back to the
-        state's ``return_to`` with a ``?<provider>=connected|error`` marker.
+        state's ``return_to`` with a ``?<provider>=connected`` marker, or the
+        status of the failure, ``error`` by default.
         """
         user_id = _current_user(request)
         # Failure fallbacks have no valid state carrying the client's return_to,
@@ -202,7 +216,7 @@ def create_connection_router(
             await hooks.complete(user_id, code, claims)
         except ConnectionError as exc:
             _logger.warning("%s connect failed for %s: %s", provider, user_id, exc)
-            return redirect_with_status(provider, return_to, "error")
+            return redirect_with_status(provider, return_to, exc.status)
         return redirect_with_status(provider, return_to, "connected")
 
     @router.post(f"/connections/{provider}/disconnect")

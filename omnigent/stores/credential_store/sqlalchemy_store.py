@@ -16,7 +16,7 @@ import json
 import logging
 from typing import Any, cast
 
-from sqlalchemy import Row, delete, select
+from sqlalchemy import Row, delete, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -244,6 +244,57 @@ class CredentialStore:
                 provider,
             )
         return updated
+
+    def replace_secret(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        expected: dict[str, Any],
+        secret: dict[str, Any] | None = None,
+        metadata: dict[str, Any],
+        account_id: str = "",
+    ) -> bool:
+        """Compare and swap: write only while the stored secret is still *expected*.
+
+        For secrets that work once, where another server may have replaced the row since
+        it was read. The cipher runs outside the transaction, as it may call a key service.
+
+        :param secret: The new secret, or ``None`` to change only the metadata.
+        :returns: ``False`` when the row is gone or holds another secret; nothing changed.
+        """
+        workspace_id = current_workspace_id()
+        context = _enc_context(workspace_id, user_id, provider, account_id)
+        this_row = (
+            SqlConnection.workspace_id == workspace_id,
+            SqlConnection.user_id == user_id,
+            SqlConnection.provider == provider,
+            SqlConnection.account_id == account_id,
+        )
+        with self._session("replace_secret_read") as session:
+            observed = session.scalar(select(SqlConnection.secret_enc).where(*this_row))
+        if observed is None:
+            return False
+        if _safe_json_obj(self._cipher.decrypt(observed, context=context)) != expected:
+            return False
+        values: dict[str, Any] = {
+            "metadata_json": json.dumps(metadata),
+            "updated_at": now_epoch(),
+        }
+        if secret is not None:
+            secret_enc = self._cipher.encrypt(json.dumps(secret), context=context)
+            _check_encrypted_size(secret_enc, self._engine.dialect.name)
+            values["secret_enc"] = secret_enc
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            statement = update(SqlConnection).where(
+                *this_row, SqlConnection.secret_enc == observed
+            )
+            result = cast(CursorResult[tuple[object]], session.execute(statement.values(**values)))
+            return result.rowcount > 0
+
+        return run_write_transaction(self._session_immediate, "replace_secret", write)
 
     def get(
         self,

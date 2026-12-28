@@ -139,6 +139,8 @@ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
 # (``host.import_local``), and counts them as skipped on its done frame:
 CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
+# The host installs a git credential helper for its owner's Forgejo when it opted in:
+CAP_FORGEJO_GIT_CREDENTIALS = "forgejo_git_credentials"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -171,6 +173,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
     CAP_IMPORT_SKIP_KNOWN,
+    CAP_FORGEJO_GIT_CREDENTIALS,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":

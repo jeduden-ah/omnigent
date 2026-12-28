@@ -24,6 +24,7 @@ class ForgejoConnection:
     :param token_expires_at: Unix epoch seconds the access token expires at, or ``None``.
     :param created_at: Unix epoch seconds the connection was first made.
     :param updated_at: Unix epoch seconds of the last token refresh or reconnect.
+    :param needs_sign_in: Whether Forgejo refused the refresh token for good.
     """
 
     user_id: str
@@ -35,3 +36,4 @@ class ForgejoConnection:
     token_expires_at: int | None
     created_at: int
     updated_at: int
+    needs_sign_in: bool = False

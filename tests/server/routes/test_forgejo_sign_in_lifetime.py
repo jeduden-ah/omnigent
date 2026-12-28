@@ -12,6 +12,7 @@ import pytest
 
 from omnigent.db.utils import now_epoch
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+from omnigent.server.forgejo_app import ForgejoTokenSet
 from omnigent.stores.host_store import HostStore
 from tests._helpers.credential_key import (
     restore_process_state,  # noqa: F401 — registers the fixture
@@ -147,6 +148,7 @@ def test_other_refresh_failures_keep_the_connection(
     assert _status(server) == (True, False)
     forgejo.refresh_refusal = None
     forgejo.redirects.clear()
+    forgejo.expires_in = 60
     _assert_still_refreshes(server, forgejo)
 
 
@@ -251,3 +253,23 @@ def test_reconnect_that_fails_for_good_says_so(
     # The new sign-in ended the old one, so the next use offers the button again.
     assert server.credential("forgejo").json() == {"connected": False}
     assert _status(server) == (False, True)
+
+
+def test_tokens_stored_late_undo_a_mark_but_never_replace_newer_ones(
+    server: DeployedServer, forgejo: FakeForgejo
+) -> None:
+    """The server that did renew the tokens can be slower than one that was refused."""
+    fixtures._connect(server, forgejo)
+    store = server.app.state.forgejo_store
+    seen = store.get(OWNER, with_tokens=True)
+    assert store.end_sign_in(seen)
+    assert _status(server) == (False, True)
+    assert store.replace_tokens(seen, ForgejoTokenSet("fj-new", "fj-new-refresh", None))
+    assert _status(server) == (True, False)
+
+    assert not store.end_sign_in(seen)
+    assert not store.replace_tokens(seen, ForgejoTokenSet("fj-old", "fj-old-refresh", None))
+    assert store.get(OWNER, with_tokens=True).access_token == "fj-new"
+    store.delete(OWNER)
+    assert not store.replace_tokens(seen, ForgejoTokenSet("fj-old", "fj-old-refresh", None))
+    assert _status(server) == (False, False)

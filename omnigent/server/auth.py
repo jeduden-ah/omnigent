@@ -910,6 +910,11 @@ def auth_mode(provider: AuthProvider | None) -> str:
     return "custom"
 
 
+def verifies_bearer_logins(provider: AuthProvider | None) -> bool:
+    """Whether the server issues logins itself, so it can check one sent as a bearer."""
+    return auth_mode(provider) in ("oidc", "accounts")
+
+
 def canonical_grantee_id(provider: AuthProvider | None, user_id: str) -> str:
     """Return the ID a typed grantee signs in as, so a share reaches them.
 

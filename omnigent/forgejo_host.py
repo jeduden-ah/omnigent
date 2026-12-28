@@ -18,5 +18,5 @@ def is_forgejo_host(value: object) -> TypeGuard[str]:
     if match is None:
         return False
     port = match["port"]
-    # git leaves out the default port, so an entry that names it would never match.
+    # The default port means the same without it, and one spelling is easier to compare.
     return port is None or (int(port) <= 65535 and port != "443")

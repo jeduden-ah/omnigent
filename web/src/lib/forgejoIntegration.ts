@@ -19,6 +19,8 @@ export interface ForgejoConnectionStatus {
   host: string;
   /** Connected Forgejo login, or null when not connected. */
   login: string | null;
+  /** Whether the user was connected and Forgejo has ended the sign-in. */
+  needs_sign_in: boolean;
   /** Unix epoch seconds the account was connected, or null. */
   connected_at: number | null;
 }

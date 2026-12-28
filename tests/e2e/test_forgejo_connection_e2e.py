@@ -1,0 +1,149 @@
+"""Connect a real Forgejo, then clone, push and open pull requests from a self-hosted host.
+
+Needs Docker. Forgejo, the Omnigent server and git all run on this machine, and the
+only Forgejo account is one the test creates.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from tests import test_git_credential_github as github_fixtures
+from tests import test_self_hosted_git_credentials as self_hosted_fixtures
+from tests._helpers.credential_key import (
+    restore_process_state,  # noqa: F401 — registers the fixture
+)
+from tests._helpers.deployed_server import SELF_HOSTED_ID, DeployedServer, deployed_server
+from tests._helpers.forgejo import REDIRECT_URI, configure_forgejo_env
+from tests.e2e._real_forgejo import USER, RealForgejo, docker_works, run_forgejo
+
+pytestmark = [
+    pytest.mark.skipif(not docker_works(), reason="needs a running Docker daemon"),
+    pytest.mark.usefixtures("restore_process_state"),
+]
+
+self_hosted_host = github_fixtures.self_hosted_host
+opted_in_host = self_hosted_fixtures.opted_in_host
+
+_REPO = f"/repos/{USER}/private"
+
+
+@dataclass
+class _Stack:
+    forgejo: RealForgejo
+    server: DeployedServer
+    host: github_fixtures._SelfHostedHost
+
+    def connect(self) -> None:
+        """Click Connect, approve in Forgejo, and return through the callback."""
+        start = self.server.get("/v1/connections/forgejo/connect")
+        assert start.status_code == 302, f"connect answered {start.status_code}"
+        done = self.server.get(self.forgejo.approve(start.headers["location"]))
+        assert done.headers["location"].endswith("?forgejo=connected")
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        done = self.host.git(*args, cwd=cwd)
+        assert done.returncode == 0, done.stderr
+        return done.stdout + done.stderr
+
+    def session_token(self) -> str:
+        """The token a session gets by asking git, as it would for an API call."""
+        request = f"protocol=https\nhost={self.forgejo.host}\n\n"
+        filled = self.host.git("credential", "fill", stdin=request).stdout.splitlines()
+        return dict(line.split("=", 1) for line in filled)["password"]
+
+
+@pytest.fixture
+def start_stack(
+    opted_in_host: github_fixtures._SelfHostedHost,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_uri: str,
+) -> Iterator[Callable[[int], _Stack]]:
+    """Start everything, for a given lifetime of Forgejo's access tokens."""
+    with ExitStack() as running:
+
+        def start(token_lifetime_s: int) -> _Stack:
+            directory = tmp_path / "forgejo"
+            forgejo = running.enter_context(
+                run_forgejo(directory, token_lifetime_s=token_lifetime_s)
+            )
+            for name in ("SSL_CERT_FILE", "GIT_SSL_CAINFO"):
+                monkeypatch.setenv(name, str(forgejo.ca))
+            monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+            application = {
+                "name": "Omnigent",
+                "redirect_uris": [REDIRECT_URI],
+                "confidential_client": True,
+            }
+            created = forgejo.api("POST", "/user/applications/oauth2", json=application)
+            configure_forgejo_env(monkeypatch, forgejo.url, created.json())
+            repository = {"name": "private", "private": True, "auto_init": True}
+            repository["default_branch"] = "main"
+            assert forgejo.api("POST", "/user/repos", json=repository).status_code == 201
+            server = running.enter_context(
+                deployed_server(monkeypatch, tmp_path / "server", db_uri)
+            )
+            assert github_fixtures._SELF_HOSTED_ID == SELF_HOSTED_ID
+            opted_in_host.url = server.url
+            opted_in_host.sign_in(server.login())
+            return _Stack(forgejo, server, opted_in_host)
+
+        yield start
+
+
+@pytest.mark.timeout(300)
+def test_session_clones_pushes_and_opens_pull_requests(
+    start_stack: Callable[[int], _Stack], tmp_path: Path
+) -> None:
+    stack = start_stack(3600)
+    remote = f"{stack.forgejo.url}/{USER}/private.git"
+    assert stack.host.git("ls-remote", remote).returncode != 0  # the repository is private
+    stack.connect()
+    stack.host.start()
+
+    clone = tmp_path / "clone"
+    stack.git("clone", remote, str(clone))
+    stack.git("commit", "--allow-empty", "-m", "From a session", cwd=clone)
+    stack.git("push", "origin", "HEAD:refs/heads/topic", cwd=clone)
+    assert stack.forgejo.api("GET", f"{_REPO}/branches/topic").status_code == 200
+
+    # git alone opens a pull request on Forgejo, so no session needs to see the token.
+    stack.git("push", "origin", "HEAD:refs/for/main/agit", "-o", "title=By git", cwd=clone)
+    # The API needs it, and git's own credential command hands it out.
+    token = stack.session_token()
+    by_api = {"head": "topic", "base": "main", "title": "By API"}
+    created = stack.forgejo.api("POST", f"{_REPO}/pulls", token, json=by_api)
+    assert created.status_code == 201, created.text
+    pulls = stack.forgejo.api("GET", f"{_REPO}/pulls").json()
+    assert {(pull["title"], pull["user"]["login"]) for pull in pulls} == {
+        ("By git", USER),
+        ("By API", USER),
+    }
+
+    # The user is an administrator. What the token was not asked for stays closed.
+    assert stack.forgejo.api("GET", "/admin/users").status_code == 200
+    assert stack.forgejo.api("GET", "/admin/users", token).status_code == 403
+    key = {"title": "x", "key": "x"}
+    assert stack.forgejo.api("POST", "/user/keys", token, json=key).status_code == 403
+
+
+@pytest.mark.timeout(300)
+def test_refreshes_at_once_and_a_new_sign_in_keep_the_connection(
+    start_stack: Callable[[int], _Stack],
+) -> None:
+    stack = start_stack(60)  # short enough that every request refreshes the token
+    stack.connect()
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(lambda _: stack.server.credential("forgejo"), range(4)))
+    stack.connect()  # ends all earlier refresh tokens
+    answers += [stack.server.credential("forgejo") for _ in range(2)]
+    assert [answer.status_code for answer in answers] == [200] * 6
+    for answer in answers:
+        assert stack.forgejo.api("GET", _REPO, answer.json()["token"]).status_code == 200

@@ -2524,6 +2524,97 @@ describe("SettingsPage", () => {
     ).toContain("Databricks status is unavailable.");
   });
 
+  describe("Forgejo connection", () => {
+    const forgejoHost = "git.example.com";
+    let connected: boolean;
+
+    beforeEach(() => {
+      connected = false;
+      mocks.enabledConnections = ["github", "forgejo"];
+      mocks.authenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url === "/v1/connections/forgejo/disconnect" && init?.method === "POST") {
+          connected = false;
+          return Response.json({ disconnected: true });
+        }
+        if (url !== "/v1/connections/forgejo/status") return new Response(null, { status: 404 });
+        const login = connected ? "alice-on-forgejo" : null;
+        return Response.json({
+          enabled: true,
+          connected,
+          connected_at: null,
+          host: forgejoHost,
+          login,
+        });
+      });
+    });
+
+    it("shows the button only when the server has a Forgejo client", async () => {
+      mocks.enabledConnections = ["github"];
+      renderPage("/settings/integrations");
+      expect(await screen.findByTestId("github-connect")).toBeInTheDocument();
+      expect(document.querySelector('[data-settings-item="forgejo-connection"]')).toBeNull();
+      expect(mocks.authenticatedFetch).not.toHaveBeenCalled();
+      cleanup();
+
+      mocks.enabledConnections = ["github", "forgejo"];
+      renderPage("/settings/integrations");
+      expect(await screen.findByRole("button", { name: `Connect ${forgejoHost}` })).toBeEnabled();
+      expect(screen.getByTestId("github-connect")).toBeInTheDocument();
+      expect(document.querySelector('[data-settings-item="forgejo-connection"]')).not.toBeNull();
+    });
+
+    it("starts the sign-in on the server and comes back to this page", async () => {
+      renderPage("/settings/integrations");
+      const button = await screen.findByRole("button", { name: `Connect ${forgejoHost}` });
+      const original = window.location;
+      const visited = { pathname: "/settings/integrations", search: "", href: "" };
+      Object.defineProperty(window, "location", { configurable: true, value: visited });
+      try {
+        fireEvent.click(button);
+      } finally {
+        Object.defineProperty(window, "location", { configurable: true, value: original });
+      }
+      const target = new URL(visited.href, "https://omnigent.example.com");
+      expect(target.pathname).toBe("/v1/connections/forgejo/connect");
+      expect(target.searchParams.get("return_to")).toMatch(/^\/settings\/integrations/);
+    });
+
+    it("names the connected account and offers the button again after disconnecting", async () => {
+      connected = true;
+      renderPage("/settings/integrations");
+      const row = await waitFor(() => {
+        const item = document.querySelector<HTMLElement>(
+          '[data-settings-item="forgejo-connection"]',
+        );
+        expect(item).toHaveTextContent("alice-on-forgejo");
+        return item!;
+      });
+      expect(row).toHaveTextContent(forgejoHost);
+      expect(screen.queryByRole("button", { name: `Connect ${forgejoHost}` })).toBeNull();
+      fireEvent.click(within(row).getByRole("button", { name: "Disconnect" }));
+      expect(await screen.findByRole("button", { name: `Connect ${forgejoHost}` })).toBeEnabled();
+      expect(row).not.toHaveTextContent("alice-on-forgejo");
+    });
+
+    it.each([
+      ["connected", "status"],
+      ["error", "alert"],
+    ])("reports a sign-in that ended with %s", async (outcome, role) => {
+      window.history.replaceState({}, "", `/settings/integrations?forgejo=${outcome}`);
+      try {
+        renderPage("/settings/integrations");
+        await waitFor(() =>
+          expect(
+            screen.queryAllByRole(role).some((notice) => notice.textContent?.includes(forgejoHost)),
+          ).toBe(true),
+        );
+        expect(window.location.search).toBe("");
+      } finally {
+        window.history.replaceState({}, "", "/");
+      }
+    });
+  });
+
   it("stays on Archived when unarchiving fails", async () => {
     mocks.archiveFails = true;
     mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];

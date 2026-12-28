@@ -58,6 +58,23 @@ def configure_databricks_connect_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OMNIGENT_DATABRICKS_REDIRECT_URI", "https://omnigent.example.com/dbx")
 
 
+def configure_oidc_env(monkeypatch: pytest.MonkeyPatch, cookie_key: bytes) -> None:
+    """Configure sign-in through an identity provider that is never contacted."""
+    idp = "https://idp.example.com"
+    for name, value in {
+        "OMNIGENT_AUTH_PROVIDER": "oidc",
+        "OMNIGENT_OIDC_ISSUER": idp,
+        "OMNIGENT_OIDC_CLIENT_ID": "cid",
+        "OMNIGENT_OIDC_TOKEN_ENDPOINT_AUTH_METHOD": "none",
+        "OMNIGENT_OIDC_REDIRECT_URI": "https://omnigent.example.com/auth/callback",
+        "OMNIGENT_OIDC_COOKIE_SECRET": cookie_key.hex(),
+        "OMNIGENT_OIDC_AUTHORIZATION_ENDPOINT": f"{idp}/authorize",
+        "OMNIGENT_OIDC_TOKEN_ENDPOINT": f"{idp}/token",
+        "OMNIGENT_OIDC_JWKS_URI": f"{idp}/jwks",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+
 def key_fragments_in(text: str, key: str, *, size: int = 5) -> list[str]:
     """Return every *size*-character run of *key* that *text* contains."""
     runs = (key[start : start + size] for start in range(max(1, len(key) - size + 1)))

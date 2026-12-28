@@ -146,16 +146,16 @@ async def test_session_that_gets_no_token_is_told_nothing(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("capabilities", [[], None], ids=["older-host", "not-connected-here"])
-async def test_session_on_a_host_that_may_lack_the_helper_is_told_nothing(
-    server: DeployedServer,
-    forgejo: FakeForgejo,
-    monkeypatch: pytest.MonkeyPatch,
-    capabilities: list[str] | None,
+@pytest.mark.parametrize("live", ["older-version", "none"])
+async def test_only_a_live_host_that_says_it_has_no_helper_is_told_nothing(
+    server: DeployedServer, forgejo: FakeForgejo, monkeypatch: pytest.MonkeyPatch, live: str
 ) -> None:
+    """Without a live connection, the host may be reconnecting or on another replica."""
     _connect(server, forgejo)
     session = _session(host_id=SELF_HOSTED_ID)
-    assert await _told(server, session, monkeypatch, host_capabilities=capabilities) == ""
+    capabilities = [] if live == "older-version" else None
+    text = await _told(server, session, monkeypatch, host_capabilities=capabilities)
+    assert (forgejo.host in text) == (live == "none")
     assert forgejo.host in await _told(server, session, monkeypatch)
 
 

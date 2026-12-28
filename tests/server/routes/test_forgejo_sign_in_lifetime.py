@@ -6,6 +6,7 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ import pytest
 from omnigent.db.utils import now_epoch
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
 from omnigent.server.forgejo_app import ForgejoTokenSet
+from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.credential_key import (
     restore_process_state,  # noqa: F401 — registers the fixture
@@ -28,7 +30,6 @@ forgejo = fixtures.forgejo
 server = fixtures.server
 
 _USER_API = "/api/v1/user"
-_IN_USE = "/settings/integrations?forgejo=account-in-use"
 _ENDED = {"error": "unauthorized_client", "error_description": "token was already used"}
 
 
@@ -122,7 +123,8 @@ def test_refused_refresh_token_asks_for_a_new_sign_in(
     forgejo.refresh_refusal = refusal
     answers = [server.credential("forgejo") for _ in range(2)]
     assert [(a.status_code, a.json()) for a in answers] == [(200, {"connected": False})] * 2
-    assert len(forgejo.sent_to(fixtures._TOKEN)) == 2  # the second answer needed no request
+    # The sign-in, a refusal and its confirmation. The second answer needed no request.
+    assert len(forgejo.sent_to(fixtures._TOKEN)) == 3
     assert _status(server) == (False, True)
 
     forgejo.refresh_refusal = None
@@ -182,34 +184,65 @@ def test_late_refresh_of_one_server_keeps_a_new_sign_in_on_another(
     _assert_still_refreshes(server, forgejo)
 
 
-def test_an_account_belongs_to_one_user_at_a_time(
+def test_newest_sign_in_to_an_account_wins_without_touching_another_user(
     server: DeployedServer, forgejo: FakeForgejo
 ) -> None:
-    forgejo.expires_in = 60
+    store = server.app.state.forgejo_store
+    forgejo.expires_in = -60
     fixtures._connect(server, forgejo)
-    assert _try_to_connect(server, forgejo, OTHER_USER) == _IN_USE
-    refused = server.get(fixtures._STATUS, OTHER_USER)
-    assert refused.json()["connected"] is False
-    assert OWNER not in refused.text
-    # The refused sign-in ended the owner's refresh token, which must not hurt the owner.
+    before = store.get(OWNER, with_tokens=True)
+    forgejo.expires_in = 60
+    fixtures._connect(server, forgejo, OTHER_USER)
+    assert store.get(OWNER, with_tokens=True) == before
+    newest = store.get(OTHER_USER, with_tokens=True)
+    assert [newest.access_token, newest.refresh_token] == forgejo.issued[-2:]
+
+    # That sign-in used up the owner's refresh token, which only the owner notices.
+    assert server.credential("forgejo").json() == {"connected": False}
+    assert _status(server) == (False, True)
+    assert _status(server, OTHER_USER) == (True, False)
+    assert store.get(OTHER_USER, with_tokens=True) == newest
+
+
+@pytest.mark.parametrize("second", ["works", "fails"])
+def test_refusal_that_is_not_confirmed_keeps_the_connection(
+    server: DeployedServer, forgejo: FakeForgejo, second: str
+) -> None:
+    """Forgejo also says ``invalid_grant`` when its database fails."""
+    forgejo.expires_in = -60
+    fixtures._connect(server, forgejo)
+    forgejo.expires_in = 60
+    forgejo.refresh_faults = [(400, {"error": "invalid_grant"})]
+    if second == "fails":
+        forgejo.refresh_faults.append((502, {}))
+        assert server.credential("forgejo").status_code == 503
     _assert_still_refreshes(server, forgejo)
     assert _status(server) == (True, False)
 
-    server.request("POST", "/v1/connections/forgejo/disconnect")
-    fixtures._connect(server, forgejo, OTHER_USER)
 
-
-def test_an_ended_sign_in_does_not_reserve_its_account(
-    server: DeployedServer, forgejo: FakeForgejo
+@pytest.mark.parametrize("reason", ["ended", "earlier-forgejo"])
+def test_login_that_no_longer_works_can_be_removed(
+    server: DeployedServer,
+    forgejo: FakeForgejo,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_uri: str,
+    reason: str,
 ) -> None:
-    forgejo.expires_in = -60
     fixtures._connect(server, forgejo)
-    forgejo.refresh_refusal = _ENDED
-    server.credential("forgejo")
-    forgejo.refresh_refusal = None
-    fixtures._connect(server, forgejo, OTHER_USER)
-    assert _status(server, OTHER_USER) == (True, False)
-    assert _status(server) == (False, True)
+    if reason == "ended":
+        store = server.app.state.forgejo_store
+        store.end_sign_in(store.get(OWNER, with_tokens=True))
+    else:
+        configure_forgejo_env(monkeypatch, "https://git.example.com")
+    with deployed_server(monkeypatch, tmp_path / "later", db_uri) as later:
+        assert _status(later) == (False, True)
+        assert _status(later, OTHER_USER) == (False, False)
+        removed = later.request("POST", "/v1/connections/forgejo/disconnect")
+        assert removed.json() == {"disconnected": True}
+        assert _status(later) == (False, False)
+    rows = CredentialStore(db_uri, Mock()).list_all(provider="forgejo")
+    assert rows == []
 
 
 @pytest.mark.parametrize("step", ["user-api", "store"])

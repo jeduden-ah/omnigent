@@ -971,6 +971,20 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     },
   }),
   integrationScenario({
+    scenario: "saved login no longer works",
+    github: null,
+    forgejo: {
+      enabled: true,
+      connected: false,
+      host: "git.example.com",
+      login: null,
+      needs_sign_in: true,
+    },
+    databricks: null,
+    ready: ["Your saved Forgejo login no longer works."],
+    states: { "forgejo-connection": ["login no longer works"] },
+  }),
+  integrationScenario({
     scenario: "status unavailable",
     github: null,
     forgejo: null,

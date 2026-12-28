@@ -22,7 +22,7 @@ import pytest
 
 from omnigent.onboarding.sandboxes.base import without_server_secrets
 from omnigent.onboarding.sandboxes.registry import _builtin_contribution, _load_object
-from omnigent.runner.identity import SERVER_SECRET_ENV_VARS
+from omnigent.runner.identity import SERVER_SECRET_ENV_VARS, server_secrets_withheld
 from tests._helpers.credential_key import KEY_BYTES, encode_key
 
 KEY = encode_key(KEY_BYTES)
@@ -179,3 +179,14 @@ def test_names_are_compared_without_case(secret: str, spelling: Callable[[str], 
     """Windows finds a variable under any spelling of its name."""
     names = [SAFE, spelling(secret), SAFE.lower()]
     assert without_server_secrets(names) == [SAFE, SAFE.lower()]
+
+
+def test_credentials_the_server_itself_uses_are_still_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The operator may name any variable for these, and no sandbox receives them."""
+    name = "OMNIGENT_GITHUB_APP_CLIENT_SECRET"
+    monkeypatch.setenv(name, "shared-value")
+    with server_secrets_withheld():
+        assert LAUNCHERS["gensee"](api_token_env=name)._api_token() == "shared-value"
+        assert LAUNCHERS["boxlite"]()._resolve_env_name(name) == "shared-value"

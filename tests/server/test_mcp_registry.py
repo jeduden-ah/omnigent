@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
 
+from omnigent.runner.identity import server_secrets_withheld
 from omnigent.server.auth import AuthProvider
 from omnigent.server.mcp_registry import (
     McpRegistry,
@@ -195,6 +196,35 @@ async def test_oauth_exchange_requests_json(registry, monkeypatch, grant_type):
         lambda **kwargs: client_type(transport=httpx.MockTransport(exchange), **kwargs),
     )
     tokens = await registry.exchange(entry, {"grant_type": grant_type})
+    assert tokens["access_token"] == "test-token"
+
+
+@pytest.mark.asyncio
+async def test_oauth_service_can_reuse_a_client_secret_that_is_withheld(registry, monkeypatch):
+    name = "OMNIGENT_GITHUB_APP_CLIENT_SECRET"
+    monkeypatch.setenv(name, "shared-value")
+    entry = service(
+        auth="oauth",
+        oauth={
+            "authorize_url": "https://auth.example.test/authorize",
+            "token_url": "https://auth.example.test/token",
+            "client_id": "demo",
+            "client_secret_env": name,
+        },
+    )
+
+    def exchange(request):
+        assert "client_secret=shared-value" in request.content.decode()
+        return httpx.Response(200, json={"access_token": "test-token"})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(exchange), **kwargs),
+    )
+    with server_secrets_withheld():
+        tokens = await registry.exchange(entry, {"grant_type": "refresh_token"})
     assert tokens["access_token"] == "test-token"
 
 

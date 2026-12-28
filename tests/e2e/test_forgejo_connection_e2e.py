@@ -50,12 +50,12 @@ class _Stack:
     server: DeployedServer
     host: github_fixtures._SelfHostedHost
 
-    def connect(self, user_id: str = OWNER, *, outcome: str = "connected") -> None:
+    def connect(self, user_id: str = OWNER) -> None:
         """Click Connect, approve in Forgejo, and return through the callback."""
         start = self.server.get("/v1/connections/forgejo/connect", user_id)
         assert start.status_code == 302, f"connect answered {start.status_code}"
         done = self.server.get(self.forgejo.approve(start.headers["location"]), user_id)
-        assert done.headers["location"].endswith(f"?forgejo={outcome}")
+        assert done.headers["location"].endswith("?forgejo=connected")
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         done = self.host.git(*args, cwd=cwd)
@@ -194,13 +194,16 @@ def test_real_refusals_end_the_sign_in_only_when_it_is_over(
 ) -> None:
     stack = start_stack(60)
     stack.connect()
-    # The same account for a second user, which ends the owner's refresh token in Forgejo.
-    stack.connect(OTHER_USER, outcome="account-in-use")
-    assert stack.server.credential("forgejo").status_code == 200
 
-    def status() -> tuple[bool, bool]:
-        answer = stack.server.get("/v1/connections/forgejo/status").json()
+    def status(user_id: str = OWNER) -> tuple[bool, bool]:
+        answer = stack.server.get("/v1/connections/forgejo/status", user_id).json()
         return answer["connected"], answer["needs_sign_in"]
+
+    # The same account for a second user, which ends the owner's refresh token in Forgejo.
+    stack.connect(OTHER_USER)
+    stack.server.credential("forgejo")
+    assert (status(), status(OTHER_USER)) == ((False, True), (True, False))
+    stack.connect()
 
     config = stack.server.app.state.forgejo_config
     client = stack.server.app.state.forgejo_client
@@ -212,8 +215,10 @@ def test_real_refusals_end_the_sign_in_only_when_it_is_over(
     # Someone else uses up the refresh token.
     store = stack.server.app.state.forgejo_store
     spent = store.get(OWNER, with_tokens=True).refresh_token
-    asyncio.run(client.refresh_token(spent))
+    newer = asyncio.run(client.refresh_token(spent)).refresh_token
     stack.server.credential("forgejo")
     assert status() == (False, True)
+    # Trying the used token again did not end the grant for whoever has the newer one.
+    assert asyncio.run(client.refresh_token(newer)).access_token
     stack.connect()
     assert status() == (True, False)

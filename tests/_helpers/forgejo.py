@@ -69,6 +69,8 @@ class FakeForgejo:
     outages: dict[str, tuple[int, int]] = field(default_factory=dict)
     # Refuses every refresh with this OAuth2 error, whatever its token.
     refresh_refusal: dict[str, str] | None = None
+    # Answers the next refreshes with these, one each, without using up the token.
+    refresh_faults: list[tuple[int, dict[str, object]]] = field(default_factory=list)
     received: list[Received] = field(default_factory=list)
     issued: list[str] = field(default_factory=list)
     _codes: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -114,6 +116,8 @@ class FakeForgejo:
                 refused = {"error": "invalid_client"}
             return 400, {**refused, "error_description": "invalid client secret"}
         if form.get("grant_type") == "refresh_token":
+            if self.refresh_faults:
+                return self.refresh_faults.pop(0)
             if self.refresh_refusal is not None:
                 return 400, dict(self.refresh_refusal)
             if self.refresh_rivals is not None:

@@ -2536,6 +2536,7 @@ describe("SettingsPage", () => {
       mocks.authenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         if (url === "/v1/connections/forgejo/disconnect" && init?.method === "POST") {
           connected = false;
+          needsSignIn = false;
           return Response.json({ disconnected: true });
         }
         if (url !== "/v1/connections/forgejo/status") return new Response(null, { status: 404 });
@@ -2599,25 +2600,16 @@ describe("SettingsPage", () => {
       expect(row).not.toHaveTextContent("alice-on-forgejo");
     });
 
-    it("asks for a new sign-in once the old one has ended", async () => {
+    it("offers to renew or remove a login that no longer works", async () => {
       needsSignIn = true;
       renderPage("/settings/integrations");
       expect(await screen.findByRole("button", { name: `Connect ${forgejoHost}` })).toBeEnabled();
-      const row = document.querySelector('[data-settings-item="forgejo-connection"]');
-      expect(row).toHaveTextContent(`Your sign-in to ${forgejoHost} has ended`);
-    });
-
-    it("says that another user has the account without naming them", async () => {
-      window.history.replaceState({}, "", "/settings/integrations?forgejo=account-in-use");
-      try {
-        renderPage("/settings/integrations");
-        const notice = await screen.findByText(/already connected by another user/);
-        expect(notice).toHaveAttribute("role", "alert");
-        expect(notice).toHaveTextContent(forgejoHost);
-        expect(window.location.search).toBe("");
-      } finally {
-        window.history.replaceState({}, "", "/");
-      }
+      const row = document.querySelector<HTMLElement>('[data-settings-item="forgejo-connection"]')!;
+      expect(row).toHaveTextContent("Your saved Forgejo login no longer works");
+      fireEvent.click(within(row).getByRole("button", { name: "Disconnect" }));
+      await waitFor(() => expect(row).not.toHaveTextContent("no longer works"));
+      expect(within(row).queryByRole("button", { name: "Disconnect" })).toBeNull();
+      expect(within(row).getByRole("button", { name: `Connect ${forgejoHost}` })).toBeEnabled();
     });
 
     it.each([

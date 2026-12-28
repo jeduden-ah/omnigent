@@ -47,10 +47,16 @@ def _connect(server: DeployedServer, forgejo: FakeForgejo) -> None:
     assert done.headers["location"].endswith("forgejo=connected")
 
 
-def _session(**fields: object) -> Conversation:
-    values = {"id": "conv_forge", "root_conversation_id": "conv_forge", **fields}
+def _session(*, host_id: str | None = None, labels: dict[str, str] | None = None) -> Conversation:
     return Conversation(
-        created_at=1, updated_at=1, agent_id="agent_forge", runner_id="runner_forge", **values
+        id="conv_forge",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_forge",
+        agent_id="agent_forge",
+        runner_id="runner_forge",
+        host_id=host_id,
+        labels=labels or {},
     )
 
 
@@ -74,9 +80,9 @@ async def test_session_on_a_connected_host_learns_both_ways(
 ) -> None:
     _connect(server, forgejo)
     session = _session(host_id=SELF_HOSTED_ID)
-    if side_chat:  # it has no host of its own and runs on its source's
+    if side_chat:  # it has no host of its own and shares its source's runner
         source = SqlAlchemyConversationStore(db_uri).create_conversation(
-            host_id=SELF_HOSTED_ID, workspace="/work/repo"
+            host_id=SELF_HOSTED_ID, workspace="/work/repo", runner_id="runner_forge"
         )
         labels = {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source.id}
         session = _session(labels=labels)

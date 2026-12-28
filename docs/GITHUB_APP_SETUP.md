@@ -263,7 +263,8 @@ nor `OMNIGENT_DOMAIN`), the feature logs a warning and **stays disabled**.
 
 A host you run yourself with `omnigent host` can use the same connection. It is
 off by default, because it changes the real `git` and `gh` configuration of the
-account the host runs as. To turn it on:
+account the host runs as. The same opt-in covers a [Forgejo connection](FORGEJO_SETUP.md).
+To turn it on:
 
 1. Sign in on that machine with `omnigent login` as the user who owns the host,
    and connect GitHub in the web UI as that same user.

@@ -8,7 +8,8 @@ set -u
 MARKER_BEGIN="# >>> Omnigent installer >>>"
 MARKER_END="# <<< Omnigent installer <<<"
 TAB=$(printf '\t')
-GIT_HELPER_MODULE="omnigent.git_credential_github"
+# Extended regular expression for the modules that git runs as our credential helpers.
+GIT_HELPER_MODULES="omnigent[.]git_credential_(github|forgejo)"
 TARGETS=""
 DRY_RUN=false
 YES=false
@@ -507,11 +508,16 @@ replace_file() {
 
 # Print file $1 without our helpers whose line ends with $2, or all of them if it is empty.
 print_without_helper() {
-  HELPER_END="$2" awk -v marker=" -m $GIT_HELPER_MODULE " '
+  HELPER_END="$2" awk -v marker=" -m $GIT_HELPER_MODULES " '
     function is_ours(text) {
-      if (text !~ /^[ \t]*helper[ \t]*=/ || !index(text, marker)) return 0
+      if (text !~ /^[ \t]*helper[ \t]*=/ || text !~ marker) return 0
       wanted = ENVIRON["HELPER_END"]
       return substr(text, length(text) - length(wanted) + 1) == wanted
+    }
+    # Whether we wrote section header text for helper. The Forgejo host is configurable.
+    function is_our_section(text, helper) {
+      if (helper ~ /git_credential_github /) return text == "[credential \"https://github.com\"]"
+      return text ~ /^\[credential "https:\/\/[^"]+"\]$/
     }
     { line[NR] = $0 }
     END {
@@ -522,7 +528,7 @@ print_without_helper() {
         if (line[i - 1] ~ /^[ \t]*helper[ \t]*=[ \t]*$/) { first = i - 1; drop[first] = 1 }
         next_line = i + 1
         while (next_line <= NR && line[next_line] ~ /^[ \t]*$/) next_line++
-        if (line[first - 1] == "[credential \"https://github.com\"]" \
+        if (is_our_section(line[first - 1], line[i]) \
             && (next_line > NR || line[next_line] ~ /^[ \t]*\[/)) drop[first - 1] = 1
       }
       for (i = 1; i <= NR; i++) if (!drop[i]) print line[i]
@@ -554,7 +560,7 @@ remove_git_credential_helper() {
   if replace_file "$path" "$path.lock" print_without_helper "$2"; then
     record_action git_credential_helper "$path" remove done "" "removed the git credential helper"
   else
-    record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with $GIT_HELPER_MODULE by hand"
+    record_action git_credential_helper "$path" remove failed "" "could not lock or write the file; delete the entries with omnigent.git_credential_ by hand"
   fi
 }
 
@@ -595,8 +601,8 @@ remove_session_gh_logins() {
 # Print the data directory of each credential helper in file $1. Undoes the quoting that
 # helper_end_for describes.
 helper_data_dirs() {
-  awk -v marker=" -m $GIT_HELPER_MODULE " '
-    /^[ \t]*helper[ \t]*=/ && index($0, marker) && match($0, / --data-dir .*"$/) {
+  awk -v marker=" -m $GIT_HELPER_MODULES " '
+    /^[ \t]*helper[ \t]*=/ && $0 ~ marker && match($0, / --data-dir .*"$/) {
       dir = substr($0, RSTART + 12, RLENGTH - 13)
       gsub(/\\"/, "\"", dir); gsub(/\\\\/, "\\", dir)
       if (dir ~ /^\047.*\047$/) dir = substr(dir, 2, length(dir) - 2)
@@ -647,8 +653,8 @@ recorded_git_configs() {
   done
 }
 
-# Remove what gives git and gh the owner's GitHub token. No gate: without Omnigent the
-# helper only breaks git, and the token would stay usable.
+# Remove what gives git and gh the owner's GitHub and Forgejo tokens. No gate: without
+# Omnigent the helpers only break git, and a stored token would stay usable.
 cleanup_github_credentials() {
   HOST_WAS_OPTED_IN=false
   data_dir="$(state_home)"

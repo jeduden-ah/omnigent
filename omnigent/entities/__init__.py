@@ -29,6 +29,7 @@ from omnigent.entities.conversation import (
 from omnigent.entities.databricks_connection import DatabricksConnection
 from omnigent.entities.device_grant import DeviceGrant
 from omnigent.entities.file import StoredFile
+from omnigent.entities.forgejo_connection import ForgejoConnection
 from omnigent.entities.github_connection import GithubConnection
 from omnigent.entities.inbox_item import InboxItem
 from omnigent.entities.pagination import PagedList
@@ -66,6 +67,7 @@ __all__ = [
     "DatabricksConnection",
     "DeviceGrant",
     "ErrorData",
+    "ForgejoConnection",
     "FunctionCallData",
     "FunctionCallOutputData",
     "GithubConnection",

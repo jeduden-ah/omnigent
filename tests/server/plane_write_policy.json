@@ -104,8 +104,8 @@
     "omnigent.stores.scheduled_task_store.dispatch:ScheduledTaskDispatchStore": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore",
     "omnigent.stores.space_store:SpaceStore": "omnigent.stores.space_store.local:LocalSpaceStore",
     "omnigent.server.admin_list:AdminFlagStore": "omnigent.server.accounts_store:SqlAlchemyAccountStore omnigent.stores.permission_store.sqlalchemy_store:SqlAlchemyPermissionStore",
-    "omnigent.connections:ConnectionStore": "omnigent.connections.github:GithubConnectionStore omnigent.connections.databricks:DatabricksConnectionStore",
-    "omnigent.server.routes.connections_base:ConnectionHooks": "omnigent.server.routes.connections_github:GithubConnectionHooks omnigent.server.routes.connections_databricks:DatabricksConnectionHooks",
+    "omnigent.connections:ConnectionStore": "omnigent.connections.github:GithubConnectionStore omnigent.connections.forgejo:ForgejoConnectionStore omnigent.connections.databricks:DatabricksConnectionStore",
+    "omnigent.server.routes.connections_base:ConnectionHooks": "omnigent.server.routes.connections_github:GithubConnectionHooks omnigent.server.routes.connections_forgejo:ForgejoConnectionHooks omnigent.server.routes.connections_databricks:DatabricksConnectionHooks",
     "omnigent.server.scheduled.scheduler:_ActiveTaskSource": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
   },
   "receivers": {
@@ -179,7 +179,7 @@
       "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
     },
     "omnigent.server.mcp_registry:McpRegistry.connected": {
-      "store": "omnigent.connections.github:GithubConnectionStore omnigent.connections.databricks:DatabricksConnectionStore omnigent.stores.credential_store.sqlalchemy_store:CredentialStore"
+      "store": "omnigent.connections.github:GithubConnectionStore omnigent.connections.forgejo:ForgejoConnectionStore omnigent.connections.databricks:DatabricksConnectionStore omnigent.stores.credential_store.sqlalchemy_store:CredentialStore"
     },
     "omnigent.factory.beta.pr_metrics:_advance_cursor": {
       "store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore"

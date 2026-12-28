@@ -162,6 +162,7 @@ import {
 } from "@/pages/settings/search/catalog/git";
 import {
   DATABRICKS_CONNECTION_ENTRY,
+  FORGEJO_CONNECTION_ENTRY,
   GITHUB_CONNECTION_ENTRY,
 } from "@/pages/settings/search/catalog/integrations";
 import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
@@ -201,6 +202,12 @@ import {
   fetchGithubStatus,
   type GithubConnectionStatus,
 } from "@/lib/githubIntegration";
+import {
+  beginForgejoConnect,
+  disconnectForgejo,
+  fetchForgejoStatus,
+  type ForgejoConnectionStatus,
+} from "@/lib/forgejoIntegration";
 import {
   beginDatabricksConnect,
   disconnectDatabricks,
@@ -1712,6 +1719,7 @@ function GithubMark({ className }: { className?: string }) {
  */
 const CONNECTION_PANELS: Record<string, ComponentType> = {
   github: GithubIntegrationControl,
+  forgejo: ForgejoIntegrationControl,
   databricks: DatabricksIntegrationControl,
 };
 
@@ -1873,6 +1881,125 @@ function GithubIntegrationControl() {
           .
         </p>
       )}
+    </SettingsItem>
+  );
+}
+
+/**
+ * Connect / disconnect an account on the server's Forgejo. Once connected, git signs in
+ * there as this user on their self-hosted hosts that opted in. The connect action is a
+ * full-page redirect; the callback lands back here with ``?forgejo=connected|error``.
+ */
+function ForgejoIntegrationControl() {
+  const [status, setStatus] = useState<ForgejoConnectionStatus | null | "loading">("loading");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<"connected" | "error" | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await fetchForgejoStatus());
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    // Surface the callback outcome carried back in the URL, then strip it
+    // so a reload doesn't re-show the banner.
+    const params = new URLSearchParams(window.location.search);
+    const outcome = params.get("forgejo");
+    if (outcome === "connected" || outcome === "error") {
+      setNotice(outcome);
+      params.delete("forgejo");
+      const qs = params.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
+    }
+  }, [refresh]);
+
+  const onDisconnect = useCallback(async () => {
+    setBusy(true);
+    try {
+      await disconnectForgejo();
+      setNotice(null);
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  }, [refresh]);
+
+  if (status === "loading" || status === null) {
+    return (
+      <SettingsItem entry={FORGEJO_CONNECTION_ENTRY}>
+        <SettingsEntryLabel entry={FORGEJO_CONNECTION_ENTRY} labelClassName="text-sm" />
+        <p className="text-sm text-muted-foreground">
+          {status === "loading" ? "Checking…" : "Forgejo status is unavailable."}
+        </p>
+      </SettingsItem>
+    );
+  }
+
+  return (
+    <SettingsItem entry={FORGEJO_CONNECTION_ENTRY} className="flex flex-col gap-4">
+      {notice === "connected" && (
+        <div
+          role="status"
+          className="rounded-md border border-success/40 bg-success/10 px-3 py-2 text-sm"
+        >
+          Your account on {status.host} is connected.
+        </div>
+      )}
+      {notice === "error" && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          Couldn't connect your account on {status.host}. Please try again.
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <SettingsEntryLabel
+          entry={FORGEJO_CONNECTION_ENTRY}
+          labelClassName="text-sm"
+          className="flex-1"
+          description={
+            status.connected && status.login
+              ? `Connected to ${status.host} as ${status.login}. Sessions on your own hosts that allow it use git there as you.`
+              : FORGEJO_CONNECTION_ENTRY.description
+          }
+        />
+        <div className="flex shrink-0 items-center gap-2">
+          {status.connected ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(FORGEJO_CONNECTION_ENTRY, "disconnect")}
+              disabled={busy}
+              data-testid="forgejo-disconnect"
+              onClick={() => void onDisconnect()}
+            >
+              Disconnect
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              className="h-9"
+              {...settingsControlProps(FORGEJO_CONNECTION_ENTRY, "connect", {
+                runtime: status.host,
+              })}
+              disabled={busy}
+              data-testid="forgejo-connect"
+              onClick={() =>
+                beginForgejoConnect(`${window.location.pathname}${window.location.search}`)
+              }
+            >
+              Connect {status.host}
+            </Button>
+          )}
+        </div>
+      </div>
     </SettingsItem>
   );
 }

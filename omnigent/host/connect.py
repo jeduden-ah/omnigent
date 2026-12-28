@@ -8080,6 +8080,7 @@ def _serve_host_until_exit(
     configure_host_databricks(server_url, identity.host_id)
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
+    # An opted-in self-hosted host gets a helper for the owner's Forgejo too.
     finish_github_setup()
     # gh reads a static hosts.yml, so a thread re-writes it before the token
     # expires (~8h). It runs even when the startup write failed.

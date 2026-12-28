@@ -128,6 +128,13 @@ def test_session_clones_pushes_and_opens_pull_requests(
 
     # git alone opens a pull request on Forgejo, so no session needs to see the token.
     stack.git("push", "origin", "HEAD:refs/for/main/agit", "-o", "title=By git", cwd=clone)
+    # A rewritten commit goes to the same pull request, as the instructions say.
+    stack.git("commit", "--amend", "--allow-empty", "-m", "Rewritten", cwd=clone)
+    rewritten = stack.git("rev-parse", "HEAD", cwd=clone).strip()
+    options = ("-o", "title=By git", "-o", "force-push=true")
+    stack.git("push", "origin", "HEAD:refs/for/main/agit", *options, cwd=clone)
+    (by_git,) = stack.forgejo.api("GET", f"{_REPO}/pulls").json()
+    assert by_git["head"]["sha"] == rewritten
     # The API needs it, and git's own credential command hands it out.
     token = stack.session_token()
     by_api = {"head": "topic", "base": "main", "title": "By API"}

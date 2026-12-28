@@ -62,6 +62,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -123,7 +124,7 @@ def _auth_headers(server: str, host_token: str | None) -> dict[str, str] | None:
     return {"Authorization": f"Bearer {bearer}"} if bearer else None
 
 
-def _read_git_request() -> dict[str, str]:
+def read_git_request() -> dict[str, str]:
     """Parse git's ``key=value`` credential request from stdin (blank-line terminated)."""
     fields: dict[str, str] = {}
     for line in sys.stdin:
@@ -136,11 +137,22 @@ def _read_git_request() -> dict[str, str]:
 
 
 def _credential_url(server: str, host_id: str) -> str:
-    return f"{server.rstrip('/')}/v1/hosts/{host_id}/credentials/github"
+    return _provider_url(server, host_id, "github")
+
+
+def _provider_url(server: str, host_id: str, provider: str) -> str:
+    return f"{server.rstrip('/')}/v1/hosts/{host_id}/credentials/{provider}"
 
 
 def _fetch(server: str, host_id: str, host_token: str | None) -> dict | None:
-    """Fetch the credential endpoint JSON, or ``None`` if the result is inconclusive.
+    """Fetch the GitHub credential (see :func:`fetch_provider`)."""
+    return fetch_provider(server, host_id, host_token, "github")
+
+
+def fetch_provider(
+    server: str, host_id: str, host_token: str | None, provider: str
+) -> dict | None:
+    """Fetch *provider*'s credential JSON, or ``None`` if the result is inconclusive.
 
     Without a *host_token* the owner's current login authenticates the request.
 
@@ -152,7 +164,7 @@ def _fetch(server: str, host_id: str, host_token: str | None) -> dict | None:
         return None
     try:
         resp = httpx.get(
-            _credential_url(server, host_id),
+            _provider_url(server, host_id, provider),
             headers={**client_identity_headers(), **auth_headers},
             timeout=_TIMEOUT_S,
         )
@@ -236,8 +248,27 @@ def _global_git_config_path() -> Path:
     return Path(os.path.realpath(path))
 
 
-_HELPER_SECTION = '[credential "https://github.com"]\n'
-_HELPER_MODULE = "omnigent.git_credential_github"
+@dataclass(frozen=True)
+class GitHelper:
+    """One provider's credential helper in the operator's git config.
+
+    :param module: The module that git runs. It also marks an entry as ours.
+    :param host: The host it answers for, or ``None`` when the server names it. The
+        helper is then told that host, and must refuse every other.
+    """
+
+    module: str
+    host: str | None
+
+    @property
+    def section_pattern(self) -> str:
+        """Matches the header line of a section we wrote for this helper."""
+        host = r'[^"\n]+' if self.host is None else re.escape(self.host)
+        return rf'\[credential "https://{host}"\]\n'
+
+
+GITHUB_HELPER = GitHelper("omnigent.git_credential_github", "github.com")
+FORGEJO_HELPER = GitHelper("omnigent.git_credential_forgejo", None)
 
 
 def _git_quoted(value: str) -> str:
@@ -250,8 +281,10 @@ def _host_arguments(server_url: str, host_id: str) -> list[str]:
     return ["--server", server_url.rstrip("/"), "--host-id", host_id]
 
 
-def _without_helper(config: str, host_arguments: list[str] | None = None) -> str:
-    """*config* minus one host's entry, or every host's when none is named.
+def _without_helper(
+    config: str, helper: GitHelper, host_arguments: list[str] | None = None
+) -> str:
+    """*config* minus one host's entry of *helper*, or every host's when none is named.
 
     An entry's section stays when the user added something to it.
     """
@@ -260,9 +293,9 @@ def _without_helper(config: str, host_arguments: list[str] | None = None) -> str
         owner = re.escape(_git_quoted(shlex.join(host_arguments))) + r'(?=[ "])'
     entry_re = re.compile(
         # The section header we wrote, the empty value before our helper, and the helper.
-        rf"^({re.escape(_HELPER_SECTION)})?"
+        rf"^({helper.section_pattern})?"
         r"(?:[ \t]*helper[ \t]*=[ \t]*\n)?"
-        rf"[ \t]*helper[ \t]*=.* -m {re.escape(_HELPER_MODULE)} {owner}.*(?:\n|\Z)",
+        rf"[ \t]*helper[ \t]*=.* -m {re.escape(helper.module)} {owner}.*(?:\n|\Z)",
         re.MULTILINE,
     )
 
@@ -273,16 +306,19 @@ def _without_helper(config: str, host_arguments: list[str] | None = None) -> str
     return entry_re.sub(_replacement, config)
 
 
-def _with_helper(config: str, helper: str, host_arguments: list[str]) -> str:
+def _with_helper(
+    config: str, helper: GitHelper, git_host: str, command: str, host_arguments: list[str]
+) -> str:
     """*config* with our entry after everything of the user's that could override it."""
-    entry = f'{_HELPER_SECTION}\thelper = \n\thelper = "{_git_quoted(helper)}"\n'
+    section = f'[credential "https://{git_host}"]\n'
+    entry = f'{section}\thelper = \n\thelper = "{_git_quoted(command)}"\n'
     _, installed, rest = config.partition(entry)
-    # Other hosts' entries do not count, or two hosts would keep swapping places.
-    if installed and not re.search(
-        "credential|helper|include", _without_helper(rest), re.IGNORECASE
-    ):
+    # Entries of other hosts and helpers do not count, or they would keep swapping places.
+    for ours in (GITHUB_HELPER, FORGEJO_HELPER):
+        rest = _without_helper(rest, ours)
+    if installed and not re.search("credential|helper|include", rest, re.IGNORECASE):
         return config
-    config = _without_helper(config, host_arguments)
+    config = _without_helper(config, helper, host_arguments)
     separator = "\n" if config and not config.endswith("\n") else ""
     return f"{config}{separator}{entry}"
 
@@ -336,14 +372,14 @@ def _is_running(lock_path: Path) -> bool:
     return False
 
 
-def _without_leftovers(config: str, host_arguments: list[str]) -> str:
-    """*config* minus entries of this installation's hosts that no longer run.
+def _without_leftovers(config: str, helper: GitHelper, host_arguments: list[str]) -> str:
+    """*config* minus *helper* entries of this installation's hosts that no longer run.
 
     A new host id or server leaves the earlier identity's entry behind. The data
     directory tells it from an entry of another installation, which stays.
     """
     helper_re = re.compile(
-        rf'^[ \t]*helper[ \t]*=[ \t]*"!(.* -m {re.escape(_HELPER_MODULE)} .*)"[ \t]*$',
+        rf'^[ \t]*helper[ \t]*=[ \t]*"!(.* -m {re.escape(helper.module)} .*)"[ \t]*$',
         re.MULTILINE,
     )
     own_data_dir = ["--data-dir", str(data_dir().absolute())]
@@ -352,14 +388,14 @@ def _without_leftovers(config: str, host_arguments: list[str]) -> str:
             words = shlex.split(re.sub(r"\\(.)", r"\1", quoted))
         except ValueError:
             continue
-        arguments = words[words.index(_HELPER_MODULE) + 1 :]
+        arguments = words[words.index(helper.module) + 1 :]
         other, rest = arguments[:4], arguments[4:]
         if (
-            rest == own_data_dir
+            rest[-2:] == own_data_dir
             and other != host_arguments
             and not _is_running(_entry_lock_path(other))
         ):
-            config = _without_helper(config, other)
+            config = _without_helper(config, helper, other)
     return config
 
 
@@ -419,7 +455,9 @@ def _replace_git_config(path: Path, edit: Callable[[str], str]) -> None:
                 os.unlink(lock)
 
 
-def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
+def _self_hosted_helper_command(
+    helper: GitHelper, git_host: str, host_arguments: list[str]
+) -> list[str] | None:
     """The helper's command line, or ``None`` when it would not keep working.
 
     :raises OSError: When the machine could not run the check at the moment.
@@ -435,7 +473,9 @@ def _self_hosted_helper_command(host_arguments: list[str]) -> list[str] | None:
         return None
     # Sessions run git inside repos the operator does not trust: name the
     # interpreter that has omnigent, and -I keeps cwd and PYTHONPATH off its path.
-    command = [sys.executable, "-I", "-m", _HELPER_MODULE, *host_arguments]
+    command = [sys.executable, "-I", "-m", helper.module, *host_arguments]
+    if helper.host is None:
+        command += ["--git-host", git_host]
     command += ["--data-dir", str(data_dir().absolute())]
     try:
         # git's own "erase" operation, for which the helper does nothing.
@@ -470,38 +510,49 @@ def _record_for_uninstall(entry: ExternalConfigEntry) -> None:
         _logger.warning("Could not record %s for uninstall", entry.path, exc_info=True)
 
 
-def _update_self_hosted_git(server_url: str, host_id: str, data: dict) -> None:
-    """Install or remove this host's helper, whichever the server confirmed.
+def update_self_hosted_git(
+    server_url: str, host_id: str, data: dict, *, helper: GitHelper, git_host: str
+) -> None:
+    """Install or remove this host's *helper*, whichever the server confirmed.
 
-    The user's own helpers stay in the file. The empty value before ours resets
-    them only while ours is there.
+    *git_host* goes into the config as it is, so the caller must have checked it. The
+    user's own helpers stay in the file. The empty value before ours resets them only
+    while ours is there.
     """
     host_arguments = _host_arguments(server_url, host_id)
     if not isinstance(data.get("connected"), bool):
         return
     try:
-        command = _self_hosted_helper_command(host_arguments) if data["connected"] else None
+        command = (
+            _self_hosted_helper_command(helper, git_host, host_arguments)
+            if data["connected"]
+            else None
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         _logger.warning("Left the git credential helper as it is: %s", exc)
         return
     if command is None:
         _edit_global_git_config(
             lambda config: _without_helper(
-                _without_leftovers(config, host_arguments), host_arguments
+                _without_leftovers(config, helper, host_arguments), helper, host_arguments
             )
         )
         return
-    helper = f"!{shlex.join(command)}"
     _record_for_uninstall(
         ExternalConfigEntry(
             path=str(_global_git_config_path()),
-            marker=_HELPER_MODULE,
+            # One record per file stands for every helper in it.
+            marker=GITHUB_HELPER.module,
             format=GIT_CREDENTIAL_HELPER_FORMAT,
         )
     )
     _edit_global_git_config(
         lambda config: _with_helper(
-            _without_leftovers(config, host_arguments), helper, host_arguments
+            _without_leftovers(config, helper, host_arguments),
+            helper,
+            git_host,
+            f"!{shlex.join(command)}",
+            host_arguments,
         )
     )
     for key, value in _commit_identity(data).items():
@@ -568,11 +619,14 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     operator's. Without the opt-in (:func:`self_hosted_opt_in`) nothing happens.
     With it, only a confirmed answer changes anything, only this installation's
     entries are added or removed, and the author is filled in only where none is set.
+    The owner's Forgejo gets its own helper the same way, on such a host only.
     """
     if not _in_sandbox():
         if self_hosted_opt_in():
             with _never_raises():
                 _sync_self_hosted(server_url, host_id, gh=False)
+            with _never_raises():
+                _sync_forgejo(server_url, host_id)
         return
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
@@ -610,7 +664,7 @@ def _never_raises() -> Iterator[None]:
     try:
         yield
     except Exception:
-        _logger.warning("GitHub credential setup failed", exc_info=True)
+        _logger.warning("Git credential setup failed", exc_info=True)
 
 
 def _sync_self_hosted(server_url: str, host_id: str, *, git: bool = True, gh: bool = True) -> bool:
@@ -624,10 +678,21 @@ def _sync_self_hosted(server_url: str, host_id: str, *, git: bool = True, gh: bo
         if data is None:
             return False
         if git:
-            _update_self_hosted_git(server_url, host_id, data)
+            update_self_hosted_git(
+                server_url, host_id, data, helper=GITHUB_HELPER, git_host="github.com"
+            )
         if gh:
             _update_session_gh(_host_arguments(server_url, host_id), data)
         return True
+
+
+def _sync_forgejo(server_url: str, host_id: str) -> bool:
+    """The same for the owner's Forgejo, which only git uses."""
+    from omnigent.git_credential_forgejo import sync_forgejo_helper
+
+    with _self_hosted_sync_lock:
+        _claim_entry(_host_arguments(server_url, host_id))
+        return sync_forgejo_helper(server_url, host_id)
 
 
 def start_self_hosted_setup(server_url: str, host_id: str) -> None:
@@ -640,13 +705,19 @@ def start_self_hosted_setup(server_url: str, host_id: str) -> None:
     if not self_hosted_opt_in() or not _self_hosted_setup_running.acquire(blocking=False):
         return
 
+    def _is_done(sync: Callable[[str, str], bool]) -> bool:
+        with _never_raises():
+            return sync(server_url, host_id)
+        return True  # it failed on this machine, so asking the server again is no use
+
     def _setup() -> None:
         try:
-            with _never_raises():
-                for delay in _SETUP_RETRY_DELAYS_S:
-                    threading.Event().wait(delay)
-                    if _sync_self_hosted(server_url, host_id):
-                        return
+            pending: list[Callable[[str, str], bool]] = [_sync_self_hosted, _sync_forgejo]
+            for delay in _SETUP_RETRY_DELAYS_S:
+                threading.Event().wait(delay)
+                pending = [sync for sync in pending if not _is_done(sync)]
+                if not pending:
+                    return
         finally:
             _self_hosted_setup_running.release()
 
@@ -1005,8 +1076,11 @@ def start_host_gh_refresh(server_url: str, host_id: str) -> threading.Thread | N
             with contextlib.suppress(Exception):
                 if _in_sandbox():
                     configure_host_gh(server_url, host_id)
-                else:  # git too, so that connecting and disconnecting GitHub take effect
+                else:  # git too, so that connecting and disconnecting take effect
                     _sync_self_hosted(server_url, host_id)
+            if not _in_sandbox():
+                with contextlib.suppress(Exception):
+                    _sync_forgejo(server_url, host_id)
 
     thread = threading.Thread(target=_loop, name="gh-token-refresh", daemon=True)
     thread.start()
@@ -1064,7 +1138,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.operation != "get":
         return 0
 
-    request = _read_git_request()
+    request = read_git_request()
     # Fail closed: only vend for github.com over https. A missing/empty host, a
     # different host, or a non-https protocol declines (return 0, no output) so
     # git falls through to the next helper — the brokered token can never leak

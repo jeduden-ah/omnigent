@@ -4,8 +4,8 @@
 a :class:`~omnigent.stores.credential_store.CredentialStore` and maps the
 generic :class:`~omnigent.entities.ProviderConnection` rows into a typed,
 provider-specific entity. Concrete façades (``GithubConnectionStore``,
-``DatabricksConnectionStore``) subtype this, set ``_PROVIDER``, implement
-``_to_entity``, and add the provider-specific writes (``upsert`` /
+``ForgejoConnectionStore``, ``DatabricksConnectionStore``) subtype this, set
+``_PROVIDER``, implement ``_to_entity``, and add the provider-specific writes (``upsert`` /
 ``update_tokens``); the uniform reads (``get`` / ``delete`` / ``list_all``) are
 shared here. See ``designs/CREDENTIAL_STORE.md``.
 """

@@ -20,7 +20,7 @@ import os
 HOST_TOKEN_ENV_VAR = "OMNIGENT_HOST_TOKEN"
 HOST_ID_ENV_VAR = "OMNIGENT_HOST_ID"
 HOST_NAME_ENV_VAR = "OMNIGENT_HOST_NAME"
-# Exactly "1" lets a self-hosted host write its owner's GitHub login to git and gh.
+# Exactly "1" lets a self-hosted host sign in git and gh as its owner.
 HOST_GIT_CREDENTIALS_ENV_VAR = "OMNIGENT_HOST_GIT_CREDENTIALS"
 
 # Set by the managed-sandbox host image/Pod spec, never on a person's own host.

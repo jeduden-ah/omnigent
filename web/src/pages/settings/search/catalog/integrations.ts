@@ -21,6 +21,26 @@ export const GITHUB_CONNECTION_ENTRY = settingsEntry({
   },
 });
 
+export const FORGEJO_CONNECTION_ENTRY = settingsEntry({
+  id: "forgejo-connection",
+  available: (availability) => availability.integrationProviders.forgejo,
+  section: "integrations",
+  label: "Forgejo",
+  description:
+    "Connect Forgejo to clone, push and open pull requests as you in sessions on your own hosts that allow it.",
+  keywords: ["forgejo", "git", "credentials", "self-hosted", "pull request", "connect"],
+  parts: {
+    connect: "Connect Forgejo",
+    disconnect: "Disconnect",
+  },
+  // The button names the configured server, e.g. "Connect git.example.com".
+  nameTemplates: { connect: { before: "Connect " } },
+  presence: {
+    connect: { states: ["not connected"] },
+    disconnect: { states: ["connected"] },
+  },
+});
+
 export const DATABRICKS_CONNECTION_ENTRY = settingsEntry({
   id: "databricks-connection",
   available: (availability) => availability.integrationProviders.databricks,
@@ -41,4 +61,8 @@ export const DATABRICKS_CONNECTION_ENTRY = settingsEntry({
   },
 });
 
-export const INTEGRATION_SETTINGS = [GITHUB_CONNECTION_ENTRY, DATABRICKS_CONNECTION_ENTRY] as const;
+export const INTEGRATION_SETTINGS = [
+  GITHUB_CONNECTION_ENTRY,
+  FORGEJO_CONNECTION_ENTRY,
+  DATABRICKS_CONNECTION_ENTRY,
+] as const;

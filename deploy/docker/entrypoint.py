@@ -277,6 +277,7 @@ def log_capabilities(
     github_config: object | None,
     github_store: object | None,
     *,
+    forgejo: bool = False,
     memory_store: MemoryStore | None = None,
 ) -> None:
     """
@@ -293,14 +294,16 @@ def log_capabilities(
     :param sandbox_config: The resolved sandbox deployment, or ``None``.
     :param github_config: The GitHub App config, or ``None``.
     :param github_store: The GitHub connection store, or ``None``.
+    :param forgejo: Whether the Forgejo connection is on.
     :param memory_store: The constructed memory store, or ``None``.
     """
     managed = sandbox_config is not None and sandbox_config.managed_launch_supported
     logger.info(
-        "Capabilities: managed_sandboxes=%s provider=%s github_app=%s memory_store=%s",
+        "Capabilities: managed_sandboxes=%s provider=%s github_app=%s forgejo=%s memory_store=%s",
         managed,
         sandbox_config.default.provider if managed and sandbox_config else None,
         github_config is not None and github_store is not None,
+        forgejo,
         type(memory_store).__name__ if memory_store is not None else None,
     )
 
@@ -447,6 +450,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
             github_store = GithubConnectionStore(database_url, cipher)
 
+    from omnigent.connections.forgejo import forgejo_connection_from_env
+
+    forgejo_config, forgejo_store = forgejo_connection_from_env(database_url)
+
     from omnigent.server.databricks_app import DatabricksConfig
 
     databricks_config = DatabricksConfig.from_env()
@@ -499,11 +506,19 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         github_config=github_config,
         github_store=github_store,
         mcp_registry=mcp_registry,
+        forgejo_config=forgejo_config,
+        forgejo_store=forgejo_store,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
     )
 
-    log_capabilities(sandbox_config, github_config, github_store, memory_store=memory_store)
+    log_capabilities(
+        sandbox_config,
+        github_config,
+        github_store,
+        forgejo=forgejo_store is not None,
+        memory_store=memory_store,
+    )
 
     return _BuiltApp(app=app, host=resolved_config.host, port=resolved_config.port)
 

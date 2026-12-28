@@ -153,6 +153,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
     serve_feature_flags,
 )
+from omnigent.server.forgejo_instructions import ForgejoInstructionsProvider
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
@@ -2699,6 +2700,8 @@ def create_app(
     sandbox_config: ManagedSandboxDeployment | None = None,
     github_config: Any | None = None,  # GitHubAppConfig — GitHub App integration
     github_store: Any | None = None,  # GithubConnectionStore — GitHub App integration
+    forgejo_config: Any | None = None,  # ForgejoConfig — Forgejo connection
+    forgejo_store: Any | None = None,  # ForgejoConnectionStore — Forgejo connection
     databricks_config: Any | None = None,  # DatabricksConfig — Databricks Connect
     databricks_store: Any | None = None,  # DatabricksConnectionStore — Databricks Connect
     mcp_registry: Any | None = None,
@@ -2948,6 +2951,12 @@ def create_app(
         (:class:`omnigent.connections.github.GithubConnectionStore`).
         Required alongside ``github_config`` to enable the integration;
         wired together by ``create_app``'s caller.
+    :param forgejo_config: Parsed Forgejo OAuth2 client configuration
+        (:class:`omnigent.server.forgejo_app.ForgejoConfig`) enabling the
+        per-user Forgejo connection. ``None`` disables it.
+    :param forgejo_store: Persistence for per-user Forgejo connections
+        (:class:`omnigent.connections.forgejo.ForgejoConnectionStore`).
+        Required alongside ``forgejo_config``.
     :param sharing_mode: Server policy for creating new session
         permission grants (see :class:`SharingMode`): ``ON`` allows
         grants at any level plus public/workspace read, ``READ_ONLY``
@@ -3760,6 +3769,19 @@ def create_app(
         unregister_fork_environment_instructions = register_session_instructions_provider(
             ForkEnvironmentInstructionsProvider(conversation_store)
         )
+        # Registered only with a Forgejo client; it reads at most a few rows by key.
+        unregister_forgejo_instructions = (
+            register_session_instructions_provider(
+                ForgejoInstructionsProvider(
+                    app.state.forgejo_config.host,
+                    app.state.forgejo_store,
+                    host_store,
+                    conversation_store,
+                )
+            )
+            if app.state.forgejo_store is not None and host_store is not None
+            else None
+        )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
             register_session_instructions_provider(
@@ -3825,6 +3847,8 @@ def create_app(
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
+            if unregister_forgejo_instructions is not None:
+                unregister_forgejo_instructions()
             unregister_fork_environment_instructions()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
@@ -4347,6 +4371,7 @@ def create_app(
 
     _connection_inputs = {
         "github": (github_config, github_store),
+        "forgejo": (forgejo_config, forgejo_store),
         "databricks": (databricks_config, databricks_store),
     }
     for _provider in connection_providers():
@@ -5528,7 +5553,7 @@ def create_app(
         # and its connection store are present.
         enabled_connections = [
             provider
-            for provider in ("github", "databricks")
+            for provider in ("github", "forgejo", "databricks")
             if getattr(app.state, f"{provider}_config", None) is not None
             and getattr(app.state, f"{provider}_store", None) is not None
         ]

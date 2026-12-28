@@ -59,6 +59,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const archiveWorktreeCleanup = loaded?.archive_worktree_cleanup === true;
   const mcpServices = providers.includes("mcp");
   const github = providers.includes("github");
+  const forgejo = providers.includes("forgejo");
   const databricks = providers.includes("databricks");
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
@@ -79,7 +80,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       accountsEnabled,
       archiveWorktreeCleanup,
       mcpServices,
-      integrationProviders: { github, databricks },
+      integrationProviders: { github, forgejo, databricks },
       projectKanban,
       sessionTitleInstructions,
       proactiveAgent,
@@ -100,6 +101,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       archiveWorktreeCleanup,
       mcpServices,
       github,
+      forgejo,
       databricks,
       projectKanban,
       sessionTitleInstructions,

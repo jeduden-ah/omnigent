@@ -1,4 +1,4 @@
-"""Registry of per-user connection providers (GitHub, Databricks, ...).
+"""Registry of per-user connection providers (GitHub, Forgejo, Databricks, ...).
 
 Wiring a new provider into the server is a single entry here plus its
 :class:`~omnigent.server.routes.connections_base.ConnectionHooks` adapter —
@@ -60,11 +60,14 @@ def connection_providers() -> list[ConnectionProvider]:
         OWNER_IDENTITY_REFRESH_MARGIN_S,
         resolve_databricks_credential,
     )
+    from omnigent.server.forgejo_app_client import ForgejoAppClient
+    from omnigent.server.forgejo_identity import resolve_forgejo_credential
     from omnigent.server.github_app_client import GitHubAppClient
     from omnigent.server.github_identity import resolve_github_credential
     from omnigent.server.routes.connections_databricks import (
         create_connections_databricks_router,
     )
+    from omnigent.server.routes.connections_forgejo import create_connections_forgejo_router
     from omnigent.server.routes.connections_github import (
         create_connections_github_router,
     )
@@ -75,6 +78,13 @@ def connection_providers() -> list[ConnectionProvider]:
             client_factory=GitHubAppClient,
             router_factory=create_connections_github_router,
             credential_resolver=resolve_github_credential,
+            self_hosted=True,
+        ),
+        ConnectionProvider(
+            name="forgejo",
+            client_factory=ForgejoAppClient,
+            router_factory=create_connections_forgejo_router,
+            credential_resolver=resolve_forgejo_credential,
             self_hosted=True,
         ),
         ConnectionProvider(

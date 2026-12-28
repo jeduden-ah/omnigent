@@ -5431,6 +5431,12 @@ def server(
 
             github_store = GithubConnectionStore(db_uri, cipher)
 
+    # Forgejo connection (per-user OAuth2). Inert unless OMNIGENT_FORGEJO_* is set
+    # (see docs/FORGEJO_SETUP.md).
+    from omnigent.connections.forgejo import forgejo_connection_from_env
+
+    forgejo_config, forgejo_store = forgejo_connection_from_env(db_uri)
+
     # Databricks Connect (per-user OAuth U2M). Shares the credential store's
     # cipher; inert unless OMNIGENT_DATABRICKS_CLIENT_ID/_SECRET are set.
     from omnigent.server.databricks_app import DatabricksConfig
@@ -5538,6 +5544,8 @@ def server(
         github_config=github_config,
         github_store=github_store,
         mcp_registry=mcp_registry,
+        forgejo_config=forgejo_config,
+        forgejo_store=forgejo_store,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
         server_config=server_config,

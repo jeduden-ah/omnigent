@@ -165,6 +165,21 @@ def test_git_asks_for_no_token_for_a_look_alike_url(broker: _Broker, url: str) -
     assert broker.requests == []
 
 
+@pytest.mark.parametrize("host", ["GIT.Example.COM", f"{_HOST}:443", "Git.Example.com:443"])
+def test_other_spellings_of_the_same_host_get_the_token(broker: _Broker, host: str) -> None:
+    broker.start()
+    assert broker.password(f"url=https://{host}/a/b.git") == _TOKEN
+
+
+@pytest.mark.parametrize("host", [f"{_HOST}:4430", f"{_HOST}:0443", f"{_HOST}:443:443"])
+def test_only_the_default_port_is_left_out(broker: _Broker, host: str) -> None:
+    broker.start()
+    assert _TOKEN in broker.ask_helper(f"protocol=https\nhost={_HOST}")
+    broker.requests.clear()
+    assert broker.ask_helper(f"protocol=https\nhost={host}") == ""
+    assert broker.requests == []
+
+
 def test_helper_stays_with_the_host_it_was_installed_for(broker: _Broker) -> None:
     """The server may move to another Forgejo while git still has the old entry."""
     broker.start()

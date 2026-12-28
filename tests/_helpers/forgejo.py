@@ -65,6 +65,10 @@ class FakeForgejo:
     refresh_rivals: threading.Barrier | None = None
     # Holds the reply of a refresh that has taken effect, for a second at most.
     release_refresh_reply: threading.Event | None = None
+    # Answers this many next requests for a path with an error status instead.
+    outages: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Refuses every refresh with this OAuth2 error, whatever its token.
+    refresh_refusal: dict[str, str] | None = None
     received: list[Received] = field(default_factory=list)
     issued: list[str] = field(default_factory=list)
     _codes: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -108,6 +112,8 @@ class FakeForgejo:
         if {key: form.get(key) for key in APPLICATION} != APPLICATION:
             return 400, {**refused, "error_description": "invalid client secret"}
         if form.get("grant_type") == "refresh_token":
+            if self.refresh_refusal is not None:
+                return 400, dict(self.refresh_refusal)
             if self.refresh_rivals is not None:
                 with contextlib.suppress(threading.BrokenBarrierError):
                     self.refresh_rivals.wait(timeout=1)
@@ -132,6 +138,10 @@ class FakeForgejo:
             return self._tokens()
 
     def answer(self, request: Received) -> tuple[int, dict[str, object]]:
+        status, remaining = self.outages.get(request.path, (0, 0))
+        if remaining:
+            self.outages[request.path] = (status, remaining - 1)
+            return status, {"message": "unavailable"}
         if (request.method, request.path) == ("POST", "/login/oauth/access_token"):
             return self._token(request.form)
         if request.path == "/api/v1/user":

@@ -2527,9 +2527,11 @@ describe("SettingsPage", () => {
   describe("Forgejo connection", () => {
     const forgejoHost = "git.example.com";
     let connected: boolean;
+    let needsSignIn: boolean;
 
     beforeEach(() => {
       connected = false;
+      needsSignIn = false;
       mocks.enabledConnections = ["github", "forgejo"];
       mocks.authenticatedFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         if (url === "/v1/connections/forgejo/disconnect" && init?.method === "POST") {
@@ -2544,6 +2546,7 @@ describe("SettingsPage", () => {
           connected_at: null,
           host: forgejoHost,
           login,
+          needs_sign_in: needsSignIn,
         });
       });
     });
@@ -2594,6 +2597,27 @@ describe("SettingsPage", () => {
       fireEvent.click(within(row).getByRole("button", { name: "Disconnect" }));
       expect(await screen.findByRole("button", { name: `Connect ${forgejoHost}` })).toBeEnabled();
       expect(row).not.toHaveTextContent("alice-on-forgejo");
+    });
+
+    it("asks for a new sign-in once the old one has ended", async () => {
+      needsSignIn = true;
+      renderPage("/settings/integrations");
+      expect(await screen.findByRole("button", { name: `Connect ${forgejoHost}` })).toBeEnabled();
+      const row = document.querySelector('[data-settings-item="forgejo-connection"]');
+      expect(row).toHaveTextContent(`Your sign-in to ${forgejoHost} has ended`);
+    });
+
+    it("says that another user has the account without naming them", async () => {
+      window.history.replaceState({}, "", "/settings/integrations?forgejo=account-in-use");
+      try {
+        renderPage("/settings/integrations");
+        const notice = await screen.findByText(/already connected by another user/);
+        expect(notice).toHaveAttribute("role", "alert");
+        expect(notice).toHaveTextContent(forgejoHost);
+        expect(window.location.search).toBe("");
+      } finally {
+        window.history.replaceState({}, "", "/");
+      }
     });
 
     it.each([

@@ -6,13 +6,14 @@ only Forgejo account is one the test creates.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import subprocess
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,13 @@ from tests import test_self_hosted_git_credentials as self_hosted_fixtures
 from tests._helpers.credential_key import (
     restore_process_state,  # noqa: F401 — registers the fixture
 )
-from tests._helpers.deployed_server import SELF_HOSTED_ID, DeployedServer, deployed_server
+from tests._helpers.deployed_server import (
+    OTHER_USER,
+    OWNER,
+    SELF_HOSTED_ID,
+    DeployedServer,
+    deployed_server,
+)
 from tests._helpers.forgejo import REDIRECT_URI, configure_forgejo_env
 from tests.e2e._real_forgejo import USER, RealForgejo, docker_works, run_forgejo
 
@@ -43,12 +50,12 @@ class _Stack:
     server: DeployedServer
     host: github_fixtures._SelfHostedHost
 
-    def connect(self) -> None:
+    def connect(self, user_id: str = OWNER, *, outcome: str = "connected") -> None:
         """Click Connect, approve in Forgejo, and return through the callback."""
-        start = self.server.get("/v1/connections/forgejo/connect")
+        start = self.server.get("/v1/connections/forgejo/connect", user_id)
         assert start.status_code == 302, f"connect answered {start.status_code}"
-        done = self.server.get(self.forgejo.approve(start.headers["location"]))
-        assert done.headers["location"].endswith("?forgejo=connected")
+        done = self.server.get(self.forgejo.approve(start.headers["location"]), user_id)
+        assert done.headers["location"].endswith(f"?forgejo={outcome}")
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         done = self.host.git(*args, cwd=cwd)
@@ -179,3 +186,34 @@ def test_refreshes_at_once_and_a_new_sign_in_keep_the_connection(
     assert [answer.status_code for answer in answers] == [200] * 6
     for answer in answers:
         assert stack.forgejo.api("GET", _REPO, answer.json()["token"]).status_code == 200
+
+
+@pytest.mark.timeout(300)
+def test_real_refusals_end_the_sign_in_only_when_it_is_over(
+    start_stack: Callable[[int], _Stack], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = start_stack(60)
+    stack.connect()
+    # The same account for a second user, which ends the owner's refresh token in Forgejo.
+    stack.connect(OTHER_USER, outcome="account-in-use")
+    assert stack.server.credential("forgejo").status_code == 200
+
+    def status() -> tuple[bool, bool]:
+        answer = stack.server.get("/v1/connections/forgejo/status").json()
+        return answer["connected"], answer["needs_sign_in"]
+
+    config = stack.server.app.state.forgejo_config
+    client = stack.server.app.state.forgejo_client
+    with monkeypatch.context() as wrong:
+        wrong.setattr(client, "_config", replace(config, client_secret="wrong"))
+        stack.server.credential("forgejo")
+    assert status() == (True, False)
+
+    # Someone else uses up the refresh token.
+    store = stack.server.app.state.forgejo_store
+    spent = store.get(OWNER, with_tokens=True).refresh_token
+    asyncio.run(client.refresh_token(spent))
+    stack.server.credential("forgejo")
+    assert status() == (False, True)
+    stack.connect()
+    assert status() == (True, False)

@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
 from omnigent.entities import Conversation
+from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -61,9 +63,26 @@ def _session(*, host_id: str | None = None, labels: dict[str, str] | None = None
 
 
 async def _told(
-    server: DeployedServer, session: Conversation, monkeypatch: pytest.MonkeyPatch
+    server: DeployedServer,
+    session: Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    host_capabilities: list[str] | None = HOST_CAPABILITIES,
 ) -> str:
-    """The instructions the server sends the runner when it starts *session*."""
+    """The instructions the server sends the runner when it starts *session*.
+
+    Its host is connected with *host_capabilities*, or not connected when that is None.
+    """
+    if host_capabilities is not None:
+        hello = HostHelloFrame(
+            version="test",
+            frame_protocol_version=1,
+            name="workstation",
+            capabilities=host_capabilities,
+            git_credentials_opt_in=True,
+        )
+        host_id = session.host_id or SELF_HOSTED_ID
+        server.app.state.host_registry.register(host_id, AsyncMock(), hello, OWNER)
     async with server.app.router.lifespan_context(server.app):
         body = await _init_body(session, monkeypatch)
     return json.loads(body)[SESSION_INIT_PAYLOAD_KEY].get("session_instructions", "")
@@ -91,6 +110,7 @@ async def test_session_on_a_connected_host_learns_both_ways(
     assert "git push origin HEAD:refs/for/main/" in text
     assert "git credential fill" in text
     assert "never print" in text.lower()
+    assert "30 minutes" in text  # git may be refused until the host has its helper
     assert not [token for token in forgejo.issued if token in text]
 
 
@@ -123,3 +143,47 @@ async def test_session_that_gets_no_token_is_told_nothing(
         _connect(server, forgejo)
     text = await _told(server, _session(host_id=SELF_HOSTED_ID), monkeypatch)
     assert forgejo.host in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capabilities", [[], None], ids=["older-host", "not-connected-here"])
+async def test_session_on_a_host_that_may_lack_the_helper_is_told_nothing(
+    server: DeployedServer,
+    forgejo: FakeForgejo,
+    monkeypatch: pytest.MonkeyPatch,
+    capabilities: list[str] | None,
+) -> None:
+    _connect(server, forgejo)
+    session = _session(host_id=SELF_HOSTED_ID)
+    assert await _told(server, session, monkeypatch, host_capabilities=capabilities) == ""
+    assert forgejo.host in await _told(server, session, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sign_in", ["header", "oidc"])
+async def test_only_a_server_that_verifies_logins_describes_forgejo(
+    forgejo: FakeForgejo,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_uri: str,
+    sign_in: str,
+) -> None:
+    configure_forgejo_env(monkeypatch, forgejo.url)
+    with deployed_server(monkeypatch, tmp_path / "s", db_uri, sign_in=sign_in) as server:
+        _connect(server, forgejo)
+        vends = server.credential("forgejo").status_code == 200
+        text = await _told(server, _session(host_id=SELF_HOSTED_ID), monkeypatch)
+    assert vends == (sign_in == "oidc")
+    assert (forgejo.host in text) == vends
+
+
+@pytest.mark.asyncio
+async def test_session_is_told_nothing_once_the_sign_in_has_ended(
+    server: DeployedServer, forgejo: FakeForgejo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forgejo.expires_in = -60
+    _connect(server, forgejo)
+    assert forgejo.host in await _told(server, _session(host_id=SELF_HOSTED_ID), monkeypatch)
+    forgejo.refresh_refusal = {"error": "invalid_grant", "error_description": "no grant"}
+    server.credential("forgejo")
+    assert await _told(server, _session(host_id=SELF_HOSTED_ID), monkeypatch) == ""

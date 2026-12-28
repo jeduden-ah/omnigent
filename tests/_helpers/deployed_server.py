@@ -43,7 +43,11 @@ class DeployedServer:
         return mint_session_cookie(user_id, _COOKIE_KEY, 8, "oidc")
 
     def request(self, method: str, path: str, user_id: str = OWNER) -> httpx.Response:
-        headers = {"Authorization": f"Bearer {self.login(user_id)}"}
+        # The second header counts only on a server that trusts a sign-in proxy.
+        headers = {
+            "Authorization": f"Bearer {self.login(user_id)}",
+            "X-Forwarded-Email": user_id,
+        }
         return httpx.request(method, f"{self.url}{path}", headers=headers, timeout=30)
 
     def get(self, path: str, user_id: str = OWNER) -> httpx.Response:
@@ -58,9 +62,9 @@ class DeployedServer:
 
 @contextlib.contextmanager
 def deployed_server(
-    monkeypatch: pytest.MonkeyPatch, directory: Path, db_uri: str
+    monkeypatch: pytest.MonkeyPatch, directory: Path, db_uri: str, *, sign_in: str = "oidc"
 ) -> Iterator[DeployedServer]:
-    """Build the server from the environment, with OIDC sign-in, and serve it."""
+    """Build the server from the environment, with *sign_in* as sign-in mode, and serve it."""
     from deploy.docker.entrypoint import _resolve_config, build_app
 
     directory.mkdir()
@@ -69,6 +73,7 @@ def deployed_server(
     (directory / "server.yaml").write_text("{}\n")
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     configure_oidc_env(monkeypatch, _COOKIE_KEY)
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", sign_in)
     for name, value in {
         "OMNIGENT_CONFIG": str(directory / "server.yaml"),
         "DATABASE_URL": db_uri,

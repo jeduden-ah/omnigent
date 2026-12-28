@@ -52,16 +52,28 @@ def _expires_within(connection: ForgejoConnection, seconds: int) -> bool:
 
 
 async def _renewed(
-    connection: ForgejoConnection, *, store: ForgejoConnectionStore, client: ForgejoAppClient
+    connection: ForgejoConnection,
+    *,
+    store: ForgejoConnectionStore,
+    client: ForgejoAppClient,
+    confirming: bool = False,
 ) -> ForgejoConnection | None:
-    """The connection with new tokens, or as good as it gets. Call with the user's lock held."""
+    """The connection with new tokens, or as good as it gets. Call with the user's lock held.
+
+    :param confirming: Whether Forgejo refused this token before, so that a refusal counts.
+    """
     if not connection.access_token or not connection.refresh_token:
         return connection
     user_id = connection.user_id
     try:
         tokens = await client.refresh_token(connection.refresh_token)
     except ForgejoSignInEndedError as exc:
-        return await _after_refusal(connection, exc, store=store)
+        if not confirming:
+            return await _after_refusal(connection, store=store, client=client)
+        _logger.warning("Forgejo sign-in of %s ended, they must connect again: %s", user_id, exc)
+        if await asyncio.to_thread(store.end_sign_in, connection):
+            return connection  # its access token may still work, this once
+        return await asyncio.to_thread(store.get, user_id, with_tokens=True)
     except (ForgejoAppError, httpx.HTTPError, ValueError) as exc:
         _logger.warning("Forgejo token refresh failed for %s: %s", user_id, exc)
         return connection
@@ -85,22 +97,15 @@ async def _renewed(
 
 
 async def _after_refusal(
-    connection: ForgejoConnection, refusal: Exception, *, store: ForgejoConnectionStore
+    connection: ForgejoConnection, *, store: ForgejoConnectionStore, client: ForgejoAppClient
 ) -> ForgejoConnection | None:
-    """What is stored once another server had time to store the tokens it got instead.
+    """The tokens that another server got instead, or else those of a second attempt.
 
-    When nothing newer appears, the sign-in is over and is marked so. The access token
-    may still work, and is then used this once.
+    Forgejo changes nothing when it refuses a used token, so asking again is harmless.
     """
-    user_id = connection.user_id
     for delay in _REREAD_DELAYS_S:
         await asyncio.sleep(delay)
-        current = await asyncio.to_thread(store.get, user_id, with_tokens=True)
+        current = await asyncio.to_thread(store.get, connection.user_id, with_tokens=True)
         if current is None or current.refresh_token != connection.refresh_token:
             return current
-    if not await asyncio.to_thread(store.end_sign_in, connection):
-        return await asyncio.to_thread(store.get, user_id, with_tokens=True)
-    _logger.warning(
-        "Forgejo sign-in of %s has ended, they must connect again: %s", user_id, refusal
-    )
-    return connection
+    return await _renewed(connection, store=store, client=client, confirming=True)

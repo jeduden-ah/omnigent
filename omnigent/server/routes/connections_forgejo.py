@@ -25,7 +25,6 @@ from omnigent.server.databricks_app import derive_pkce
 from omnigent.server.forgejo_app import (
     ForgejoAppError,
     ForgejoConfig,
-    ForgejoTokenSet,
     authorize_url,
 )
 from omnigent.server.forgejo_app_client import ForgejoAppClient
@@ -114,13 +113,6 @@ class ForgejoConnectionHooks:
             login, forgejo_user_id = await _persistently(
                 "account lookup", lambda: self.api.fetch_user(tokens.access_token)
             )
-            if await _persistently(
-                "account check",
-                lambda: asyncio.to_thread(self._give_to_holder, user_id, forgejo_user_id, tokens),
-            ):
-                raise ConnectionError(
-                    "another user has this Forgejo account", status="account-in-use"
-                )
             await _persistently(
                 "store",
                 lambda: asyncio.to_thread(
@@ -133,28 +125,6 @@ class ForgejoConnectionHooks:
                 ),
             )
         _logger.info("Forgejo account %s connected for %s", login, user_id)
-
-    def _give_to_holder(self, user_id: str, forgejo_user_id: int, tokens: ForgejoTokenSet) -> bool:
-        """Whether another user holds this account; if so, hand them the new tokens.
-
-        Forgejo names the account only after the exchange, which has ended the holder's
-        refresh token by then. The new tokens are for the same account and application.
-        """
-        holder = next(
-            (
-                each.user_id
-                for each in self.store.list_all()
-                if each.forgejo_user_id == forgejo_user_id and each.user_id != user_id
-            ),
-            None,
-        )
-        if holder is None:
-            return False
-        for _ in range(_ATTEMPTS):  # a refresh of theirs may be storing older tokens
-            connection = self.store.get(holder, with_tokens=True)
-            if connection is None or self.store.replace_tokens(connection, tokens):
-                break
-        return True
 
 
 def create_connections_forgejo_router(

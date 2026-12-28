@@ -43,14 +43,7 @@ _DEFAULT_RETURN_TO = "/settings"
 
 class ConnectionError(Exception):
     """A provider hook failed in a way that should land on the graceful
-    ``?<provider>=<status>`` redirect rather than surface a raw 500.
-
-    :param status: The marker the web app shows a message for.
-    """
-
-    def __init__(self, message: str, *, status: str = "error") -> None:
-        super().__init__(message)
-        self.status = status
+    ``?<provider>=error`` redirect rather than surface a raw 500."""
 
 
 @dataclass
@@ -188,8 +181,7 @@ def create_connection_router(
 
         The signed state is rebound to the authenticated caller so a callback
         can't be replayed or cross-bound to another user. Redirects back to the
-        state's ``return_to`` with a ``?<provider>=connected`` marker, or the
-        status of the failure, ``error`` by default.
+        state's ``return_to`` with a ``?<provider>=connected|error`` marker.
         """
         user_id = _current_user(request)
         # Failure fallbacks have no valid state carrying the client's return_to,
@@ -216,7 +208,7 @@ def create_connection_router(
             await hooks.complete(user_id, code, claims)
         except ConnectionError as exc:
             _logger.warning("%s connect failed for %s: %s", provider, user_id, exc)
-            return redirect_with_status(provider, return_to, exc.status)
+            return redirect_with_status(provider, return_to, "error")
         return redirect_with_status(provider, return_to, "connected")
 
     @router.post(f"/connections/{provider}/disconnect")

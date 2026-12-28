@@ -1888,13 +1888,12 @@ function GithubIntegrationControl() {
 /**
  * Connect / disconnect an account on the server's Forgejo. Once connected, git signs in
  * there as this user on their self-hosted hosts that opted in. The connect action is a
- * full-page redirect; the callback lands back here with its outcome in
- * ``?forgejo=``.
+ * full-page redirect; the callback lands back here with ``?forgejo=connected|error``.
  */
 function ForgejoIntegrationControl() {
   const [status, setStatus] = useState<ForgejoConnectionStatus | null | "loading">("loading");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<"connected" | "error" | "account-in-use" | null>(null);
+  const [notice, setNotice] = useState<"connected" | "error" | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -1910,7 +1909,7 @@ function ForgejoIntegrationControl() {
     // so a reload doesn't re-show the banner.
     const params = new URLSearchParams(window.location.search);
     const outcome = params.get("forgejo");
-    if (outcome === "connected" || outcome === "error" || outcome === "account-in-use") {
+    if (outcome === "connected" || outcome === "error") {
       setNotice(outcome);
       params.delete("forgejo");
       const qs = params.toString();
@@ -1950,14 +1949,12 @@ function ForgejoIntegrationControl() {
           Your account on {status.host} is connected.
         </div>
       )}
-      {(notice === "error" || notice === "account-in-use") && (
+      {notice === "error" && (
         <div
           role="alert"
           className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
         >
-          {notice === "error"
-            ? `Couldn't connect your account on ${status.host}. Please try again.`
-            : `That account on ${status.host} is already connected by another user of this server. Sign in to ${status.host} with your own account, then connect again.`}
+          Couldn't connect your account on {status.host}. Please try again.
         </div>
       )}
 
@@ -1970,12 +1967,12 @@ function ForgejoIntegrationControl() {
             status.connected && status.login
               ? `Connected to ${status.host} as ${status.login}. Sessions on your own hosts that allow it use git there as you.`
               : status.needs_sign_in
-                ? `Your sign-in to ${status.host} has ended. Connect again to use git there.`
+                ? "Your saved Forgejo login no longer works. Connect again, or disconnect to remove it."
                 : FORGEJO_CONNECTION_ENTRY.description
           }
         />
         <div className="flex shrink-0 items-center gap-2">
-          {status.connected ? (
+          {(status.connected || status.needs_sign_in) && (
             <Button
               variant="ghost"
               size="sm"
@@ -1987,7 +1984,8 @@ function ForgejoIntegrationControl() {
             >
               Disconnect
             </Button>
-          ) : (
+          )}
+          {!status.connected && (
             <Button
               size="sm"
               className="h-9"

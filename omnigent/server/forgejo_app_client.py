@@ -22,9 +22,8 @@ from omnigent.server.forgejo_app import (
 
 _HTTP_TIMEOUT_S = 15.0
 
-# Forgejo's refusals of a refresh token itself: a revoked grant is ``invalid_grant``, a
-# used or expired token ``unauthorized_client``. A wrong client secret is
-# ``invalid_client``, which the operator must fix, not the user.
+# How Forgejo refuses a used, expired or revoked refresh token. ``invalid_grant`` can also
+# be a database fault, so ask twice. A wrong client secret is ``invalid_client``.
 _SIGN_IN_ENDED = frozenset({"invalid_grant", "unauthorized_client"})
 
 
@@ -60,7 +59,7 @@ class ForgejoAppClient:
     async def refresh_token(self, refresh_token: str) -> ForgejoTokenSet:
         """Exchange a refresh token, which this uses up, for new tokens.
 
-        :raises ForgejoSignInEndedError: When the token will never work again.
+        :raises ForgejoSignInEndedError: When the token no longer works.
         :raises ForgejoAppError: When the refresh fails for another reason.
         """
         return await self._token_request(

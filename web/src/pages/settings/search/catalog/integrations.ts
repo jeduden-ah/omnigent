@@ -36,8 +36,8 @@ export const FORGEJO_CONNECTION_ENTRY = settingsEntry({
   // The button names the configured server, e.g. "Connect git.example.com".
   nameTemplates: { connect: { before: "Connect " } },
   presence: {
-    connect: { states: ["not connected"] },
-    disconnect: { states: ["connected"] },
+    connect: { states: ["not connected", "login no longer works"] },
+    disconnect: { states: ["connected", "login no longer works"] },
   },
 });
 

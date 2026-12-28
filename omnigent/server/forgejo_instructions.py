@@ -79,9 +79,8 @@ class ForgejoInstructionsProvider:
         host = self._host_store.get_host(session.host_id)
         if host is None or host.sandbox_provider is not None or not host.git_credentials_opt_in:
             return None
-        # An older host has no Forgejo helper. One that is not connected here is unknown.
-        live = self._host_registry.get(session.host_id)
-        if live is None or CAP_FORGEJO_GIT_CREDENTIALS not in live.hello.capabilities:
+        # An older host has no Forgejo helper. One without a live connection here may.
+        if not self._host_registry.host_may_support(session.host_id, CAP_FORGEJO_GIT_CREDENTIALS):
             return None
         if self._connections.get(host.user_id) is None:
             return None

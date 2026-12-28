@@ -25,6 +25,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.entities import ProviderConnection
+from omnigent.runner.identity import server_environment
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
@@ -305,7 +306,7 @@ class McpRegistry:
         assert oauth is not None
         data = {**data, "client_id": oauth.client_id}
         if oauth.client_secret_env:
-            secret = os.environ.get(oauth.client_secret_env)
+            secret = server_environment().get(oauth.client_secret_env)
             if not secret:
                 raise ConnectionError("MCP OAuth client secret is not configured")
             data["client_secret"] = secret

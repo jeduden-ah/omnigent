@@ -30,7 +30,7 @@ class ForgejoAppError(Exception):
 
 
 class ForgejoSignInEndedError(ForgejoAppError):
-    """Forgejo refused a refresh token for good: it was used, has expired or was revoked."""
+    """Forgejo refused a refresh token: it was used, has expired or was revoked."""
 
 
 @dataclass(frozen=True)

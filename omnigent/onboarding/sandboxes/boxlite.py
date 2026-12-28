@@ -54,6 +54,7 @@ from omnigent.onboarding.sandboxes.base import (
     without_server_secrets,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
+from omnigent.runner.identity import server_environment
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -325,7 +326,7 @@ class BoxliteSandboxLauncher(SandboxLauncher):
         """Resolve a server env var NAME to its value (fail loud if unset)."""
         if not name:
             return None
-        value = os.environ.get(str(name))
+        value = server_environment().get(str(name))
         if value is None:
             raise click.ClickException(
                 f"sandbox.boxlite.registry references env var '{name}' but it is "

@@ -59,18 +59,10 @@ class ForgejoConnectionStore(ConnectionStore[ForgejoConnection]):
         connection = super().get(user_id, with_tokens=with_tokens)
         return connection if connection is not None and self._is_usable(connection) else None
 
-    def list_all(self) -> list[ForgejoConnection]:
-        """All usable connections to the configured Forgejo (metadata only)."""
-        return [connection for connection in super().list_all() if self._is_usable(connection)]
-
     def needs_sign_in(self, user_id: str) -> bool:
-        """Whether the user was connected to the configured Forgejo and the sign-in ended."""
+        """Whether a login is stored that no longer works. ``delete`` removes it."""
         connection = super().get(user_id)
-        return (
-            connection is not None
-            and connection.forgejo_host == self._host
-            and connection.needs_sign_in
-        )
+        return connection is not None and not self._is_usable(connection)
 
     @staticmethod
     def _secret(tokens: ForgejoTokenSet | ForgejoConnection) -> dict[str, Any]:

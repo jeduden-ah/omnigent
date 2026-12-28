@@ -31,6 +31,7 @@ import httpx
 
 from omnigent.onboarding.sandboxes.base import SandboxHostLauncher, without_server_secrets
 from omnigent.onboarding.sandboxes.types import RepoWorkspace, SandboxCapabilities
+from omnigent.runner.identity import server_environment
 
 API_TOKEN_ENV_VAR: str = "GENSEE_CONTROLLER_API_TOKEN"
 """Environment variable containing the Gensee control-plane API token."""
@@ -423,7 +424,7 @@ class GenseeSandboxLauncher(SandboxHostLauncher):
         return message[:_MAX_ERROR_DETAIL_CHARS]
 
     def _api_token(self) -> str:
-        token = os.environ.get(self.api_token_env)
+        token = server_environment().get(self.api_token_env)
         if token is None or not token.strip():
             raise GenseeControlError(
                 f"environment variable {self.api_token_env!r} must contain the "

@@ -16,7 +16,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from omnigent.runner.identity import server_secrets_withheld
+from omnigent.runner.identity import SERVER_SECRET_ENV_VARS, server_secrets_withheld
 from omnigent.server.auth import AuthProvider
 from omnigent.server.mcp_registry import (
     McpRegistry,
@@ -200,8 +200,8 @@ async def test_oauth_exchange_requests_json(registry, monkeypatch, grant_type):
 
 
 @pytest.mark.asyncio
-async def test_oauth_service_can_reuse_a_client_secret_that_is_withheld(registry, monkeypatch):
-    name = "OMNIGENT_GITHUB_APP_CLIENT_SECRET"
+@pytest.mark.parametrize("name", sorted(SERVER_SECRET_ENV_VARS))
+async def test_oauth_service_can_reuse_a_value_that_is_withheld(registry, monkeypatch, name):
     monkeypatch.setenv(name, "shared-value")
     entry = service(
         auth="oauth",
@@ -214,7 +214,7 @@ async def test_oauth_service_can_reuse_a_client_secret_that_is_withheld(registry
     )
 
     def exchange(request):
-        assert "client_secret=shared-value" in request.content.decode()
+        assert "shared-value" in request.content.decode()
         return httpx.Response(200, json={"access_token": "test-token"})
 
     client_type = httpx.AsyncClient

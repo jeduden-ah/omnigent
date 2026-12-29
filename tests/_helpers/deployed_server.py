@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
+import logging
+import sys
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import httpx
@@ -29,6 +33,7 @@ SELF_HOSTED_ID = "11111111111111111111111111111111"
 OWNER = "alice@example.com"
 OTHER_USER = "bob@example.com"
 _COOKIE_KEY = b"s" * 32
+_ENTRYPOINT = Path(__file__).parents[2] / "deploy" / "docker" / "entrypoint.py"
 
 
 @dataclass
@@ -60,13 +65,25 @@ class DeployedServer:
         return self.get(f"/v1/hosts/{SELF_HOSTED_ID}/credentials/{provider}", user_id)
 
 
+def _load_entrypoint() -> ModuleType:
+    """Load the entrypoint by path: ``tests/deploy`` can shadow the ``deploy`` package."""
+    spec = importlib.util.spec_from_file_location("_deployed_server_entrypoint", _ENTRYPOINT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, spec.name, module)  # Its dataclasses look themselves up.
+        # Its forced logging setup would remove pytest's log capture.
+        patch.setattr(logging, "basicConfig", lambda **_: None)
+        spec.loader.exec_module(module)
+    return module
+
+
 @contextlib.contextmanager
 def deployed_server(
     monkeypatch: pytest.MonkeyPatch, directory: Path, db_uri: str, *, sign_in: str = "oidc"
 ) -> Iterator[DeployedServer]:
     """Build the server from the environment, with *sign_in* as sign-in mode, and serve it."""
-    from deploy.docker.entrypoint import _resolve_config, build_app
-
+    entrypoint = _load_entrypoint()
     directory.mkdir()
     isolate_provider_resolution(monkeypatch, directory / "providers")
     configure_credential_env(monkeypatch, **{ENC_KEY_ENV_VAR: encode_key(KEY_BYTES)})
@@ -80,7 +97,7 @@ def deployed_server(
         "ARTIFACT_DIR": str(directory / "artifacts"),
     }.items():
         monkeypatch.setenv(name, value)
-    app = build_app(_resolve_config()).app
+    app = entrypoint.build_app(entrypoint._resolve_config()).app
     HostStore(db_uri).upsert_on_connect(
         SELF_HOSTED_ID, "workstation", OWNER, git_credentials_opt_in=True
     )

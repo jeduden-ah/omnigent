@@ -201,7 +201,9 @@ async def test_oauth_exchange_requests_json(registry, monkeypatch, grant_type):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", sorted(SERVER_SECRET_ENV_VARS))
-async def test_oauth_service_can_reuse_a_value_that_is_withheld(registry, monkeypatch, name):
+async def test_oauth_service_can_reuse_a_client_login_but_not_the_encryption_key(
+    registry, monkeypatch, name
+):
     monkeypatch.setenv(name, "shared-value")
     entry = service(
         auth="oauth",
@@ -212,9 +214,10 @@ async def test_oauth_service_can_reuse_a_value_that_is_withheld(registry, monkey
             "client_secret_env": name,
         },
     )
+    sent = []
 
     def exchange(request):
-        assert "shared-value" in request.content.decode()
+        sent.append(request.content.decode())
         return httpx.Response(200, json={"access_token": "test-token"})
 
     client_type = httpx.AsyncClient
@@ -224,8 +227,14 @@ async def test_oauth_service_can_reuse_a_value_that_is_withheld(registry, monkey
         lambda **kwargs: client_type(transport=httpx.MockTransport(exchange), **kwargs),
     )
     with server_secrets_withheld():
-        tokens = await registry.exchange(entry, {"grant_type": "refresh_token"})
-    assert tokens["access_token"] == "test-token"
+        if name.endswith("_ENC_KEY"):
+            with pytest.raises(ConnectionError, match=name) as refused:
+                await registry.exchange(entry, {"grant_type": "refresh_token"})
+            assert "shared-value" not in str(refused.value)
+            assert sent == []
+        else:
+            await registry.exchange(entry, {"grant_type": "refresh_token"})
+            assert "shared-value" in sent[0]
 
 
 @pytest.mark.parametrize(

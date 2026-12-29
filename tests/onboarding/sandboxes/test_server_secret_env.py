@@ -181,12 +181,21 @@ def test_names_are_compared_without_case(secret: str, spelling: Callable[[str], 
     assert without_server_secrets(names) == [SAFE, SAFE.lower()]
 
 
-def test_credentials_the_server_itself_uses_are_still_found(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("name", sorted(SERVER_SECRET_ENV_VARS))
+def test_the_servers_own_logins_can_reuse_a_client_secret_but_not_the_key(
+    name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The operator may name any variable for these, and no sandbox receives them."""
-    name = "OMNIGENT_GITHUB_APP_CLIENT_SECRET"
-    monkeypatch.setenv(name, "shared-value")
+    """The operator names a variable for these, and no sandbox receives its value."""
+    monkeypatch.setenv(name, KEY)
+    readers = (
+        LAUNCHERS["gensee"](api_token_env=name)._api_token,
+        lambda: LAUNCHERS["boxlite"]()._resolve_env_name(name),
+    )
     with server_secrets_withheld():
-        assert LAUNCHERS["gensee"](api_token_env=name)._api_token() == "shared-value"
-        assert LAUNCHERS["boxlite"]()._resolve_env_name(name) == "shared-value"
+        for read in readers:
+            if not name.endswith("_ENC_KEY"):
+                assert read() == KEY
+                continue
+            with pytest.raises(click.ClickException, match=name) as refused:
+                read()
+            assert KEY not in str(refused.value)

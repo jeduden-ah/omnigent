@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 
 import pytest
 
+from omnigent.runner import identity
 from omnigent.runner.identity import (
+    SERVER_SECRET_ENV_VARS,
     drop_server_secrets,
     server_environment,
     server_secrets_withheld,
@@ -170,3 +173,50 @@ def test_a_reader_never_misses_the_key_while_it_is_being_moved(
         for reader in readers:
             reader.join(TIMEOUT_S)
     assert seen == [True]
+
+
+# ── variables the operator names for the server's own use ────────────────
+
+_KEY_NAMES = sorted(name for name in SERVER_SECRET_ENV_VARS if name.endswith("_ENC_KEY"))
+_REUSABLE = sorted(SERVER_SECRET_ENV_VARS - set(_KEY_NAMES))
+
+
+class _CaseInsensitive(dict[str, str]):
+    """``os.environ`` as Windows has it: names are stored in capitals and found in any case."""
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        return super().get(name.upper(), default)
+
+
+@pytest.mark.parametrize("spelling", [str.upper, str.lower])
+@pytest.mark.parametrize("name", _REUSABLE)
+def test_a_withheld_client_secret_can_be_named_for_reuse(
+    name: str, spelling: Callable[[str], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(name, "shared-value")
+    with server_secrets_withheld():
+        assert identity.operator_named_value(spelling(name)) == "shared-value"
+    assert identity.operator_named_value(name) == "shared-value"
+
+
+def test_other_variables_are_looked_up_as_the_platform_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(identity.os, "environ", _CaseInsensitive(SOME_TOKEN="value"))
+    assert identity.operator_named_value("some_token") == "value"
+    assert identity.operator_named_value("MISSING_TOKEN") is None
+
+
+@pytest.mark.parametrize("withheld", [False, True])
+@pytest.mark.parametrize("spelling", [str.upper, str.lower])
+@pytest.mark.parametrize("name", _KEY_NAMES)
+def test_the_encryption_key_cannot_be_named_for_reuse(
+    name: str, spelling: Callable[[str], str], withheld: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(name, KEY)
+    with (
+        server_secrets_withheld() if withheld else nullcontext(),
+        pytest.raises(ValueError, match=spelling(name)) as refused,
+    ):
+        identity.operator_named_value(spelling(name))
+    assert KEY not in str(refused.value)

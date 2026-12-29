@@ -112,15 +112,17 @@ EXECUTION_SOURCES: frozenset[str] = frozenset({"interactive", "automation", "unk
 
 # Secrets only the server uses: the credential store's encryption key, which
 # decrypts every user's stored logins, and the client secrets it connects users'
-# accounts with. Unlike the binding token below, not even
-# the runner may have it, so whoever starts a runner removes it with
+# accounts with. Unlike the binding token below, not even the runner may have
+# them, so whoever starts a runner removes them with
 # :func:`strip_server_secrets`. The older prefixes are listed because
 # ``omnigent/__init__`` copies them onto the current name in every process.
-SERVER_SECRET_ENV_VARS: frozenset[str] = frozenset(
+_ENV_PREFIXES = ("OMNIGENT", "OMNIGENTS", "OMNIAGENTS")
+_ENCRYPTION_KEY_ENV_VARS = frozenset(f"{prefix}_CREDENTIAL_ENC_KEY" for prefix in _ENV_PREFIXES)
+SERVER_SECRET_ENV_VARS: frozenset[str] = _ENCRYPTION_KEY_ENV_VARS | {
     f"{prefix}_{name}"
-    for prefix in ("OMNIGENT", "OMNIGENTS", "OMNIAGENTS")
-    for name in ("CREDENTIAL_ENC_KEY", "FORGEJO_CLIENT_SECRET", "GITHUB_APP_CLIENT_SECRET")
-)
+    for prefix in _ENV_PREFIXES
+    for name in ("FORGEJO_CLIENT_SECRET", "GITHUB_APP_CLIENT_SECRET")
+}
 
 # Env vars that must never reach a child of the runner. The tunnel
 # binding token is seeded into the runner process by the launcher and
@@ -296,6 +298,25 @@ def server_environment() -> dict[str, str]:
     """
     with _withheld_lock:
         return {**os.environ, **_withheld}
+
+
+def operator_named_value(name: str) -> str | None:
+    """Look up a variable that the operator named for a login the server itself uses.
+
+    It may be a client secret that is withheld. Never use it for a value that reaches a
+    runner, a sandbox or an agent.
+
+    :raises ValueError: When *name* is the credential store's key, which would be sent
+        to another service. The message never includes the value.
+    """
+    if name.upper() in _ENCRYPTION_KEY_ENV_VARS:
+        raise ValueError(
+            f"{name} is the key that encrypts stored logins and cannot be used for "
+            "anything else; name another variable"
+        )
+    with _withheld_lock:
+        value = os.environ.get(name)
+        return value if value is not None else _withheld.get(name.upper())
 
 
 def is_server_secret(name: str) -> bool:

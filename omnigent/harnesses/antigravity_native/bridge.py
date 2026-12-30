@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -2760,8 +2761,13 @@ def _fenced_type_into_agy(
     fence_budget: AgyFenceWaitBudget | None,
     submitted: bool = False,
     draft: bool = False,
-) -> None:
-    """Recheck Stop and send one key without a concurrent cancellation RPC."""
+) -> bool:
+    """
+    Recheck Stop and send one key without a concurrent cancellation RPC.
+
+    :returns: ``False`` when another holder had the lock: it was waited for, but nothing was
+        typed, since the screen the key was meant for is old. Judge the screen again, then retry.
+    """
     budget = fence_budget or AgyFenceWaitBudget(_RPC_CALL_TIMEOUT_S + 1.0)
     lock = agy_interrupt_lock(bridge_dir, timeout=budget.remaining_s)
 
@@ -2772,11 +2778,16 @@ def _fenced_type_into_agy(
             return AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         return AgyMessageNotSentError("agy cancellation is still pending")
 
+    waited = False
     began = budget.start_wait()
     try:
         if budget.remaining_s <= 0:
             raise Timeout(str(bridge_dir / "interrupt.lock"))
-        lock.acquire()
+        try:
+            lock.acquire(timeout=0)
+        except Timeout:
+            waited = True
+            lock.acquire()
     except (OSError, Timeout) as exc:
         raise failure() from exc
     finally:
@@ -2785,7 +2796,9 @@ def _fenced_type_into_agy(
         if budget.remaining_s <= 0:
             raise failure()
         _raise_if_stopped(stop, submitted=submitted)
-        _type_into_agy(bridge_dir, socket_path, *args)
+        if not waited:
+            _type_into_agy(bridge_dir, socket_path, *args)
+        return not waited
     finally:
         lock.release()
 
@@ -3462,7 +3475,7 @@ def _type_first_submit_key(
     *,
     stop: threading.Event | None,
     fence_budget: AgyFenceWaitBudget | None = None,
-) -> None:
+) -> bool:
     """
     Type the first submit key; a failure before tmux types it leaves the message unsent.
 
@@ -3471,6 +3484,7 @@ def _type_first_submit_key(
     :param tmux_target: tmux pane target.
     :param key: The submit key, ``"Enter"`` or :data:`_AGY_STEER_KEY`.
     :param stop: Set when the turn is interrupted, or ``None``.
+    :returns: See :func:`_fenced_type_into_agy`.
     :raises AgyMessageNotSentError: When the trust-menu note cannot be dropped first.
     :raises AgyDeliveryStoppedError: When *stop* is set before the key is typed.
     :raises RuntimeError: When tmux fails to type the key.
@@ -3479,7 +3493,7 @@ def _type_first_submit_key(
         _drop_agy_trust_note(bridge_dir)
         # Checked last, so a stop during any blocking probe before this key still counts.
         _raise_if_stopped(stop)
-    _fenced_type_into_agy(
+    return _fenced_type_into_agy(
         bridge_dir,
         socket_path,
         "send-keys",
@@ -3490,6 +3504,50 @@ def _type_first_submit_key(
         fence_budget=fence_budget,
         draft=True,
     )
+
+
+def _type_enter_again(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    needle: str,
+    baseline_region: str,
+    extra_needles: tuple[str, ...],
+    pasted: str,
+    stop: threading.Event | None,
+    fence_budget: AgyFenceWaitBudget | None,
+) -> bool:
+    """
+    Type another submit key, Enter, while agy's input box still holds the draft.
+
+    :returns: ``False``, with nothing typed, once the draft is gone: agy took the earlier key.
+    :raises RuntimeError: When the box is not on screen or the pane cannot be read.
+    """
+    while True:
+        _raise_if_stopped(stop, submitted=True)
+        pane = _pane_before_typing(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            unreadable=_UNREADABLE_AFTER_SUBMIT,
+            no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
+            pasted=pasted,
+            stop=stop,
+            submitted=True,
+        )
+        _raise_if_stopped(stop, submitted=True)
+        if not _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+            return False
+        if _fenced_type_into_agy(
+            bridge_dir,
+            socket_path,
+            *("send-keys", "-t", tmux_target, "Enter"),
+            stop=stop,
+            fence_budget=fence_budget,
+            submitted=True,
+        ):
+            return True
 
 
 def _submit_and_verify(
@@ -3545,50 +3603,73 @@ def _submit_and_verify(
         the visible draft remains in the composer after :data:`_MAX_SUBMIT_ATTEMPTS`
         attempts.
     """
-    with _before_submit():
+    enter_again = functools.partial(
+        _type_enter_again,
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        needle=needle,
+        baseline_region=baseline_region,
+        extra_needles=extra_needles,
+        pasted=pasted,
+        stop=stop,
+        fence_budget=fence_budget,
+    )
+
+    def require_alive(*, submitted: bool) -> None:
+        """Fail fast with the real cause: once the TUI exited, every capture fails."""
         alive = _session_alive(socket_path, tmux_target)
-        _raise_if_stopped(stop)
+        _raise_if_stopped(stop, submitted=submitted)
         if not alive:
             raise RuntimeError(
                 "the agy terminal exited before the message could be submitted; "
                 "restart the session"
             )
-        # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
-        pane = _pane_after_paste(
+
+    while True:
+        with _before_submit():
+            require_alive(submitted=False)
+            # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
+            pane = _pane_after_paste(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                draft_seen=draft_seen,
+                needle=needle,
+                baseline_region=baseline_region,
+                extra_needles=extra_needles,
+                pasted=pasted,
+                stop=stop,
+            )
+            running = _agy_turn_running(pane)
+            shown = _draft_in_input_region(
+                pane, needle, baseline_region, extra_needles=extra_needles
+            )
+            if draft_seen and not shown:
+                # The draft went without a key from Omnigent; something else on screen has the box.
+                raise _AgyMessageMaybeSentError(
+                    "the pasted message left agy's input box before Omnigent sent it; "
+                    "check the Terminal before resending"
+                )
+            if not running and not shown:
+                # A steer's paste never showed and the turn has ended; Enter needs the draft.
+                raise RuntimeError(
+                    "agy never showed the pasted message in its input box, so it was not sent; "
+                    "check the Terminal, clear agy's input box, then resend"
+                )
+            if not running:
+                require_alive(submitted=False)
+        # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
+        if _type_first_submit_key(
             bridge_dir,
             socket_path,
             tmux_target,
-            draft_seen=draft_seen,
-            needle=needle,
-            baseline_region=baseline_region,
-            extra_needles=extra_needles,
-            pasted=pasted,
-            stop=stop,
-        )
-        running = _agy_turn_running(pane)
-        shown = _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles)
-        if draft_seen and not shown:
-            # The draft went without a key from Omnigent; something else on screen has the box.
-            raise _AgyMessageMaybeSentError(
-                "the pasted message left agy's input box before Omnigent sent it; "
-                "check the Terminal before resending"
-            )
-        if not running and not shown:
-            # A steer's paste never showed and the turn has ended; Enter needs the draft on screen.
-            raise RuntimeError(
-                "agy never showed the pasted message in its input box, so it was not sent; "
-                "check the Terminal, clear agy's input box, then resend"
-            )
-    # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
-    if running:
-        _type_first_submit_key(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            _AGY_STEER_KEY,
+            _AGY_STEER_KEY if running else "Enter",
             stop=stop,
             fence_budget=fence_budget,
-        )
+        ):
+            break
+    if running:
         if not draft_seen or _draft_left_composer(
             socket_path,
             tmux_target,
@@ -3600,96 +3681,19 @@ def _submit_and_verify(
         ):
             return
         # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
-        _raise_if_stopped(stop, submitted=True)
-        pane = _pane_before_typing(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            unreadable=_UNREADABLE_AFTER_SUBMIT,
-            no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
-            pasted=pasted,
-            stop=stop,
-            submitted=True,
-        )
-        _raise_if_stopped(stop, submitted=True)
-        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
-            _raise_if_stopped(stop, submitted=True)
-            _fenced_type_into_agy(
-                bridge_dir,
-                socket_path,
-                "send-keys",
-                "-t",
-                tmux_target,
-                "Enter",
-                stop=stop,
-                fence_budget=fence_budget,
-                submitted=True,
-            )
+        enter_again()
         return
     # Only a screen read after the latest Enter shows what agy did with it.
     seen_after_enter: str | None = None
     for attempt in range(_MAX_SUBMIT_ATTEMPTS):
-        # Re-check liveness each attempt: if the TUI exited between the paste and
-        # now, every capture fails and the draft never clears — so fail
-        # fast with the real cause instead of spinning the full budget and then
-        # blaming paste-coalescing.
-        alive = _session_alive(socket_path, tmux_target)
-        _raise_if_stopped(stop, submitted=attempt > 0)
-        if not alive:
-            # Before the first Enter, agy cannot have recorded the message.
-            exited = AgyMessageNotSentError if attempt == 0 else RuntimeError
-            raise exited(
-                "the agy terminal exited before the message could be submitted; "
-                "restart the session"
-            )
         if attempt:
-            _raise_if_stopped(stop, submitted=True)
-            pane = _pane_before_typing(
-                bridge_dir,
-                socket_path,
-                tmux_target,
-                unreadable=_UNREADABLE_AFTER_SUBMIT,
-                no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
-                pasted=pasted,
-                stop=stop,
-                submitted=True,
-            )
-            _raise_if_stopped(stop, submitted=True)
-            if not _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
-            ):
+            require_alive(submitted=True)
+            if not enter_again():
                 return  # agy took the earlier Enter just after the last look
-            _raise_if_stopped(stop, submitted=True)
-            _fenced_type_into_agy(
-                bridge_dir,
-                socket_path,
-                "send-keys",
-                "-t",
-                tmux_target,
-                "Enter",
-                stop=stop,
-                fence_budget=fence_budget,
-                submitted=True,
-            )
-        else:
-            _type_first_submit_key(
-                bridge_dir,
-                socket_path,
-                tmux_target,
-                "Enter",
-                stop=stop,
-                fence_budget=fence_budget,
-            )
         seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
-            alive = _session_alive(socket_path, tmux_target)
-            _raise_if_stopped(stop, submitted=True)
-            if not alive:
-                raise RuntimeError(
-                    "the agy terminal exited before the message could be submitted; "
-                    "restart the session"
-                )
+            require_alive(submitted=True)
             pane = _capture_pane(socket_path, tmux_target, stop=stop)
             _raise_if_stopped(stop, submitted=True)
             if pane:
@@ -4038,12 +4042,17 @@ def _paste_draft(
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
-    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, stop=stop)
-    _raise_if_stopped(stop)
-    # No clearing keys: agy's chat view binds Ctrl+K to approving a waiting sub-agent's step.
-    empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane, stop=stop)
-    _raise_if_stopped(stop)
-    baseline_region = _agy_input_region(empty_pane)
+
+    def _empty_box() -> str:
+        """The input region of agy's empty box, before the paste."""
+        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, stop=stop)
+        _raise_if_stopped(stop)
+        # No clearing keys: agy's chat view binds Ctrl+K to approving a sub-agent's step.
+        pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane, stop=stop)
+        _raise_if_stopped(stop)
+        return _agy_input_region(pane)
+
+    baseline_region = _empty_box()
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -4057,7 +4066,7 @@ def _paste_draft(
         _raise_if_stopped(stop)
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
         _raise_if_stopped(stop)
-        _fenced_type_into_agy(
+        while not _fenced_type_into_agy(
             bridge_dir,
             socket_path,
             "paste-buffer",
@@ -4069,7 +4078,8 @@ def _paste_draft(
             tmux_target,
             stop=stop,
             fence_budget=fence_budget,
-        )
+        ):
+            baseline_region = _empty_box()
     finally:
         if paste_path is not None:
             with contextlib.suppress(OSError):

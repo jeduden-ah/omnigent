@@ -1158,14 +1158,15 @@ async def test_timed_out_runner_cancel_fences_executor_delivery(
         stop: threading.Event,
         fence_budget: antigravity_bridge.AgyFenceWaitBudget,
     ) -> None:
-        antigravity_bridge._fenced_type_into_agy(
+        while not antigravity_bridge._fenced_type_into_agy(
             bridge_dir,
             "socket",
             "send-keys",
             content,
             stop=stop,
             fence_budget=fence_budget,
-        )
+        ):
+            pass  # a real delivery judges the screen again here
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", inject)
     monkeypatch.setattr(

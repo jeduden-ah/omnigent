@@ -4478,14 +4478,15 @@ def test_timed_out_cancel_fences_later_delivery(
         stop: threading.Event,
         fence_budget: bridge.AgyFenceWaitBudget,
     ) -> None:
-        bridge._fenced_type_into_agy(
+        while not bridge._fenced_type_into_agy(
             bridge_dir,
             "socket",
             "send-keys",
             content,
             stop=stop,
             fence_budget=fence_budget,
-        )
+        ):
+            pass  # a real delivery judges the screen again here
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", inject)
     monkeypatch.setattr(bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1]))
@@ -4780,6 +4781,8 @@ def test_send_and_key_fences_share_one_wait_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Time spent on the send lock reduces the later key-fence allowance."""
+    from filelock import Timeout
+
     from omnigent.harnesses.antigravity_native import bridge
 
     clock = [100.0]
@@ -4793,7 +4796,9 @@ def test_send_and_key_fences_share_one_wait_budget(
     clock[0] += 100.0  # readiness is not a lock wait
 
     class ContendedLock:
-        def acquire(self) -> None:
+        def acquire(self, timeout: float | None = None) -> None:
+            if timeout == 0:
+                raise Timeout("interrupt.lock")
             clock[0] += 11.0
 
         def release(self) -> None:
@@ -4834,9 +4839,9 @@ def test_stop_requested_while_waiting_for_key_fence_types_nothing(
         def __init__(self, bridge_dir: Path, timeout: float) -> None:
             self._lock = original_lock(bridge_dir, timeout=timeout)
 
-        def acquire(self) -> None:
+        def acquire(self, timeout: float | None = None) -> None:
             waiting.set()
-            self._lock.acquire()
+            self._lock.acquire(timeout)
 
         def release(self) -> None:
             self._lock.release()

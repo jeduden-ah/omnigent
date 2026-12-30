@@ -3260,7 +3260,10 @@ class _BusyAgy:
         if self.summary["lastUserInputTime"] not in self.inputs:
             self.inputs.append(self.summary["lastUserInputTime"])
         if request.url.path.endswith("/GetCascadeTrajectorySteps"):
-            inputs = [_turn_step("USER_INPUT", metadata={"createdAt": at}) for at in self.inputs]
+            seen = self.inputs
+            if self.other_root and json.loads(request.content)["cascadeId"] == _OTHER_ROOT_ID:
+                seen = [self.other_root["lastUserInputTime"]]
+            inputs = [_turn_step("USER_INPUT", metadata={"createdAt": at}) for at in seen]
             return httpx.Response(200, json={"steps": inputs})
         if request.url.path.endswith("/CancelCascadeInvocation"):
             cascade_id = json.loads(request.content)["cascadeId"]
@@ -3689,6 +3692,207 @@ def test_stop_after_a_quick_turn_spares_the_message_typed_after_it(
     assert agy.is_running()
     assert agy.cancels == []
     assert outcome is not InterruptOutcome.INTERRUPTED
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class _Pressed:
+    """Runs *then* when Stop is pressed."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, then: Callable[[], None]) -> None:
+        settle = AntigravityNativeExecutor._stop_and_settle
+
+        async def _press(executor: AntigravityNativeExecutor, *args: Any) -> InterruptOutcome:
+            then()
+            return await settle(executor, *args)
+
+        monkeypatch.setattr(AntigravityNativeExecutor, "_stop_and_settle", _press)
+
+
+async def _deliver_and_stop(
+    executor: AntigravityNativeExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    messages: list[tuple[str, Callable[[], None], Callable[[], None]]],
+) -> tuple[InterruptOutcome, ExecutorEvent]:
+    """
+    Deliver *messages*, the first as a turn and the others as steers, and stop at the last.
+
+    Each is its text, what happens in agy while it is typed, and what its submit key does.
+    """
+    submitted = [threading.Event() for _ in messages]
+    texts = [text for text, _, _ in messages]
+
+    def _inject(
+        *_args: object, content: str, stop: threading.Event, fence_budget: Any, **_kw: object
+    ) -> None:
+        index = texts.index(content)
+        messages[index][1]()
+        time.sleep(0.002)
+        fence_budget.submitted_at = datetime.now(UTC)  # as bridge.py does before the key
+        messages[index][2]()
+        submitted[index].set()
+        if index == len(messages) - 1:
+            assert stop.wait(10)
+            raise executor_mod.AgyDeliveryStoppedAfterSubmitError("stopped after the submit")
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    turn = asyncio.create_task(_run(executor, texts[0]))
+    assert await asyncio.to_thread(submitted[0].wait, 10)
+    steers = []
+    for text, done in zip(texts[1:], submitted[1:], strict=True):
+        steers.append(asyncio.create_task(executor.enqueue_session_message("main", text)))
+        assert await asyncio.to_thread(done.wait, 10)
+    outcome = await executor.interrupt_session_outcome("main")
+    (event,) = await asyncio.wait_for(turn, timeout=5)
+    await asyncio.gather(*steers, return_exceptions=True)
+    return outcome, event
+
+
+def _nothing() -> None:
+    pass
+
+
+@pytest.mark.parametrize("before", ["steered-turn", "terminal-prompt"])
+def test_stop_does_not_take_earlier_input_for_the_message_still_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: str
+) -> None:
+    """agy is idle and recorded something else, then it runs the last message."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+
+    def _records() -> None:
+        agy.summary = _summary("IDLE", _now())
+
+    last = [("the last message", _nothing, _nothing)]
+    messages = (
+        [("quick question", _nothing, _records), *last]
+        if before == "steered-turn"
+        else [("the last message", _records, _nothing)]
+    )
+    _Pressed(monkeypatch, lambda: setattr(agy, "starts_at", time.monotonic() + 1.0))
+
+    outcome, _ = asyncio.run(_deliver_and_stop(_executor(tmp_path), monkeypatch, messages))
+
+    time.sleep(1.1)
+    assert outcome is InterruptOutcome.FAILED or not agy.is_running()
+
+
+def test_stop_ends_a_steer_that_agy_records_only_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The message before it already ended, which says nothing about the steer."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    messages = [
+        ("quick question", _nothing, lambda: setattr(agy, "summary", _summary("IDLE", _now()))),
+        ("the steer", _nothing, _nothing),
+    ]
+    _Pressed(monkeypatch, lambda: setattr(agy, "starts_at", time.monotonic() + 0.8))
+
+    outcome, _ = asyncio.run(_deliver_and_stop(_executor(tmp_path), monkeypatch, messages))
+
+    assert outcome is InterruptOutcome.INTERRUPTED
+    assert agy.cancels == [_CONVERSATION_ID]
+
+
+def test_stop_ends_the_turn_that_agy_resumes_for_a_sub_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy recorded the message just after the press, so the input is not a newer one."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    agy.sub_agent_completes = True
+
+    def _quick_turn() -> None:
+        agy.sub_agent = _child_summary("RUNNING")
+        agy.summary = _summary("IDLE", _now())
+
+    _Pressed(monkeypatch, lambda: threading.Timer(0.7, _quick_turn).start())
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(
+            _executor(tmp_path), monkeypatch, [("quick question", _nothing, _nothing)]
+        )
+    )
+
+    assert not agy.is_running()
+    assert outcome is not InterruptOutcome.FAILED
+
+
+@pytest.mark.parametrize("text", ["quick question", "/clear", "/btw why?", "/model"])
+def test_stop_spares_what_the_person_types_while_it_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    """In another conversation, or after a command, which agy never records."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+
+    def _type() -> None:
+        time.sleep(0.02)
+        if text.startswith("/"):
+            agy.summary = _summary("RUNNING", _now())
+        else:
+            agy.other_root = _summary("RUNNING", _now())
+
+    _Pressed(monkeypatch, lambda: threading.Timer(0.3, _type).start())
+
+    asyncio.run(_deliver_and_stop(_executor(tmp_path), monkeypatch, [(text, _nothing, _nothing)]))
+
+    assert agy.cancels == []
+
+
+def test_stop_succeeds_when_agy_dies_during_the_first_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy never names its conversation then."""
+    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
+    _BusyAgy(monkeypatch)
+    dies_at = [float("inf")]
+    for module in ("omnigent.harnesses.antigravity_native.interrupt", executor_mod.__name__):
+        monkeypatch.setattr(
+            f"{module}.agy_has_exited", lambda _dir: time.monotonic() >= dies_at[0]
+        )
+    # tmux keeps the dead pane.
+    monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _dir: True)
+    _Pressed(monkeypatch, lambda: dies_at.__setitem__(0, time.monotonic() + 0.3))
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(
+            _executor(tmp_path), monkeypatch, [("quick question", _nothing, _nothing)]
+        )
+    )
+
+    assert outcome is InterruptOutcome.INTERRUPTED
+
+
+@pytest.mark.parametrize("other_typed", ["before", "unknown", "after"])
+def test_only_newer_work_in_another_conversation_holds_a_stopped_turn_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_typed: str
+) -> None:
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.05)
+
+    def _quick_turn() -> None:
+        # Newer than the turn before, older than this one.
+        typed = {"before": _STALE_INPUT_AT, "unknown": "", "after": "2999-01-01T00:00:00Z"}
+        agy.other_root = _summary("RUNNING", typed[other_typed])
+        agy.summary = _summary("IDLE", _now())
+
+    _, event = asyncio.run(
+        _deliver_and_stop(
+            _executor(tmp_path), monkeypatch, [("quick question", _nothing, _quick_turn)]
+        )
+    )
+
+    assert isinstance(event, TurnComplete) is (other_typed == "before")
+    assert agy.cancels == []
 
 
 def test_stop_waits_for_the_conversation_of_the_first_message(

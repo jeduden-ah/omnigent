@@ -3075,7 +3075,8 @@ def _maybe_handle_interaction(
         # An interaction is already being handled off-loop; the re-scan after it finds this.
         return
     state.interacted.add(key)
-    pending["attempt"] = state.asked_again.get(key, 0)
+    attempt = state.asked_again.get(key, 0)
+    request: PendingInteraction = {**pending, "attempt": attempt}
     # Record the deterministic elicitation id this WAITING step surfaces, so that
     # if the step later leaves WAITING out-of-band (answered in the agy TUI, or
     # agy timed it out) :func:`_maybe_withdraw_interaction` can WITHDRAW the parked
@@ -3084,12 +3085,12 @@ def _maybe_handle_interaction(
     # lightweight CLI process without eagerly pulling the server-route stack.
     from omnigent.harnesses.antigravity_native.interactions import agy_elicitation_id
 
-    state.surfaced_elicitations[key] = agy_elicitation_id(cascade_id, pending)
+    state.surfaced_elicitations[key] = agy_elicitation_id(cascade_id, request)
 
     async def _run_bridge() -> None:
-        if await on_pending_interaction(cascade_id, state.port, pending):
+        if await on_pending_interaction(cascade_id, state.port, request):
             # The re-scan below shows the step again if it still waits.
-            state.asked_again[key] = pending["attempt"] + 1
+            state.asked_again[key] = attempt + 1
             state.interacted.discard(key)
 
     def _clear_rescan(done: asyncio.Task[None]) -> None:

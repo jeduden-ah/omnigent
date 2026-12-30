@@ -2258,6 +2258,17 @@ def write_tmux_target(
             os.unlink(tmp_name)
 
 
+def announce_agy_terminal(bridge_dir: Path, *, socket_path: Path, tmux_target: str) -> None:
+    """
+    Advertise a terminal just launched, see :func:`write_tmux_target`, and count its resizes.
+
+    :func:`_capture_pane` starts that count otherwise, and then the first message waits for it.
+    """
+    write_tmux_target(bridge_dir, socket_path=socket_path, tmux_target=tmux_target)
+    with contextlib.suppress(RuntimeError):
+        _start_counting_resizes(str(socket_path), tmux_target)
+
+
 def read_tmux_info(bridge_dir: Path) -> dict[str, str] | None:
     """
     Return the advertised ``{socket_path, tmux_target}`` for the agy terminal.
@@ -2410,7 +2421,7 @@ def _capture_pane(
     Capture the visible pane contents, once agy had time to redraw after a resize.
 
     tmux tells the last resize together with the screen, so a terminal that was not resized
-    lately is read once. The first read of a terminal starts that count and waits once.
+    lately is read once. A read that has to start that count waits once.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.

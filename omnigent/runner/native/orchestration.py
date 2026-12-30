@@ -7893,6 +7893,7 @@ async def _auto_create_antigravity_terminal(
         AntigravityNativeBridgeState,
         agy_gemini_dir,
         agy_home_dir,
+        announce_agy_terminal,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
         mint_agy_launch_id,
@@ -7901,7 +7902,6 @@ async def _auto_create_antigravity_terminal(
         write_agent_instructions,
         write_bridge_state,
         write_mcp_config,
-        write_tmux_target,
     )
     from omnigent.harnesses.antigravity_native.launch import (
         build_agy_launch,
@@ -8246,7 +8246,7 @@ async def _auto_create_antigravity_terminal(
     if tmux_socket is not None and tmux_target is not None:
         try:
             await asyncio.to_thread(
-                write_tmux_target,
+                announce_agy_terminal,
                 bridge_dir,
                 socket_path=tmux_socket,
                 tmux_target=tmux_target,

@@ -100,6 +100,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     AntigravityNativeBridgeState,
     agy_gemini_dir,
     agy_home_dir,
+    announce_agy_terminal,
     bridge_dir_for_bridge_id,
     clear_bridge_state,
     ensure_agy_feedback_survey_disabled,
@@ -112,7 +113,6 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_agent_instructions,
     write_bridge_state,
     write_mcp_config,
-    write_tmux_target,
 )
 from omnigent.harnesses.antigravity_native.launch import (
     ARGV_TOKEN_REFUSAL_TITLE,
@@ -1330,7 +1330,7 @@ async def _launch_and_record(
     # nothing to address). Only when the runner exposed a local pane.
     if launched.tmux_socket is not None and launched.tmux_target is not None:
         await asyncio.to_thread(
-            write_tmux_target,
+            announce_agy_terminal,
             bridge_dir,
             socket_path=launched.tmux_socket,
             tmux_target=launched.tmux_target,

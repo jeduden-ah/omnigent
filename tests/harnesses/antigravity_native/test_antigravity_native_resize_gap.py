@@ -517,7 +517,7 @@ def test_the_first_message_does_not_wait_for_a_terminal_that_started_a_while_ago
     agy: _ResizedAgy, tmp_path: Path
 ) -> None:
     """The resizes are counted from the start of the terminal, while agy itself starts."""
-    bridge.write_tmux_target(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    bridge.announce_agy_terminal(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
     agy.clock.sleep(2.5)
     began = agy.clock.now
 
@@ -537,7 +537,7 @@ def test_a_terminal_without_tmux_is_still_announced(
 
     monkeypatch.setattr("subprocess.run", _fail)
 
-    bridge.write_tmux_target(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    bridge.announce_agy_terminal(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
 
     assert bridge.read_tmux_info(tmp_path) is not None
 

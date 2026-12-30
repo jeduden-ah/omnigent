@@ -321,6 +321,7 @@ _LONG = "make test ARGS='--only the-slow-ones --twice --verbose'"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gaps", [1, 8], ids=["resized", "dragged"])
 @pytest.mark.parametrize("read", range(1, 9))
 @pytest.mark.parametrize("digit_answers", [True, False], ids=["agy-1.6", "digit-needs-enter"])
 @pytest.mark.parametrize(
@@ -341,11 +342,13 @@ async def test_a_menu_cut_by_a_narrower_pane_is_read_again(
     result: dict[str, Any],
     digit_answers: bool,
     read: int,
+    gaps: int,
 ) -> None:
     """Its text and its rows end at the new edge for a moment, then agy redraws them."""
     agy.waiting = [request_]
     agy.digit_answers = digit_answers
     agy.gap_from_read = read
+    agy.gaps = gaps
     agy.frame = resize._cut_then_footer_only
 
     await web.answer(result)

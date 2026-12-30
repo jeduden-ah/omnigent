@@ -1,12 +1,19 @@
 """After a terminal resize agy shows its footer without its input box for a moment.
 
 Measured on agy 1.6.1 and 1.6.5: every resize hides the box, or an open menu, for up to
-0.19 s, idle or running. While a panel is dragged this repeats about every 0.25 s.
+0.19 s, idle or running, and the screen can be wrong until 0.41 s after the last one. While a
+panel is dragged this repeats about every 0.25 s. tmux counts the resizes, see the fake.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
+import re
+import shutil
+import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,6 +67,11 @@ class _ResizedAgy(keys._FakeAgy):
         self.frame: Callable[[str, float], str] = _footer_only
         self.gap_started: float | None = None
         self.after_gap: Callable[[], None] = lambda: None
+        self.gap_is_a_resize = True  # else agy hides its box on its own
+        self.stalled_reads = range(0)
+        self.pressed_at: list[float] = []
+        self.options: dict[str, str] = {}  # tmux's, "@omnigent_resized" is "<count> <second>"
+        self.hooked = False
 
     def screen(self) -> str:
         if self.asks:
@@ -71,6 +83,7 @@ class _ResizedAgy(keys._FakeAgy):
         return "\n".join([*rows, footer.replace(" " * 8, " " * _CUT_AT)])
 
     def press(self, key: str) -> None:
+        self.pressed_at.append(self.clock.now)
         if self.asks and key in {"Enter", "Escape"}:
             self.asks = ""
             self.keys.append(key)
@@ -86,17 +99,41 @@ class _ResizedAgy(keys._FakeAgy):
         gap, into = divmod(self.clock.now - self.gap_started, max(_REDRAW_EVERY_S, self.gap_s))
         return into if gap < self.gaps and into < self.gap_s else None
 
+    def _count_resizes(self) -> None:
+        """What a ``window-resized`` hook keeps in tmux while the gaps come and go."""
+        if self.gap_started is None or not self.gap_is_a_resize or not self.hooked:
+            return
+        every = max(_REDRAW_EVERY_S, self.gap_s)
+        last = min(int((self.clock.now - self.gap_started) // every), self.gaps - 1)
+        self.options["@omnigent_resized"] = f"{last + 1} {int(self.gap_started + last * every)}"
+
+    def _format(self, text: str) -> str:
+        text = text.replace("%s", str(int(self.clock.now)))
+        return re.sub(r"#\{(@\w+)\}", lambda m: self.options.get(m[1], ""), text)
+
     def run(self, argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if argv[3] == "set-option":
+            self.hooked = any("window-resized" in arg for arg in argv)
+            self.options["@omnigent_resized"] = f"0 {int(self.clock.now)}"
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if argv[3] != "capture-pane":
             return super().run(argv, **kwargs)
         self.reads += 1
         assert self.reads < 5000, "the bridge reads agy's screen without end"
+        if self.reads in self.stalled_reads:
+            timeout = kwargs["timeout"]
+            assert isinstance(timeout, float)
+            self.clock.now += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
         into = self._into_gap()
         if self.gap_started is not None and into is None:
             after, self.after_gap = self.after_gap, lambda: None
             after()
-        self.clock.now += self.read_s
+        self._count_resizes()
         screen = self.screen() if into is None else self.frame(self.screen(), into)
+        if "display-message" in argv:
+            screen += "\n" + self._format(argv[-1]) + "\n"
+        self.clock.now += self.read_s
         return SimpleNamespace(returncode=0, stdout=screen, stderr="")
 
     def sent(self) -> tuple[list[str], list[str], str, int]:
@@ -130,17 +167,18 @@ def _status_row_wrapped(screen: str, _into: float) -> str:
     return "\n".join([*rows, footer[:-5], footer[-5:]])
 
 
-def _torn(screen: str, _into: float) -> str:
+def _torn(screen: str, _into: float, *, wrapped: int = 12, sent: bool = True) -> str:
     """The old screen in a narrower pane, its rules wrapped and agy's spinner over the ``>``.
 
     Captured from agy 1.6.1 and 1.6.5 during a turn. The last sent message is then the only
     prompt row between two rules.
     """
     rows = []
+    if sent:
+        rows = [keys._RULE, "> an earlier message", "", "  Working on it", "⡿ Generating..."]
     for row in screen.splitlines():
-        rows += [row, row[:12]] if row == keys._RULE else [row.replace("> ", "⢿ ", 1)]
-    sent = f"{keys._RULE}\n> an earlier message\n\n  Working on it\n⡿ Generating..."
-    return "\n".join([sent, *rows])
+        rows += [row, row[:wrapped]] if row == keys._RULE else [row.replace("> ", "⢿ ", 1)]
+    return "\n".join(rows)
 
 
 @pytest.fixture
@@ -170,12 +208,7 @@ def _to_default(bridge_dir: Path) -> None:
     assert bridge.inject_permission_mode(bridge_dir, mode="default", timeout_s=5.0) == "default"
 
 
-@pytest.mark.parametrize(
-    "frame",
-    [_footer_only, _end_of_a_wrapped_footer, _blank, _cut_then_footer_only, _status_row_wrapped],
-    ids=keys._name,
-)
-@pytest.mark.parametrize(
+_EVERY_SEND = pytest.mark.parametrize(
     ("send", "state"),
     [
         pytest.param(keys._message, {}, id="message"),
@@ -190,6 +223,14 @@ def _to_default(bridge_dir: Path) -> None:
         pytest.param(keys._skip, {"asks": _QUESTION}, id="skip"),
     ],
 )
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [_footer_only, _end_of_a_wrapped_footer, _blank, _cut_then_footer_only, _status_row_wrapped],
+    ids=keys._name,
+)
+@_EVERY_SEND
 def test_a_gap_at_any_read_changes_nothing_that_is_sent(
     monkeypatch: pytest.MonkeyPatch,
     bridge_dir: Path,
@@ -217,8 +258,218 @@ def test_a_gap_at_any_read_changes_nothing_that_is_sent(
     assert not wrong, f"of {undisturbed.reads} reads"
 
 
-def test_a_draft_hidden_by_a_torn_screen_is_still_sent(
+@_EVERY_SEND
+def test_a_drag_from_any_read_changes_nothing_that_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    send: Callable[[Path], None],
+    state: dict[str, object],
+) -> None:
+    """Two seconds of dragging that never show a whole box: first hidden, then half drawn."""
+    undisturbed = _start(monkeypatch)
+    keys._set(undisturbed, **state)
+    send(bridge_dir)
+
+    wrong = {}
+    for read in range(1, undisturbed.reads + 1):
+        agy = _start(monkeypatch)
+        keys._set(agy, gap_from_read=read, gaps=8, gap_s=_REDRAW_EVERY_S, **state)
+
+        def _frame(screen: str, into: float, agy: _ResizedAgy = agy) -> str:
+            assert agy.gap_started is not None
+            early = agy.clock.now - agy.gap_started < 1.0
+            return _footer_only(screen, into) if early else _torn(screen, into)
+
+        agy.frame = _frame
+        try:
+            send(bridge_dir)
+        except (RuntimeError, AssertionError) as exc:
+            wrong[read] = f"{type(exc).__name__}: {str(exc)[:90]}"
+        else:
+            if agy.sent() != undisturbed.sent():
+                wrong[read] = f"sent {agy.sent()}"
+    assert not wrong, f"of {undisturbed.reads} reads"
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["idle", "running"])
+@pytest.mark.parametrize("gap_is_a_resize", [True, False], ids=["resize", "own-redraw"])
+def test_a_menu_still_being_drawn_gets_no_key_from_a_message(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, gap_is_a_resize: bool, running: bool
+) -> None:
+    """After a hidden frame the old box shows for 0.15 s more, but a menu takes the keys."""
+    answered = []
+    for read in range(1, 12):
+        agy = _start(monkeypatch)
+        keys._set(agy, running=running, gap_from_read=read, gap_is_a_resize=gap_is_a_resize)
+        old = agy.screen
+
+        def _open(agy: _ResizedAgy = agy, old: Callable[[], str] = old) -> None:
+            box, drawn_at = old(), agy.clock.now + 0.15
+            agy.menu = True
+            monkeypatch.setattr(agy, "screen", lambda: box if agy.clock.now < drawn_at else old())
+
+        agy.after_gap = _open
+        with contextlib.suppress(RuntimeError):
+            keys._message(bridge_dir)
+        if agy.menu_answered:
+            answered.append(read)
+    assert answered == []
+
+
+@pytest.mark.parametrize("running", [False, True], ids=["idle", "running"])
+def test_a_menu_that_opens_during_a_drag_gets_no_key_from_a_message(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, running: bool
+) -> None:
+    answered = []
+    for read in range(1, 10):
+        for tenths in range(0, 28, 2):
+            agy = _start(monkeypatch)
+            keys._set(agy, running=running, gap_from_read=read, gaps=8)
+            run = agy.run
+
+            def _run(
+                argv: list[str],
+                agy: _ResizedAgy = agy,
+                run: Callable[..., SimpleNamespace] = run,
+                after: float = tenths / 10,
+                **kwargs: object,
+            ) -> SimpleNamespace:
+                began = agy.gap_started
+                if began is not None and agy.clock.now >= began + after and not agy.submitted:
+                    agy.menu = agy.menu or not agy.menu_answered
+                return run(argv, **kwargs)
+
+            monkeypatch.setattr("subprocess.run", _run)
+            with contextlib.suppress(RuntimeError):
+                keys._message(bridge_dir)
+            if agy.menu_answered:
+                answered.append((read, tenths))
+    assert answered == []
+
+
+def test_a_switch_that_reached_default_is_never_reported_as_refused(
     monkeypatch: pytest.MonkeyPatch, bridge_dir: Path
+) -> None:
+    """The time may run out right after the press that reached it."""
+    wrong = []
+    for hundredths in range(0, 300, 5):
+        agy = _start(monkeypatch)
+        agy.mode = 1
+        try:
+            bridge.inject_permission_mode(
+                bridge_dir,
+                mode="default",
+                timeout_s=5.0,
+                deadline=agy.clock.now + hundredths / 100,
+            )
+        except RuntimeError:
+            if agy.mode == 0:
+                wrong.append(hundredths)
+    assert wrong == []
+
+
+@pytest.mark.parametrize("stalled", range(1, 5))
+@pytest.mark.parametrize("send", [keys._model, keys._effort, keys._mode], ids=keys._name)
+def test_a_switch_is_not_applied_after_the_server_gave_up(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    send: Callable[[Path], None],
+    stalled: int,
+) -> None:
+    """The server waits 20 s; a tmux that stalls uses up 10 s with a single read."""
+    late = {}
+    for read in range(1, 10):
+        agy = _start(monkeypatch)
+        agy.stalled_reads = range(read, read + stalled)
+        started = agy.clock.now
+        with contextlib.suppress(RuntimeError):
+            if send is keys._mode:
+                bridge.inject_permission_mode(
+                    bridge_dir, mode="plan", timeout_s=5.0, deadline=started + 15.0
+                )
+            else:
+                send(bridge_dir)
+        if agy.pressed_at and agy.pressed_at[-1] - started >= 20.0:
+            late[read] = agy.pressed_at[-1] - started
+    assert late == {}
+
+
+# What each took before resizes were waited out, and a little more. An answer may also wait
+# 0.5 s to see whether its digit was enough.
+_STEADY_S = {
+    keys._message: 0.3,
+    keys._model: 0.4,
+    keys._effort: 0.4,
+    keys._mode: 0.6,
+    _to_default: 0.85,
+    keys._approve: 0.7,
+    _reject: 0.7,
+    keys._answer: 0.7,
+    keys._skip: 0.7,
+}
+
+
+@_EVERY_SEND
+def test_without_a_recent_resize_nothing_gets_slower(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    send: Callable[[Path], None],
+    state: dict[str, object],
+) -> None:
+    """Only the first delivery to a terminal, which starts the count, may wait once."""
+    took = []
+    for known in (True, False):
+        agy = _start(monkeypatch)
+        keys._set(agy, **state)
+        if known:
+            agy.hooked, agy.options["@omnigent_resized"] = True, f"7 {int(agy.clock.now) - 60}"
+        started = agy.clock.now
+        send(bridge_dir)
+        took.append((agy.clock.now - started, agy.reads))
+    (steady_s, steady_reads), (first_s, first_reads) = took
+    assert steady_s <= _STEADY_S[send], "slower than before resizes were waited out"
+    assert first_s <= steady_s + 1.0
+    assert first_reads >= steady_reads
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+def test_a_real_tmux_tells_a_recent_resize(tmp_path: Path) -> None:
+    """The count sees a resize that goes back to the old size, and leaves the user's hook."""
+    socket_path = str(tmp_path / "s")
+
+    def _tmux(*args: str) -> str:
+        done = subprocess.run(
+            ["tmux", "-S", socket_path, "-f", "/dev/null", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return done.stdout.strip()
+
+    def _seconds_to_read() -> float:
+        started = time.monotonic()
+        assert bridge._capture_pane(socket_path, "main") == "hello\n" + "\n" * 19
+        return time.monotonic() - started
+
+    _tmux("new-session", "-d", "-s", "main", "-x", "80", "-y", "20", "echo hello; sleep 60")
+    try:
+        _tmux("set-hook", "-g", "window-resized", "set-option -g @user yes")
+        time.sleep(0.3)
+        assert _seconds_to_read() >= 0.6, "the first read starts the count"
+        time.sleep(2.0)
+        assert _seconds_to_read() < 0.5
+        for width in ("70", "80"):
+            _tmux("resize-window", "-t", "main", "-x", width, "-y", "20")
+        assert _seconds_to_read() >= 0.6
+        assert _tmux("show-options", "-gv", "@user") == "yes"
+    finally:
+        _tmux("kill-server")
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["after-a-message", "nothing-above"])
+@pytest.mark.parametrize("wrapped", [1, 4, 7, 12])
+def test_a_draft_hidden_by_a_torn_screen_is_still_sent(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, wrapped: int, sent: bool
 ) -> None:
     """A draft that a half-drawn screen does not show has not left agy's box."""
     undisturbed = _start(monkeypatch)
@@ -227,7 +478,8 @@ def test_a_draft_hidden_by_a_torn_screen_is_still_sent(
 
     for read in range(1, undisturbed.reads + 1):
         agy = _start(monkeypatch)
-        keys._set(agy, running=True, gap_from_read=read, frame=_torn)
+        keys._set(agy, running=True, gap_from_read=read)
+        agy.frame = functools.partial(_torn, wrapped=wrapped, sent=sent)
         keys._message(bridge_dir)
         assert agy.sent() == undisturbed.sent(), f"torn at read {read}"
 
@@ -263,7 +515,7 @@ def test_a_screen_that_stays_stale_is_refused_after_a_bounded_wait(
 
     assert str(raised.value).startswith(error)
     assert agy.sent() == ([], [], "", 0)
-    assert 1.0 <= agy.clock.now - started <= 6.0
+    assert 0.5 <= agy.clock.now - started <= 6.0
 
 
 @pytest.mark.parametrize("send", [keys._model, keys._effort, keys._mode], ids=keys._name)
@@ -277,7 +529,7 @@ def test_a_switch_on_a_screen_that_stays_stale_is_refused(
         send(bridge_dir)
 
     assert agy.sent() == ([], [], "", 0)
-    assert 1.0 <= agy.clock.now - started <= 6.0
+    assert 0.5 <= agy.clock.now - started <= 6.0
 
 
 @pytest.mark.parametrize("send", [keys._approve, _reject, keys._answer], ids=keys._name)
@@ -292,7 +544,7 @@ def test_an_answer_whose_menu_never_comes_back_is_refused(
         send(bridge_dir)
 
     assert agy.keys == []
-    assert 1.0 <= agy.clock.now - started <= 6.0
+    assert 0.5 <= agy.clock.now - started <= 6.0
 
 
 @pytest.mark.parametrize(
@@ -310,7 +562,7 @@ def test_a_menu_that_opens_while_the_box_is_hidden_is_refused_at_once(
 
     assert agy.sent() == ([], [], "", 0)
     assert agy.asks == asks, "the refusal came before the menu opened, or a key answered it"
-    assert agy.clock.now - started < 0.4 + 0.3
+    assert agy.clock.now - started < 0.4 + 1.0
 
 
 def test_a_stop_ends_the_wait_for_the_box(agy: _ResizedAgy, bridge_dir: Path) -> None:

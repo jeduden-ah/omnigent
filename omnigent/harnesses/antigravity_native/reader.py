@@ -57,7 +57,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import itertools
 import json
 import logging
 import re
@@ -959,6 +958,7 @@ async def _post_undelivered(
         async with asyncio.timeout(_NOTICE_WAIT_S):
             while True:
                 try:
+                    # custom-lint: disable=server-call-retry -- this loop is the retry
                     response = await client.post(
                         f"/v1/sessions/{url_component(session['session_id'])}/events",
                         json={"type": event.event_type, "data": event.data},
@@ -3218,7 +3218,9 @@ async def _resurface_pending_interaction(
     :param until_read: Go on until a read succeeds, since a step must be asked again. The
         reader's teardown ends it.
     """
-    for attempt in itertools.count():
+    attempt = -1
+    while True:
+        attempt += 1
         try:
             steps = await asyncio.to_thread(get_trajectory_steps, state.port, cascade_id)
             break

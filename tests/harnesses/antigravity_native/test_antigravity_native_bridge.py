@@ -5710,3 +5710,131 @@ def test_framed_composer_with_a_real_draft_keeps_its_text() -> None:
     region = _mod._agy_input_region(f"{sep}\n> hello there\n{sep}\n? for shortcuts")
 
     assert _mod._agy_draft_candidate_lines(region) == ["hello there"]
+
+
+def _cut_to_pane(row: str, width: int) -> str:
+    """Return *row* as agy 1.6 draws its mode hint in a pane of *width* columns.
+
+    Measured on 1.6.1 and 1.6.5 from 80 down to 8 columns: agy leaves the last column
+    free and ends a hint that does not fit with three dots, so a cut row is always
+    ``width - 1`` columns long.
+    """
+    return row if len(row) < width else f"{row[: width - 4]}..."
+
+
+def _agy_box_pane(rows: list[str], width: int, *, framed: bool = True) -> str:
+    """Return an idle agy pane of *width* columns with *rows* in its input box."""
+    footer = "? for shortcuts"
+    mode = "auto · Gemini · high"
+    if width > len(footer) + len(mode):
+        footer += mode.rjust(width - len(footer))
+    rule = ["─" * width] if framed else []
+    return "\n".join([*rule, *rows, *rule, footer])
+
+
+_AUTO_HINT_ROW = f"> {_AGY_MODE_PLACEHOLDER_ROWS[2]}"
+_CUT_AUTO_HINT_ROW = "> Auto mode: edits & safe commands auto-approved (shift+tab t..."
+_FRAMED = pytest.mark.parametrize("framed", [True, False], ids=["framed", "unframed"])
+# The widest pane that cuts the hint, and two much narrower ones.
+_CUT_HINTS = pytest.mark.parametrize(
+    ("hint_row", "width"),
+    [
+        pytest.param(f"> {hint}", width, id=f"{hint.split(' ')[0]}-{width}")
+        for hint in _AGY_MODE_PLACEHOLDER_ROWS
+        for width in (len(f"> {hint}"), 40, 24)
+    ],
+)
+
+
+def test_cut_hint_fixture_matches_what_agy_drew() -> None:
+    """The rows real agy drew, so the generated panes below are not invented."""
+    plan, accept_edits, auto, _ = (f"> {hint}" for hint in _AGY_MODE_PLACEHOLDER_ROWS)
+    assert _cut_to_pane(auto, 65) == _CUT_AUTO_HINT_ROW
+    assert _cut_to_pane(plan, 55) == plan
+    assert _cut_to_pane(plan, 54) == "> Plan mode: research & plan only (shift+tab to cy..."
+    assert _cut_to_pane(accept_edits, 50) == "> Accept-edits mode: file edits auto-approved ..."
+
+
+@_FRAMED
+@_CUT_HINTS
+def test_a_mode_hint_cut_by_a_narrow_pane_is_an_empty_box(
+    tmp_path: Path, _fast_tmux_timeouts: None, hint_row: str, width: int, framed: bool
+) -> None:
+    pane = _agy_box_pane([_cut_to_pane(hint_row, width)], width, framed=framed)
+
+    assert not _mod._agy_box_holds_draft(pane)
+    assert _mod._pane_with_empty_input_box(tmp_path, _AGY_SOCKET, "main", pane) == pane
+
+
+@_FRAMED
+@_CUT_HINTS
+def test_a_cut_mode_hint_is_not_a_rendered_paste(hint_row: str, width: int, framed: bool) -> None:
+    pane = _agy_box_pane([_cut_to_pane(hint_row, width)], width, framed=framed)
+    baseline = _mod._agy_input_region(_agy_box_pane([">"], width, framed=framed))
+
+    assert not _mod._draft_in_input_region(pane, "", baseline)
+    # A message that happens to repeat the hint's words has not rendered either.
+    assert not _mod._draft_in_input_region(pane, hint_row[2:12], baseline)
+
+
+@_FRAMED
+def test_a_message_is_delivered_to_a_box_with_a_cut_mode_hint(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, framed: bool
+) -> None:
+    """The pane as it was when chat messages were refused, 65 columns wide."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    empty = _agy_box_pane([_CUT_AUTO_HINT_ROW], 65, framed=framed)
+    agy_pane.screen = empty
+    agy_pane.reactions = {
+        "paste-buffer": _agy_box_pane(["> Reply with exactly WORKING"], 65, framed=framed),
+        # The box is empty again, so agy draws the hint again.
+        "Enter": empty.replace("? for shortcuts", "esc to cancel  "),
+    }
+
+    inject_user_message_via_tui(bridge_dir, content="Reply with exactly WORKING", timeout_s=0.5)
+
+    assert any("paste-buffer" in command for command in agy_pane.typed)
+    assert [command[-1] for command in agy_pane.typed].count("Enter") == 1
+
+
+@_FRAMED
+@pytest.mark.parametrize(
+    ("rows", "width"),
+    [
+        pytest.param(["> Auto mode: edits"], 65, id="starts-like-a-hint"),
+        pytest.param([_AUTO_HINT_ROW[:64]], 65, id="starts-like-a-hint-and-fills-the-row"),
+        pytest.param([f"{_AUTO_HINT_ROW[:63]}…"], 65, id="other-ellipsis"),
+        pytest.param([f"{_CUT_AUTO_HINT_ROW} do it"], 80, id="cut-hint-then-text"),
+        pytest.param([_CUT_AUTO_HINT_ROW], 80, id="cut-though-it-fits"),
+        pytest.param(["> A..."], 80, id="one-letter"),
+        pytest.param(["> Auto..."], 80, id="one-word"),
+        pytest.param(["> Auto..."], 65, id="one-word-in-a-pane-that-cuts-hints"),
+        pytest.param(
+            [_cut_to_pane(f"> Auto mode: my own note {'about the plan ' * 4}", 65)],
+            65,
+            id="fills-the-row-but-is-no-hint",
+        ),
+        pytest.param([_CUT_AUTO_HINT_ROW, "  then deploy it"], 65, id="second-row"),
+        pytest.param([_CUT_AUTO_HINT_ROW, "", "  then deploy it"], 65, id="row-after-a-blank"),
+        # Omnigent leaves such a row out of the draft, so the first row must still count.
+        pytest.param([_CUT_AUTO_HINT_ROW, "  Generating it"], 65, id="second-row-like-status"),
+    ],
+)
+def test_a_draft_that_resembles_a_cut_mode_hint_still_blocks_delivery(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    rows: list[str],
+    width: int,
+    framed: bool,
+) -> None:
+    """agy cuts only a hint that does not fit, to the pane's width, and alone in the box."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _agy_box_pane(rows, width, framed=framed)
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []

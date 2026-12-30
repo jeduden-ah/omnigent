@@ -3779,7 +3779,7 @@ def test_stop_does_not_take_earlier_input_for_the_message_still_to_start(
 
     outcome, _ = asyncio.run(_deliver_and_stop(_executor(tmp_path), monkeypatch, messages))
 
-    time.sleep(1.1)
+    time.sleep(1.1)  # custom-lint: disable=sleep-then-assert -- the message must stay ended
     assert outcome is InterruptOutcome.FAILED or not agy.is_running()
 
 

@@ -3904,6 +3904,53 @@ def test_only_newer_work_in_another_conversation_holds_a_stopped_turn_open(
     assert agy.cancels == []
 
 
+@pytest.mark.parametrize("adopted_after_s", [0.0, 0.3], ids=["adopted", "adopted-meanwhile"])
+@pytest.mark.parametrize("starts_after_s", [None, 0.5], ids=["finished", "recorded-late"])
+def test_stop_finds_the_first_message_outside_the_conversation_made_at_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    starts_after_s: float | None,
+    adopted_after_s: float,
+) -> None:
+    """Omnigent makes one at launch, but agy runs the first message in one of its own."""
+    _seed_state(tmp_path, conversation_id=_OTHER_ROOT_ID)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", "")
+    agy.other_root = _summary("IDLE", "")
+
+    def _quick_turn() -> None:
+        if starts_after_s is None:
+            agy.summary = _summary("IDLE", _now())
+
+    def _when_pressed() -> None:
+        if starts_after_s is not None:
+            agy.starts_at = time.monotonic() + starts_after_s
+        adopted_at = (starts_after_s or 0.0) + adopted_after_s
+        threading.Timer(adopted_at, _seed_state, [tmp_path]).start()
+
+    _Pressed(monkeypatch, _when_pressed)
+    # The turn's own wait reads agy too late to see the end by itself.
+    read = executor_mod.get_all_cascade_trajectories
+    slow = iter([0.9])
+
+    def _read(*args: Any, **kwargs: Any) -> dict[str, object]:
+        time.sleep(next(slow, 0.0))
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _read)
+
+    outcome, event = asyncio.run(
+        _deliver_and_stop(
+            _executor(tmp_path), monkeypatch, [("quick question", _nothing, _quick_turn)]
+        )
+    )
+
+    late = starts_after_s is not None
+    assert agy.cancels == ([_CONVERSATION_ID] if late else [])
+    assert outcome is (InterruptOutcome.INTERRUPTED if late else InterruptOutcome.ALREADY_FINISHED)
+    assert isinstance(event, TurnCancelled if late else TurnComplete)
+
+
 @pytest.mark.parametrize("person_typed_elsewhere", [False, True])
 def test_stop_ends_a_late_first_message_only_when_it_is_the_only_conversation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, person_typed_elsewhere: bool

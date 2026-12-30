@@ -958,10 +958,11 @@ async def _post_undelivered(
         async with asyncio.timeout(_NOTICE_WAIT_S):
             while True:
                 try:
-                    # This loop is the retry, limited in time.
-                    response = await client.post(  # custom-lint: disable=server-call-retry
-                        f"/v1/sessions/{url_component(session['session_id'])}/events",
-                        json={"type": event.event_type, "data": event.data},
+                    response = (
+                        await client.post(  # custom-lint: disable=server-call-retry -- a loop
+                            f"/v1/sessions/{url_component(session['session_id'])}/events",
+                            json={"type": event.event_type, "data": event.data},
+                        )
                     )
                     if response.is_success:
                         return

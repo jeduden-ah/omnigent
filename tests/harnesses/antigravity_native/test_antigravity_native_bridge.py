@@ -5871,6 +5871,44 @@ def test_a_cut_mode_hint_needs_rules_one_column_wider(
     assert agy_pane.typed == []
 
 
+def _during_a_turn(pane: str) -> str:
+    """Return *pane* with the footer agy draws during a turn, with or without a draft."""
+    return pane.replace("? for shortcuts", "esc to cancel".ljust(15))
+
+
+@pytest.mark.parametrize(
+    ("row", "width"),
+    [
+        *(
+            pytest.param(
+                _cut_to_pane(f"> {hint}", width), width, id=f"{hint.split(' ')[0]}-{width}"
+            )
+            for hint in _AGY_MODE_PLACEHOLDER_ROWS
+            for width in (65, 50, 40)
+            if width <= len(f"> {hint}")
+        ),
+        pytest.param("> Auto mode: edits...", 22, id="first-word-only"),
+    ],
+)
+def test_a_follow_up_during_a_turn_is_delivered_past_a_cut_mode_hint(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, row: str, width: int
+) -> None:
+    """agy draws the same cut hint in its empty box while a turn runs."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    empty = _during_a_turn(_agy_box_pane([row], width))
+    agy_pane.screen = empty
+    agy_pane.reactions = {
+        "paste-buffer": _during_a_turn(_agy_box_pane(["> now test it"], width)),
+        "M-m": empty,
+    }
+
+    inject_user_message_via_tui(bridge_dir, content="now test it", timeout_s=0.5)
+
+    assert any("paste-buffer" in command for command in agy_pane.typed)
+    assert [command[-1] for command in agy_pane.typed].count("M-m") == 1
+
+
 @pytest.mark.parametrize(
     "pane",
     [
@@ -5878,18 +5916,30 @@ def test_a_cut_mode_hint_needs_rules_one_column_wider(
         pytest.param(_agy_box_pane(["> Plan..."], 10), id="one-word-in-10-columns"),
         # agy itself cuts its hint like this, but so little of it could be a draft.
         pytest.param(_agy_box_pane(["> Plan mode..."], 15), id="cut-before-the-colon"),
-        # agy draws no idle footer while its box holds a draft.
+        # An idle agy draws no footer hint while its box holds a draft.
         pytest.param(
             _agy_box_pane([_CUT_AUTO_HINT_ROW], 65).replace("? for shortcuts", " " * 15),
             id="typed-like-the-cut-hint",
         ),
+        # During a turn the footer is the same with a draft, so more of the hint must show.
         pytest.param(
-            _agy_box_pane([_CUT_AUTO_HINT_ROW], 65).replace("? for shortcuts", "esc to cancel  "),
-            id="turn-running",
+            _during_a_turn(_agy_box_pane(["> Auto mode:..."], 16)),
+            id="turn-running-mode-name-only",
+        ),
+        pytest.param(
+            _during_a_turn(_agy_box_pane(["> Auto mode: edit..."], 20)),
+            id="turn-running-cut-inside-the-first-word",
+        ),
+        # agy draws no hint while a message is queued.
+        pytest.param(
+            _agy_box_pane([_CUT_AUTO_HINT_ROW], 65).replace(
+                "? for shortcuts", "  Press up to edit queued messages"
+            ),
+            id="message-queued",
         ),
     ],
 )
-def test_a_cut_mode_hint_needs_its_mode_name_and_the_idle_footer(
+def test_a_cut_mode_hint_needs_its_mode_name_and_agys_footer(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, pane: str
 ) -> None:
     bridge_dir = tmp_path / "bridge"

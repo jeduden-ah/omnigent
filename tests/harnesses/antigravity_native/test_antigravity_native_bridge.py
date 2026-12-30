@@ -848,6 +848,8 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
     monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_POLL_S", 0.001)
 
 
 def test_inject_user_message_via_tui_happy_path(
@@ -2004,7 +2006,7 @@ def test_submit_waits_out_a_blank_frame_after_a_seen_paste(
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     # The frames end on the draft, so a long window costs nothing and cannot flake.
-    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_TIMEOUT_S", 30.0)
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
     _show_frames_once_submit_starts(monkeypatch, agy_pane, frames)
 
@@ -2028,7 +2030,7 @@ def test_slow_capture_of_a_blank_frame_still_leaves_re_reads(
     """A capture that stalls past the window still leaves re-reads for the box to come back."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_TIMEOUT_S", 0.01)
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
     _show_frames_once_submit_starts(
         monkeypatch,
@@ -2058,7 +2060,7 @@ def test_recovered_draft_must_show_on_back_to_back_reads(
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     # Long enough that the frame between the drafts never lands past the deadline.
-    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_TIMEOUT_S", 0.5)
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
     _show_frames_once_submit_starts(
         monkeypatch,
@@ -2140,7 +2142,7 @@ def test_stop_while_waiting_for_the_box_after_the_paste_sends_no_submit_key(
     """A stop between re-reads ends the wait at once, leaving the draft unsent."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_TIMEOUT_S", 30.0)
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
     stop = threading.Event()
     _show_frames_once_submit_starts(
@@ -2175,7 +2177,7 @@ def test_post_paste_check_reads_once_without_a_blank_frame_to_wait_out(
     """Only a seen draft whose box a frame hid is waited for; anything else fails at once."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(_mod, "_AGY_REDRAW_TIMEOUT_S", 30.0)
     agy_pane.screen = screen
     captures: list[list[str]] = []
 

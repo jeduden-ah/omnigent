@@ -247,7 +247,22 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
         path.rename(target)
         path.symlink_to(target)
     assert rpc._logged_rpc_ports(101) == []
+    assert rpc._logged_agy_version(101) is None
     assert rpc._csrf_token_for_port(52548) is None
+
+
+@pytest.mark.parametrize("version", ["1.5.25", "1.6.1", None])
+def test_launch_log_tells_the_version_of_the_running_agy(
+    tmp_path: Path, authenticated_agy: dict[int, Mock], version: str | None
+) -> None:
+    """The installed agy may have been updated since; its log is from the running one."""
+    path = _write_launch_log(tmp_path / "private", 101, 52548, authenticated_agy[101])
+    if version is not None:
+        line = (
+            f"I1230 16:15:22.241143      50 server.go:4069] Language server version: {version}\n"
+        )
+        path.write_text(path.read_text() + line)
+    assert rpc._logged_agy_version(101) == version
 
 
 def test_launch_log_uses_process_namespace_pid(

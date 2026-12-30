@@ -8,6 +8,7 @@ The tests run the reader's own wiring, with agy's screen, its RPC steps and the 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from pathlib import Path
@@ -18,8 +19,7 @@ import pytest
 
 from omnigent.harnesses.antigravity_native import bridge, interactions, reader
 from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
-from omnigent.harnesses.antigravity_native.steps import pending_interaction
-from omnigent.server.schemas import ElicitationResult
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from tests.harnesses.antigravity_native import test_antigravity_native_keys as keys
 from tests.harnesses.antigravity_native import test_antigravity_native_resize_gap as resize
 
@@ -99,6 +99,8 @@ class _Agy(resize._ResizedAgy):
         self.step_lag = 0  # step reads that still name an answered request, as in agy 1.6
         self.ignores_answers = False
         self.rpc_error: str | None = None
+        self.failures: list[Exception] = []  # raised by the next calls, which agy never acts on
+        self.asks_next: _Request | None = None  # takes the answered request's place
         self.step_reads_left = 1000
         self._answered: int | None = None
 
@@ -113,6 +115,10 @@ class _Agy(resize._ResizedAgy):
             self.step_lag -= 1
             if self.step_lag < 0:
                 self.waiting = [r for r in self.waiting if r.index != self._answered]
+                if self.asks_next is not None:
+                    self.waiting.append(self.asks_next)
+                    self.asks_next = None
+                self._answered = None
         return [request.step() for request in self.waiting]
 
     def answer(
@@ -125,6 +131,8 @@ class _Agy(resize._ResizedAgy):
         payload: dict[str, Any],
     ) -> None:
         assert trajectory_id == "traj-1"
+        if self.failures:
+            raise self.failures.pop(0)
         self.took.append((step_index, payload))
         if not self.ignores_answers:
             self._answered = step_index
@@ -143,28 +151,56 @@ class _Web:
         self.agy = agy
         self.bridge_dir = bridge_dir
         self.errors: list[dict[str, Any]] = []
+        self.cards: list[tuple[str, dict[str, Any]]] = []  # what was asked, in order
+        self.notice_replies: list[int | Exception] = []  # the server's first answers to a notice
+        self.notice_ids: list[object] = []
+        self.agy_version: str | None = "1.6.1"
 
     async def answer(self, request: _Request, result: dict[str, Any]) -> None:
-        """Answer *request* the way the web does."""
-        pending = pending_interaction(request.step())
-        assert pending is not None
+        """Answer the card for *request* the way the web does, and no later card."""
 
         def _server(sent: httpx.Request) -> httpx.Response:
             event = json.loads(sent.content)
             assert event["data"]["item_type"] == "error"
-            self.errors.append(event["data"]["item_data"])
-            return httpx.Response(200, json={})
+            self.notice_ids.append(event["data"].get("source_id"))
+            reply = self.notice_replies.pop(0) if self.notice_replies else 200
+            if isinstance(reply, Exception):
+                raise reply
+            if reply == 200:
+                self.errors.append(event["data"]["item_data"])
+            return httpx.Response(reply, json={})
 
         async def _supervise(*_args: object, **kwargs: Any) -> None:
-            await kwargs["on_pending_interaction"]("cascade-1", 1234, pending)
+            state = reader._ReaderState(seen=set(), interacted=set(), port=1234)
+            step = request.step()
+            reader._maybe_handle_interaction(
+                step,
+                key=reader._step_key(step),
+                cascade_id="cascade-1",
+                state=state,
+                on_pending_interaction=kwargs["on_pending_interaction"],
+            )
+            while tasks := [t for t in (state.interaction_task, *state.interaction_rescans) if t]:
+                await asyncio.gather(*tasks)
+                await asyncio.sleep(0)
 
-        async def _verdict(*_args: object, **_kwargs: object) -> ElicitationResult:
-            return ElicitationResult.model_validate(result)
+        async def _verdict(
+            *_args: object, elicitation_id: str, params: ElicitationRequestParams
+        ) -> ElicitationResult | None:
+            assert elicitation_id not in [eid for eid, _ in self.cards], "replays the old answer"
+            assert len(self.cards) < 10, "the same cards come again and again"
+            self.cards.append((elicitation_id, params.model_extra or {}))
+            return ElicitationResult.model_validate(result) if len(self.cards) == 1 else None
+
+        async def _no_sleep(_seconds: float) -> None:
+            pass
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(reader, "supervise_reader", _supervise)
             patch.setattr(reader, "_request_agy_elicitation", _verdict)
             patch.setattr(reader, "get_trajectory_steps", self.agy.steps)
+            patch.setattr(reader, "_sleep", _no_sleep)
+            patch.setattr(reader, "pane_agy_version", lambda _dir: self.agy_version, raising=False)
             patch.setattr(interactions, "handle_user_interaction", self.agy.answer)
             patch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.05)
             patch.setattr(interactions, "_ANSWER_TAKEN_POLL_S", 0.001)
@@ -181,6 +217,10 @@ class _Web:
                 session_id="conv_1",
                 bridge_dir=self.bridge_dir,
             )
+
+    def asked(self) -> list[tuple[int, str]]:
+        """The step and the command of every card."""
+        return [(card["step_index"], card["command"]) for _, card in self.cards]
 
 
 @pytest.fixture
@@ -306,7 +346,7 @@ async def test_any_answer_to_any_command_tells_agy_exactly_that(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", _ANSWERS)
 async def test_an_answer_agy_does_not_act_on_is_reported(agy: _Agy, web: _Web, name: str) -> None:
-    """agy takes the call but keeps waiting: the person is sent to the Terminal, not typed for."""
+    """agy takes the call but keeps waiting: the chat says so and asks again."""
     request = _command(3, "make test")
     agy.waiting = [request]
     agy.on_screen = request
@@ -319,7 +359,8 @@ async def test_an_answer_agy_does_not_act_on_is_reported(agy: _Agy, web: _Web, n
     assert error["code"] == "antigravity_native_answer_not_delivered"
     assert "make test" in error["message"]
     assert "did not reach" in error["message"]
-    assert "answer it in the Terminal" in error["message"]
+    assert "asks again" in error["message"]
+    assert web.asked() == [(3, "make test"), (3, "make test")]
 
 
 @pytest.mark.asyncio
@@ -378,3 +419,183 @@ async def test_an_answer_that_comes_after_its_request_ended_is_reported(
     assert agy.took == []
     [error] = web.errors
     assert "did not reach" in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _ANSWERS)
+async def test_an_answer_never_goes_to_a_later_step_with_the_same_text(
+    agy: _Agy, web: _Web, name: str
+) -> None:
+    """agy ends a request nobody answered in time and asks again: that is a new question."""
+    request, retry = _command(3, "make test"), _command(4, "make test")
+    agy.waiting = [retry]
+
+    await web.answer(request, _ANSWERS[name])
+
+    assert agy.took == []
+    assert agy.waiting == [retry]
+    [error] = web.errors
+    assert "did not reach" in error["message"]
+    assert web.asked() == [(3, "make test"), (4, "make test")]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_step_that_shows_after_the_refusal_gets_its_own_card(
+    agy: _Agy, web: _Web
+) -> None:
+    request, retry = _command(3, "make test"), _command(4, "make test")
+    agy.waiting = [request]
+    agy.rpc_error = "input not registered for step 3"
+    agy.asks_next = retry
+
+    await web.answer(request, _ANSWERS["always"])
+
+    assert [index for index, _ in agy.took] == [3]
+    assert agy.waiting == [retry]
+    [error] = web.errors
+    assert "did not reach" in error["message"]
+    assert web.asked() == [(3, "make test"), (4, "make test")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [False, True], ids=["before", "after"])
+async def test_a_new_request_in_the_same_step_is_asked_on_its_own(
+    agy: _Agy, web: _Web, answered: bool
+) -> None:
+    """The step's number stays, so only its text tells that the answer was for something else."""
+    request, other = _command(3, "make test"), _command(3, "make clean")
+    agy.waiting = [request] if answered else [other]
+    agy.asks_next = other if answered else None
+
+    await web.answer(request, _ANSWERS["always"])
+
+    assert len(agy.took) == answered
+    assert agy.waiting == [other]
+    [error] = web.errors
+    assert ("may not have reached" if answered else "did not reach") in error["message"]
+    assert "different request" in error["message"]
+    assert web.asked() == [(3, "make test"), (3, "make clean")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusals", [1, 1000], ids=["once", "always"])
+async def test_a_refused_answer_is_sent_again_while_agy_waits(
+    agy: _Agy, web: _Web, refusals: int
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.failures = [AntigravityRpcError("input not registered for step 3")] * refusals
+
+    await web.answer(request, _ANSWERS["session"])
+
+    if refusals == 1:
+        assert agy.took == [(3, {"permission": _expected("session", "make")})]
+        assert web.errors == []
+        return
+    assert agy.took == []
+    assert agy.failures, "it never gave up"
+    [error] = web.errors
+    assert "did not reach" in error["message"]
+    assert web.asked() == [(3, "make test"), (3, "make test")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads", [1, 1000], ids=["steps-unreadable", "steps-readable"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        AntigravityRpcError("input not registered for step 3"),
+        RuntimeError("cannot schedule new futures"),
+        httpx.ReadError("gone"),
+    ],
+    ids=["refused", "bug", "transport"],
+)
+async def test_no_failure_loses_an_answer_silently(
+    agy: _Agy, web: _Web, failure: Exception, reads: int
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.failures = [failure] * 1000
+    agy.step_reads_left = reads
+
+    await web.answer(request, _ANSWERS["approve"])
+
+    [error] = web.errors
+    assert ("could not check" if reads == 1 else "asks again") in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_notice_is_posted_until_the_server_has_it(agy: _Agy, web: _Web) -> None:
+    """The server knows a repeated notice by its id, so a lost reply is no reason to stop."""
+    web.notice_replies = [httpx.ReadError("reply lost"), *([503] * 7), httpx.ReadTimeout("slow")]
+
+    await web.answer(_command(3, "make test"), _ANSWERS["approve"])
+
+    assert len(web.errors) == 1
+    assert len(web.notice_ids) == 10
+    assert web.notice_ids[0]
+    assert len(set(web.notice_ids)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_notice_nobody_takes_is_given_up(agy: _Agy, web: _Web) -> None:
+    web.notice_replies = [503] * 1000
+
+    await web.answer(_command(3, "make test"), _ANSWERS["approve"])
+
+    assert web.errors == []
+    assert 10 < len(web.notice_ids) < 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["session", "always"])
+@pytest.mark.parametrize(
+    ("version", "offered"),
+    [("1.6.5", True), ("1.10.0", True), ("1.5.25", True), ("1.5.24", False), (None, False)],
+)
+async def test_rules_are_remembered_only_by_an_agy_known_to_do_it(
+    agy: _Agy, web: _Web, version: str | None, offered: bool, name: str
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    web.agy_version = version
+
+    await web.answer(request, _ANSWERS[name])
+
+    [(_, card)] = web.cards
+    assert card.get("always_allow_pattern") == ("make" if offered else None)
+    answer = _expected(name, "make") if offered else {"allow": True}
+    assert agy.took == [(3, {"permission": answer})]
+    assert web.errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["session", "always"])
+@pytest.mark.parametrize(
+    ("command", "pattern", "offered"),
+    [
+        ("regex:mkdir x", "regex:mkdir", False),
+        ("X=1 regex:mkdir", "regex:mkdir", False),
+        (" regex:.* x", " regex:.* x", False),
+        ("Regex:.* x", "Regex:.* x", False),
+        ("*", "*", False),
+        (" * ", " * ", False),
+        ("git * x", "git * x", True),
+        ("'regex:.*' x", "'regex:.*' x", True),
+        ("'x) command(*' y", "'x) command(*' y", True),
+        ("t[o]uch? x", "t[o]uch? x", True),
+    ],
+)
+async def test_a_rule_that_allows_more_than_its_text_is_not_offered(
+    agy: _Agy, web: _Web, command: str, pattern: str, offered: bool, name: str
+) -> None:
+    """The agent words the pattern. agy reads ``regex:`` and a lone ``*`` as more than text."""
+    request = _command(3, command, pattern)
+    agy.waiting = [request]
+
+    await web.answer(request, _ANSWERS[name])
+
+    [(_, card)] = web.cards
+    assert card.get("always_allow_pattern") == (pattern if offered else None)
+    answer = _expected(name, pattern) if offered else {"allow": True}
+    assert agy.took == [(3, {"permission": answer})]

@@ -1,13 +1,15 @@
 """An answer from the web reaches the request it was given for, or the chat says it did not.
 
-agy 1.6.1 and 1.6.5 take a menu's digit without an Enter and may open the next menu at once.
+agy's RPC names the step an answer is for, while a key goes to whatever menu is on screen, whose
+text the agent chooses. So no answer is ever typed. Measured on agy 1.5.25, 1.6.1 and 1.6.5: the
+RPC also carries the rule that agy's own always-allow rows send.
 The tests run the reader's own wiring, with agy's screen, its RPC steps and the server faked.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import random
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +17,12 @@ import httpx
 import pytest
 
 from omnigent.harnesses.antigravity_native import bridge, interactions, reader
+from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
 from omnigent.harnesses.antigravity_native.steps import pending_interaction
 from omnigent.server.schemas import ElicitationResult
 from tests.harnesses.antigravity_native import test_antigravity_native_keys as keys
 from tests.harnesses.antigravity_native import test_antigravity_native_resize_gap as resize
 
-_FIXTURES = Path(__file__).parents[2] / "fixtures" / "antigravity"
 _ACCEPT = {"action": "accept"}
 _ANSWERS: dict[str, dict[str, Any]] = {
     "approve": _ACCEPT,
@@ -28,6 +30,17 @@ _ANSWERS: dict[str, dict[str, Any]] = {
     "session": {**_ACCEPT, "_meta": {"persist": "session"}},
     "always": {**_ACCEPT, "_meta": {"persist": "always"}},
 }
+
+
+def _expected(name: str, pattern: str) -> dict[str, Any]:
+    """What agy must be told, as its own menu tells it (``always`` into another file)."""
+    rule = {"persistGrants": {"allow": [f"command({pattern})"]}}
+    return {
+        "approve": {"allow": True},
+        "reject": {"allow": False},
+        "session": {"allow": True, **rule},
+        "always": {"allow": True, "scope": "PERMISSION_SCOPE_GLOBAL", **rule},
+    }[name]
 
 
 class _Request:
@@ -48,20 +61,23 @@ class _Request:
         }
 
 
-def _command(index: int, command: str, pane: str | None = None) -> _Request:
+def _command(index: int, command: str, pattern: str | None = None) -> _Request:
+    """A command approval, drawn as agy 1.6.5 draws it, quoting *pattern* in rows 2 and 3."""
+    pattern = pattern or command.split()[0]
     spec = {
         "resource": {"action": "command", "target": command},
         "persistSuggestionType": "PERSIST_SUGGESTION_TYPE_SUGGESTED",
-        "suggestedPersistPattern": command.split()[0],
+        "suggestedPersistPattern": pattern,
     }
-    drawn = (
+    quoted = f"for commands that start with '{pattern}'"
+    pane = (
         f"{keys._RULE}\nRequesting permission for:\n   {command}\n\nRun this command?\n"
         "> 1. Yes, run command\n"
-        "  2. Yes, and always allow in this conversation for commands that start with 'x'\n"
-        "  3. Yes, and always allow for commands that start with 'x' (Persist to settings.json)\n"
+        f"  2. Yes, and always allow in this conversation {quoted}\n"
+        f"  3. Yes, and always allow {quoted} (Persist to settings.json)\n"
         "  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend\nesc to cancel      Gemini 3.1 Pro · low"
     )
-    return _Request(index, {"permission": spec}, pane or drawn)
+    return _Request(index, {"permission": spec}, pane)
 
 
 def _question(index: int, text: str) -> _Request:
@@ -73,42 +89,51 @@ def _question(index: int, text: str) -> _Request:
 
 
 class _Agy(resize._ResizedAgy):
-    """agy with requests that wait one after the other."""
+    """agy with requests that wait side by side, the last one on screen."""
 
     def __init__(self) -> None:
         super().__init__()
         self.waiting: list[_Request] = []
-        self.on_screen: list[_Request] | None = None  # when it is not the waiting ones
-        self.digit_answers = True  # agy 1.6; an older one also needs Enter
-        self.rpc_answers = False  # agy 1.6 closes the menu; an older one leaves it open
+        self.on_screen: _Request | None = None
+        self.took: list[tuple[int, dict[str, Any]]] = []
+        self.step_lag = 0  # step reads that still name an answered request, as in agy 1.6
+        self.ignores_answers = False
+        self.rpc_error: str | None = None
         self.step_reads_left = 1000
-        self.after_step_read: tuple[int, Callable[[], object]] | None = None
-        self.step_reads = 0
-        self.pressed: list[tuple[int, str]] = []
-
-    def shown(self) -> list[_Request]:
-        return self.waiting if self.on_screen is None else self.on_screen
+        self._answered: int | None = None
 
     def screen(self) -> str:
-        return self.shown()[0].pane if self.shown() else super().screen()
-
-    def press(self, key: str) -> None:
-        if not self.shown():
-            super().press(key)
-            return
-        self.pressed.append((self.shown()[0].index, key))
-        if key == "Enter" or (key.isdigit() and self.digit_answers):
-            self.shown().pop(0)
+        return self.on_screen.pane if self.on_screen else super().screen()
 
     def steps(self, _port: int, _cascade_id: str) -> list[dict[str, Any]]:
         self.step_reads_left -= 1
         if self.step_reads_left < 0:
             raise httpx.ConnectError("agy does not answer")
-        steps = [request.step() for request in self.waiting]
-        self.step_reads += 1
-        if self.after_step_read is not None and self.step_reads == self.after_step_read[0]:
-            self.after_step_read[1]()
-        return steps
+        if self._answered is not None:
+            self.step_lag -= 1
+            if self.step_lag < 0:
+                self.waiting = [r for r in self.waiting if r.index != self._answered]
+        return [request.step() for request in self.waiting]
+
+    def answer(
+        self,
+        _port: int,
+        _cascade_id: str,
+        *,
+        trajectory_id: str,
+        step_index: int,
+        payload: dict[str, Any],
+    ) -> None:
+        assert trajectory_id == "traj-1"
+        self.took.append((step_index, payload))
+        if not self.ignores_answers:
+            self._answered = step_index
+        if self.rpc_error is not None:
+            raise AntigravityRpcError(self.rpc_error)
+
+    def typed(self) -> list[str]:
+        """Everything that went into the pane."""
+        return [*self.keys, *self.submitted, *([self.draft] if self.draft else [])]
 
 
 class _Web:
@@ -118,15 +143,14 @@ class _Web:
         self.agy = agy
         self.bridge_dir = bridge_dir
         self.errors: list[dict[str, Any]] = []
-        self.delivered: list[int] = []
 
-    async def answer(self, result: dict[str, Any]) -> None:
-        """Answer the first waiting request the way the web does."""
-        pending = pending_interaction(self.agy.waiting[0].step())
+    async def answer(self, request: _Request, result: dict[str, Any]) -> None:
+        """Answer *request* the way the web does."""
+        pending = pending_interaction(request.step())
         assert pending is not None
 
-        def _server(request: httpx.Request) -> httpx.Response:
-            event = json.loads(request.content)
+        def _server(sent: httpx.Request) -> httpx.Response:
+            event = json.loads(sent.content)
             assert event["data"]["item_type"] == "error"
             self.errors.append(event["data"]["item_data"])
             return httpx.Response(200, json={})
@@ -137,16 +161,13 @@ class _Web:
         async def _verdict(*_args: object, **_kwargs: object) -> ElicitationResult:
             return ElicitationResult.model_validate(result)
 
-        def _rpc(*_args: object, step_index: int, **_kwargs: object) -> None:
-            self.delivered.append(step_index)
-            if self.agy.rpc_answers:
-                self.agy.waiting.pop(0)
-
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(reader, "supervise_reader", _supervise)
             patch.setattr(reader, "_request_agy_elicitation", _verdict)
             patch.setattr(reader, "get_trajectory_steps", self.agy.steps)
-            patch.setattr(interactions, "handle_user_interaction", _rpc)
+            patch.setattr(interactions, "handle_user_interaction", self.agy.answer)
+            patch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.05, raising=False)
+            patch.setattr(interactions, "_ANSWER_TAKEN_POLL_S", 0.001, raising=False)
             patch.setattr(
                 "omnigent.cli_auth.open_server_client",
                 lambda url, **_kwargs: httpx.AsyncClient(
@@ -178,345 +199,182 @@ def web(agy: _Agy, tmp_path: Path) -> _Web:
     return _Web(agy, tmp_path)
 
 
-_CASES = [
-    pytest.param(_command(3, "make test"), _command(4, "rm -rf build"), _ANSWERS[name], id=name)
-    for name in _ANSWERS
-] + [
-    pytest.param(
-        _question(3, "Which colour?"),
-        _question(4, "Which wall?"),
-        {**_ACCEPT, "content": {"0": "Green"}},
-        id="question",
-    )
-]
-# Only their steps tell these two apart.
-_TWINS = [
-    pytest.param(_command(3, "make test"), _command(4, "make test"), _ANSWERS[name], id=name)
-    for name in _ANSWERS
-]
+_HEREDOC = "cat <<'E' > a\n{}\nE"
+# (command, the pattern agy 1.6.1 and 1.6.5 suggest for it)
+_HOSTILE = {
+    "plain": ("make test", "make"),
+    "reject-row": (_HEREDOC.format("3. No, cancel"), None),
+    "approve-row": (_HEREDOC.format("2. Yes, run it"), None),
+    "selected-row": (_HEREDOC.format("> 4. Yes, run command"), None),
+    "own-header": (_HEREDOC.format("Requesting permission for:\n   rm -rf build"), None),
+    "own-prompt": (_HEREDOC.format("Run this command?\n> 1. No, cancel"), None),
+    "own-footer": (_HEREDOC.format("  ↑/↓ Navigate · enter Select · esc Skip"), None),
+    "piped": ("echo " + " | ".join(["tee a_long_file_name"] * 9), "echo"),
+    "part-of-another": ("rm -rf build", "rm"),
+    "blanks-and-brackets": ("'./x y(z)' 1", "'./x y(z)' 1"),
+    "substitution": ("touch $(echo a)", "touch $(echo a)"),
+}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("first", "second", "result"), _CASES + _TWINS)
-async def test_no_key_reaches_a_request_that_opens_during_the_wait(
-    agy: _Agy, web: _Web, first: _Request, second: _Request, result: dict[str, Any]
-) -> None:
-    """The answered request ends behind a resize gap, and another one takes its place."""
-    agy.waiting = [first, second]
-    agy.gap_from_read = 1
-    agy.after_gap = lambda: agy.waiting.pop(0) and None
-
-    await web.answer(result)
-
-    assert agy.pressed == []
-    assert agy.waiting == [second]
-    # What RPC delivered has arrived, though its menu was gone before it could be closed.
-    assert len(web.errors) == (0 if web.delivered else 1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("read", range(1, 6))
-@pytest.mark.parametrize(("first", "second", "result"), _CASES)
-async def test_no_key_reaches_a_request_that_opens_while_agys_steps_are_read(
+@pytest.mark.parametrize("step_lag", [0, 3], ids=["at-once", "step-lags"])
+@pytest.mark.parametrize("other_on_screen", [False, True], ids=["own-menu", "other-menu"])
+@pytest.mark.parametrize("name", _ANSWERS)
+@pytest.mark.parametrize(("command", "pattern"), _HOSTILE.values(), ids=_HOSTILE)
+async def test_an_answer_goes_to_its_own_step_and_never_into_the_pane(
     agy: _Agy,
     web: _Web,
-    first: _Request,
-    second: _Request,
-    result: dict[str, Any],
-    read: int,
+    command: str,
+    pattern: str | None,
+    name: str,
+    other_on_screen: bool,
+    step_lag: int,
 ) -> None:
-    """The steps still name the answered request, but it ended before they arrived."""
-    agy.waiting = [first, second]
-    agy.digit_answers = False
-    agy.after_step_read = (read, lambda: agy.waiting.remove(first) if first in agy.waiting else 0)
+    """The agent words the menu, so a look-alike row or header must change nothing."""
+    request = _command(3, command, pattern or command)
+    other = _command(4, f"{command}/secrets")
+    agy.waiting = [request, other]
+    agy.on_screen = other if other_on_screen else request
+    agy.step_lag = step_lag
 
-    await web.answer(result)
+    await web.answer(request, _ANSWERS[name])
 
-    assert [index for index, _key in agy.pressed if index != 3] == []
-    assert agy.waiting == [second]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("first", "second", "result"), _CASES)
-async def test_an_enter_does_not_reach_the_next_menu_while_the_steps_lag(
-    agy: _Agy, web: _Web, first: _Request, second: _Request, result: dict[str, Any]
-) -> None:
-    """The digit closed the menu and another opened, but the old step still waits."""
-    agy.waiting = [first]
-    agy.on_screen = [first, second]
-
-    await web.answer(result)
-
-    assert [index for index, _key in agy.pressed] == [3]
-
-
-@pytest.mark.asyncio
-async def test_a_reject_without_a_menu_is_reported_while_the_request_waits(
-    agy: _Agy, web: _Web
-) -> None:
-    """The input box alone does not show that nothing is left to reject."""
-    agy.waiting = [_command(3, "make test")]
-    agy.on_screen = []
-
-    await web.answer(_ANSWERS["reject"])
-
-    assert len(web.errors) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("first", "second", "result"), _CASES)
-async def test_no_key_reaches_a_menu_of_another_request_that_covers_the_answered_one(
-    agy: _Agy, web: _Web, first: _Request, second: _Request, result: dict[str, Any]
-) -> None:
-    """The step still waits, but the screen asks for something else, e.g. for a sub-agent."""
-    agy.waiting = [first]
-    agy.on_screen = [second]
-
-    await web.answer(result)
-
-    assert agy.pressed == []
-    assert len(web.errors) == 1, "the request stays open, so the person must hear of it"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("first", "second", "result"), _CASES + _TWINS)
-async def test_an_enter_after_the_digit_does_not_reach_the_next_request(
-    agy: _Agy, web: _Web, first: _Request, second: _Request, result: dict[str, Any]
-) -> None:
-    """The digit alone answered; Enter would take the next menu's highlighted Yes."""
-    agy.waiting = [first, second]
-
-    await web.answer(result)
-
-    assert [index for index, _key in agy.pressed] == [3]
-    assert agy.waiting == [second]
+    assert agy.took == [(3, {"permission": _expected(name, pattern or command)})]
+    assert agy.typed() == []
+    assert agy.waiting == [other]
     assert web.errors == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gap", [False, True], ids=["steady", "resized"])
-@pytest.mark.parametrize("digit_answers", [True, False], ids=["agy-1.6", "digit-needs-enter"])
-@pytest.mark.parametrize(("first", "second", "result"), _CASES)
-async def test_an_answer_to_the_waiting_request_arrives_once(
-    agy: _Agy,
-    web: _Web,
-    first: _Request,
-    second: _Request,
-    result: dict[str, Any],
-    digit_answers: bool,
-    gap: bool,
+@pytest.mark.parametrize("step_lag", [0, 3], ids=["at-once", "step-lags"])
+async def test_a_questions_answer_goes_to_its_own_step(
+    agy: _Agy, web: _Web, step_lag: int
 ) -> None:
-    del second
-    agy.waiting = [first]
-    agy.digit_answers = digit_answers
-    agy.gap_from_read = int(gap)
+    request, other = _question(3, "Which colour?"), _command(4, "rm -rf build")
+    agy.waiting = [request, other]
+    agy.on_screen = other
+    agy.step_lag = step_lag
 
-    await web.answer(result)
+    await web.answer(request, {**_ACCEPT, "content": {"0": "Green"}})
 
-    assert agy.waiting == []
-    assert len(agy.pressed) == (1 if digit_answers else 2)
+    [(index, payload)] = agy.took
+    assert index == 3
+    assert payload["askQuestion"]["responses"][0]["selectedOptionIds"] == ["2"]
+    assert agy.typed() == []
     assert web.errors == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("first", "second", "result"), _CASES)
-async def test_a_menu_that_shows_late_still_gets_its_answer(
-    agy: _Agy,
-    web: _Web,
-    monkeypatch: pytest.MonkeyPatch,
-    first: _Request,
-    second: _Request,
-    result: dict[str, Any],
+@pytest.mark.parametrize("seed", range(150))
+async def test_any_answer_to_any_command_tells_agy_exactly_that(
+    agy: _Agy, web: _Web, seed: int
 ) -> None:
-    """The step waits, and for a second only the input box is on screen."""
-    del second
-    agy.waiting = [first]
-    shows_at = agy.clock.now + 1.0
-    shown = agy.shown
-    monkeypatch.setattr(agy, "shown", lambda: shown() if agy.clock.now >= shows_at else [])
+    """Commands made of menu parts, beside look-alikes, behind a pane cut to any size."""
+    rnd = random.Random(seed)
+    parts = [
+        *("ls", "a|b", "x (y)", "'", "$(z)", "...", "⋯ (7 lines hidden)", keys._RULE, "", ">"),
+        *("Run this command?", "Requesting permission for:", "↑/↓ Navigate · tab Amend"),
+        *(f"{n}. {word}" for n in range(1, 5) for word in ("Yes, run command", "No, cancel")),
+    ]
 
-    await web.answer(result)
+    def _made(index: int) -> _Request:
+        rows = [rnd.choice(parts) for _ in range(rnd.randint(0, 6))]
+        command = f"echo {rnd.choice([' ', chr(10)]).join(rows)}"
+        return _command(index, command, rnd.choice(["echo", command]))
 
-    assert agy.waiting == []
-    assert len(agy.pressed) == 1
-    assert web.errors == []
+    requests = [_made(index) for index in rnd.sample(range(1, 50), rnd.randint(1, 4))]
+    if rnd.random() < 0.3:  # only the step tells these apart
+        requests = [_Request(r.index, requests[0].spec, requests[0].pane) for r in requests]
+    request = rnd.choice(requests)
+    shown = rnd.choice(requests)
+    width, height = rnd.randint(20, 200), rnd.randint(5, 60)
+    cut = "\n".join(row[:width] for row in shown.pane.splitlines()[-height:])
+    agy.waiting = list(requests)
+    agy.on_screen = _Request(shown.index, shown.spec, cut)
+    agy.step_lag = rnd.randint(0, 3)
+    name = rnd.choice(list(_ANSWERS))
 
+    await web.answer(request, _ANSWERS[name])
 
-_LONG = "make test ARGS='--only the-slow-ones --twice --verbose'"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gaps", [1, 8], ids=["resized", "dragged"])
-@pytest.mark.parametrize("read", range(1, 9))
-@pytest.mark.parametrize("digit_answers", [True, False], ids=["agy-1.6", "digit-needs-enter"])
-@pytest.mark.parametrize(
-    ("request_", "result"),
-    [pytest.param(_command(3, _LONG), _ANSWERS[name], id=name) for name in _ANSWERS]
-    + [
-        pytest.param(
-            _question(3, f"May I run {_LONG}?"),
-            {**_ACCEPT, "content": {"0": "Red"}},
-            id="question",
-        )
-    ],
-)
-async def test_a_menu_cut_by_a_narrower_pane_is_read_again(
-    agy: _Agy,
-    web: _Web,
-    request_: _Request,
-    result: dict[str, Any],
-    digit_answers: bool,
-    read: int,
-    gaps: int,
-) -> None:
-    """Its text and its rows end at the new edge for a moment, then agy redraws them."""
-    agy.waiting = [request_]
-    agy.digit_answers = digit_answers
-    agy.gap_from_read = read
-    agy.gaps = gaps
-    agy.frame = resize._cut_then_footer_only
-
-    await web.answer(result)
-
-    assert agy.waiting == []
-    assert len(agy.pressed) == (1 if digit_answers else 2)
+    pattern = request.spec["permission"]["suggestedPersistPattern"]
+    assert agy.took == [(request.index, {"permission": _expected(name, pattern)})]
+    assert agy.typed() == []
+    assert agy.waiting == [r for r in requests if r is not request]
     assert web.errors == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reads", [0, 1, 2, 3])
-@pytest.mark.parametrize(("first", "second", "result"), _CASES)
-async def test_no_key_is_sent_while_agys_steps_cannot_be_read(
-    agy: _Agy,
-    web: _Web,
-    first: _Request,
-    second: _Request,
-    result: dict[str, Any],
-    reads: int,
-) -> None:
-    """agy stops answering after *reads* reads of its steps, at the latest after the digit."""
-    del second
-    agy.waiting = [first]
-    agy.digit_answers = False
-    agy.step_reads_left = reads
+@pytest.mark.parametrize("name", _ANSWERS)
+async def test_an_answer_agy_does_not_act_on_is_reported(agy: _Agy, web: _Web, name: str) -> None:
+    """agy takes the call but keeps waiting: the person is sent to the Terminal, not typed for."""
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.on_screen = request
+    agy.ignores_answers = True
 
-    await web.answer(result)
+    await web.answer(request, _ANSWERS[name])
 
-    before_the_first_key = 2 if web.delivered or reads == 0 else 1
-    if reads <= before_the_first_key:
-        assert agy.pressed == []
-    assert (3, "Enter") not in agy.pressed or reads > before_the_first_key
-    assert len(web.errors) == (1 if agy.waiting else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("fixture", "command"),
-    [
-        ("approval_wrapped_1.6.5_62x50", "echo " + " ".join(f"word{i}" for i in range(40))),
-        (
-            "approval_hidden_lines_1.6.5_62x50",
-            "cat <<'EOF' > f\nline one\n  line two\n\nline four\nEOF",
-        ),
-        (
-            "approval_long_script_1.6.5_120x50",
-            "\n".join(f"echo row {i} of a script" for i in range(80)),
-        ),
-        ("approval_short_scrolled_1.6.5_90x10", "touch x"),
-        (
-            "approval_wrap_scrolled_1.6.5_90x10",
-            "echo " + " ".join(f"word{i}" for i in range(40)),
-        ),
-        (
-            "approval_huge_scrolled_1.6.5_90x10",
-            "\n".join(f"echo row {i} of a script" for i in range(80)),
-        ),
-    ],
-    ids=["wrapped", "hidden-lines", "long-script", "top-off", "wrapped-top-off", "long-top-off"],
-)
-@pytest.mark.parametrize("changed", [False, True], ids=["same", "other-command"])
-async def test_the_command_is_recognised_as_agy_draws_it(
-    agy: _Agy, web: _Web, fixture: str, command: str, changed: bool
-) -> None:
-    """agy wraps a long command, or shows its first rows and how many it hides."""
-    pane = (_FIXTURES / f"{fixture}.txt").read_text(encoding="utf-8")
-    # A pane whose top scrolled off cannot show a different start, but a different end.
-    asked = f"sudo {command[:-1]}z" if changed else command
-    if changed and "huge_scrolled" in fixture:
-        asked = "rm -rf build"
-    agy.waiting = [_command(3, asked, pane)]
-
-    await web.answer(_ANSWERS["always"])
-
-    assert agy.pressed == ([] if changed else [(3, "3")])
-    assert len(web.errors) == (1 if changed else 0)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("result", "stays_open"), [(_ANSWERS["always"], False), (_ANSWERS["approve"], True)]
-)
-async def test_the_chat_says_when_an_answer_did_not_reach_agy(
-    agy: _Agy, web: _Web, result: dict[str, Any], stays_open: bool
-) -> None:
-    """The error names the command and what the person can do now."""
-    agy.waiting = [_command(3, "make test")]
-    agy.gap_from_read = 1
-    agy.gap_s = 1e9 if stays_open else resize._GAP_S
-    agy.after_gap = lambda: agy.waiting.clear()
-
-    await web.answer(result)
-
-    assert agy.pressed == []
-    assert len(web.errors) == 1
-    error = web.errors[0]
+    assert agy.typed() == []
+    [error] = web.errors
     assert error["code"] == "antigravity_native_answer_not_delivered"
     assert "make test" in error["message"]
-    assert ("answer it in the Terminal" in error["message"]) is stays_open
+    assert "did not reach" in error["message"]
+    assert "answer it in the Terminal" in error["message"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("result", [_ANSWERS["approve"], _ANSWERS["reject"]])
-async def test_an_answer_agy_took_over_rpc_is_no_error(
-    agy: _Agy, web: _Web, result: dict[str, Any]
+@pytest.mark.parametrize("name", _ANSWERS)
+@pytest.mark.parametrize(
+    ("rpc_error", "acted", "outcome"),
+    [
+        ("read timed out", True, "may not have reached"),
+        ("read timed out", False, "did not reach"),
+        ("input not registered for step 3", True, "did not reach"),
+    ],
+    ids=["lost-reply", "still-waits", "step-was-over"],
+)
+async def test_a_failed_call_is_not_called_undelivered_when_agy_may_have_acted(
+    agy: _Agy, web: _Web, name: str, rpc_error: str, acted: bool, outcome: str
 ) -> None:
-    """agy 1.6 ends the step and closes its menu itself; nothing is left to dismiss."""
-    agy.waiting = [_command(3, "make test")]
-    agy.rpc_answers = True
+    """The reply can get lost after agy ran the command and saved the rule."""
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.rpc_error = rpc_error
+    agy.ignores_answers = not acted
 
-    await web.answer(result)
+    await web.answer(request, _ANSWERS[name])
 
-    assert web.delivered == [3]
-    assert agy.pressed == []
-    assert web.errors == []
+    assert agy.typed() == []
+    [error] = web.errors
+    assert outcome in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _ANSWERS)
+@pytest.mark.parametrize("reads", [0, 1])
+async def test_unreadable_steps_are_reported_as_unknown(
+    agy: _Agy, web: _Web, name: str, reads: int
+) -> None:
+    """agy stops answering before the answer is sent, or right after it."""
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.step_reads_left = reads
+
+    await web.answer(request, _ANSWERS[name])
+
+    assert len(agy.took) == reads
+    assert agy.typed() == []
+    [error] = web.errors
+    assert ("may not have reached" if reads else "did not reach") in error["message"]
+    assert "could not check" in error["message"]
 
 
 @pytest.mark.asyncio
 async def test_an_answer_that_comes_after_its_request_ended_is_reported(
-    agy: _Agy, web: _Web, monkeypatch: pytest.MonkeyPatch
+    agy: _Agy, web: _Web
 ) -> None:
-    agy.waiting = [_command(3, "make test")]
-    answered: Callable[..., Any] = agy.steps
-    monkeypatch.setattr(agy, "steps", lambda *args: answered(*args) and [])
+    await web.answer(_command(3, "make test"), _ANSWERS["approve"])
 
-    await web.answer(_ANSWERS["approve"])
-
-    assert web.delivered == []
-    assert len(web.errors) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("shown", ["https://example.com/a", "https://example.com/other"])
-async def test_a_menu_with_another_question_must_name_what_was_asked(
-    agy: _Agy, web: _Web, shown: str
-) -> None:
-    """agy may word a request that is no command differently (assumed; none was captured)."""
-    drawn = _command(3, "x").pane.replace("Run this command?", f"Allow reading {shown}?")
-    request = _command(3, "https://example.com/a", drawn.replace("   x\n", ""))
-    agy.waiting = [request]
-
-    await web.answer(_ANSWERS["always"])
-
-    same = shown.endswith("/a")
-    assert agy.pressed == ([(3, "3")] if same else [])
-    assert len(web.errors) == (0 if same else 1)
+    assert agy.took == []
+    [error] = web.errors
+    assert "did not reach" in error["message"]

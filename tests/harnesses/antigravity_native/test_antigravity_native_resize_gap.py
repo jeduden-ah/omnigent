@@ -685,3 +685,25 @@ def test_a_draft_that_shows_when_the_box_returns_still_blocks(
         keys._message(bridge_dir)
 
     assert agy.sent() == ([], [], "half a thought", 0)
+
+
+def test_a_stop_ends_the_check_of_a_sent_message(agy: _ResizedAgy, bridge_dir: Path) -> None:
+    """The panel is dragged after the submit, so whether agy took the turn cannot be read."""
+    pressed = agy.press
+
+    def _press(key: str) -> None:
+        pressed(key)
+        if key == "Enter":
+            agy.gap_from_read = agy.reads + 3
+            agy.gaps = 10_000
+
+    agy.press = _press  # type: ignore[method-assign]
+    started = agy.clock.now
+
+    with pytest.raises(bridge.AgyDeliveryStoppedAfterSubmitError):
+        bridge.inject_user_message_via_tui(
+            bridge_dir, content="hi", timeout_s=5.0, stop=agy.clock.stop_event(started + 2.5)
+        )
+
+    assert agy.submitted == ["hi"]
+    assert agy.clock.now < started + 3.0

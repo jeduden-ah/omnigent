@@ -219,15 +219,15 @@ class _Web:
                 return None
             return ElicitationResult.model_validate(result)
 
-        async def _no_sleep(_seconds: float) -> None:
-            await asyncio.sleep(0)
+        async def _short_sleep(_seconds: float) -> None:
+            await asyncio.sleep(0.001)  # the worker threads need their turn
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(reader, "supervise_reader", _supervise)
             patch.setattr(reader, "_request_agy_elicitation", _verdict)
             patch.setattr(reader, "get_trajectory_steps", self.agy.steps)
-            patch.setattr(reader, "_sleep", _no_sleep)
-            patch.setattr(reader, "_NOTICE_WAIT_S", 0.5, raising=False)
+            patch.setattr(reader, "_sleep", _short_sleep)
+            patch.setattr(reader, "_NOTICE_WAIT_S", 1.0, raising=False)
             patch.setattr(reader, "pane_agy_version", lambda _dir: self.agy_version, raising=False)
             patch.setattr(interactions, "handle_user_interaction", self.agy.answer)
             patch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.05)

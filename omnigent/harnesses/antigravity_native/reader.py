@@ -870,6 +870,23 @@ def _status_event(
     )
 
 
+def _undelivered_event(message: str) -> OutboundEvent:
+    """Build the chat's error for an answer that did not reach agy."""
+    return OutboundEvent(
+        event_type="external_conversation_item",
+        data={
+            "item_type": "error",
+            "item_data": {
+                "source": "harness",
+                "code": "antigravity_native_answer_not_delivered",
+                "title": "Problem delivering your answer to agy",
+                "message": message,
+            },
+        },
+        step_index=0,
+    )
+
+
 async def _post_event(
     client: httpx.AsyncClient,
     session_id: str,
@@ -3958,6 +3975,9 @@ async def run_reader_with_bridge(
             async def _get_steps() -> list[dict[str, object]]:
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
+            async def _report_undelivered(message: str) -> None:
+                await _post_event(client, current["session_id"], _undelivered_event(message))
+
             await bridge_interaction(
                 cascade_id,
                 pending,
@@ -3969,6 +3989,7 @@ async def run_reader_with_bridge(
                 # hosting this reader does not carry — that failed every web
                 # approval and left agy's own prompt open in the pane.
                 inject_tui=tui_injector_for(bridge_dir),
+                report_undelivered=_report_undelivered,
             )
 
         # Cascades a prior rotation attempt failed to bind — the detector skips them

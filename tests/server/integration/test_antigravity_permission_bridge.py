@@ -57,7 +57,7 @@ async def test_permission_consent_through_reader_and_server(
     ) -> None:
         delivered.append(payload)
 
-    async def inject_tui(keys: list[str]) -> None:
+    async def inject_tui(keys: list[str], **_checks: object) -> None:
         if not changed_command:
             assert delivered == [], "RPC must not close the menu before persistence"
         typed.append(keys)

@@ -4994,17 +4994,18 @@ def test_seeding_and_mcp_config_never_mutate_real_gemini_dir(
 # ---------------------------------------------------------------------------
 
 
-def test_send_interaction_keys_via_tui_sends_one_send_keys_invocation(
+def test_send_interaction_keys_via_tui_confirms_a_digit_that_left_the_menu_open(
     tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
-    """The verdict keys go out as ONE ``send-keys`` so digit + Enter stay together."""
+    """Enter follows on its own, since the digit alone may already have answered."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = _AGY_QUESTION_PANE
 
     send_interaction_keys_via_tui(bridge_dir, _AGY_QUESTION, "1", "Enter")
 
-    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "1", "Enter"]]
+    send = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main"]
+    assert agy_pane.typed == [[*send, "1"], [*send, "Enter"]]
 
 
 def test_send_interaction_keys_via_tui_reject_sequence(

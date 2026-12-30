@@ -225,7 +225,7 @@ class _InjectTuiRecorder:
         self.calls: list[list[str]] = []
         self._error = error
 
-    async def __call__(self, keys: list[str]) -> None:
+    async def __call__(self, keys: list[str], **_checks: object) -> None:
         """Record one TUI key sequence, raising the scripted error if set."""
         self.calls.append(list(keys))
         if self._error is not None:
@@ -501,7 +501,7 @@ async def test_persist_accept_uses_only_the_native_menu(
     deliver = _DeliverRecorder()
     inject_tui = _InjectTuiRecorder(error=RuntimeError("pane exited") if tui_fails else None)
 
-    async def inject(keys: list[str]) -> None:
+    async def inject(keys: list[str], **_checks: object) -> None:
         assert deliver.calls == [], "RPC would close the native permission menu"
         await inject_tui(keys)
 
@@ -996,10 +996,17 @@ def test_tui_injector_for_binds_an_explicit_bridge_dir(
     monkeypatch.setattr(
         bridge_mod,
         "send_interaction_keys_via_tui",
-        lambda bridge_dir, *keys: calls.append((bridge_dir, keys)),
+        lambda bridge_dir, *keys, **_checks: calls.append((bridge_dir, keys)),
     )
 
     bridge_dir = tmp_path / "bridge"
-    asyncio.run(tui_injector_for(bridge_dir)(["1", "Enter"]))
+
+    async def _waits() -> bool:
+        return True
+
+    async def _inject() -> None:
+        await tui_injector_for(bridge_dir)(["1", "Enter"], command=None, still_waiting=_waits)
+
+    asyncio.run(_inject())
 
     assert calls == [(bridge_dir, ("1", "Enter"))]

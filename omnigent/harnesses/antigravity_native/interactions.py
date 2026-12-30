@@ -51,10 +51,12 @@ surfaced for the retry rather than silently reusing the stale card.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Protocol
 
@@ -130,9 +132,34 @@ class Deliver(Protocol):
         ...
 
 
-# Types the verdict's tmux key sequence into the agy TUI pane to dismiss its
-# in-process prompt (see ``_inject_via_tui`` / the module's "attended TUI" note).
-InjectTui = Callable[[list[str]], Awaitable[None]]
+# Tells the person in the chat that their answer did not arrive, with a message.
+ReportUndelivered = Callable[[str], Awaitable[None]]
+
+# How long a check of agy's steps may hold up the thread that types an answer.
+_STEP_CHECK_TIMEOUT_S = 15.0
+
+
+class InjectTui(Protocol):
+    """
+    Types the verdict's tmux key sequence into the agy TUI pane to answer its
+    in-process prompt (see ``_inject_via_tui`` / the module's "attended TUI" note).
+    """
+
+    async def __call__(
+        self,
+        keys: list[str],
+        *,
+        command: str | None,
+        still_waiting: Callable[[], Awaitable[bool | None]],
+    ) -> None:
+        """
+        Type *keys* only into the prompt they answer; raise when that is not possible.
+
+        :param command: What a permission is asked for, which its menu must show;
+            ``None`` for a question, whose text is its first key.
+        :param still_waiting: Whether the answered step still waits, ``None`` if unknown.
+        """
+        ...
 
 
 def tui_injector_for(bridge_dir: Path) -> InjectTui:
@@ -149,17 +176,53 @@ def tui_injector_for(bridge_dir: Path) -> InjectTui:
     :returns: An :class:`InjectTui` that types the keys into that bridge's pane.
     """
 
-    async def _inject(keys: list[str]) -> None:
+    async def _inject(
+        keys: list[str],
+        *,
+        command: str | None,
+        still_waiting: Callable[[], Awaitable[bool | None]],
+    ) -> None:
         # Lazy import: keep this module importable from the lightweight CLI
         # process without eagerly pulling the bridge env helpers.
         from omnigent.harnesses.antigravity_native.bridge import send_interaction_keys_via_tui
 
-        await asyncio.to_thread(send_interaction_keys_via_tui, bridge_dir, *keys)
+        await asyncio.to_thread(
+            send_interaction_keys_via_tui,
+            bridge_dir,
+            *keys,
+            command=command,
+            still_waiting=_from_a_thread(still_waiting),
+        )
 
     return _inject
 
 
-async def _inject_via_tui(keys: list[str]) -> None:
+def _from_a_thread(
+    still_waiting: Callable[[], Awaitable[bool | None]],
+) -> Callable[[], bool | None]:
+    """Make *still_waiting* callable from the worker thread that types the keys."""
+    loop = asyncio.get_running_loop()
+
+    async def _check() -> bool | None:
+        return await still_waiting()
+
+    def _call() -> bool | None:
+        check = asyncio.run_coroutine_threadsafe(_check(), loop)
+        try:
+            return check.result(timeout=_STEP_CHECK_TIMEOUT_S)
+        except (TimeoutError, CancelledError):
+            check.cancel()
+            return None
+
+    return _call
+
+
+async def _inject_via_tui(
+    keys: list[str],
+    *,
+    command: str | None,
+    still_waiting: Callable[[], Awaitable[bool | None]],
+) -> None:
     """
     Default :class:`InjectTui`: type the verdict keys into the agy TUI pane.
 
@@ -180,14 +243,11 @@ async def _inject_via_tui(keys: list[str]) -> None:
     :raises RuntimeError: Propagated from the bridge primitive (no target / pane
         exited / send-keys failed).
     """
-    # Lazy imports: keep this module importable from the lightweight CLI process
-    # without eagerly pulling the bridge env helpers, and resolve the bridge dir
-    # the same way the executor does.
-    from omnigent.harnesses.antigravity_native.bridge import send_interaction_keys_via_tui
+    # Lazy import: resolve the bridge dir the same way the executor does.
     from omnigent.inner.antigravity_native_executor import _bridge_dir_from_env
 
-    bridge_dir = _bridge_dir_from_env()
-    await asyncio.to_thread(send_interaction_keys_via_tui, bridge_dir, *keys)
+    inject = tui_injector_for(_bridge_dir_from_env())
+    await inject(keys, command=command, still_waiting=still_waiting)
 
 
 def agy_elicitation_id(cascade_id: str, trajectory_id: str, step_index: int) -> str:
@@ -323,24 +383,24 @@ def _waiting_step_at(
     return None
 
 
-async def _step_still_waiting(get_steps: GetSteps, interaction: PendingInteraction) -> bool:
+async def _step_still_waiting(get_steps: GetSteps, interaction: PendingInteraction) -> bool | None:
     """
-    Whether agy still shows *interaction* as WAITING, so its menu is still open.
+    Whether agy still waits for an answer to exactly *interaction*.
 
     :param get_steps: Re-reads the freshest trajectory steps.
-    :param interaction: The interaction an RPC verdict was just delivered to.
-    :returns: ``True`` only when the same step is WAITING; ``False`` when it was
-        answered or the state cannot be read (typing blind could become a prompt).
+    :param interaction: The interaction the person answered.
+    :returns: ``True`` only when the same step is WAITING with the same request, ``False``
+        when it is not, ``None`` when agy's steps cannot be read.
     """
     try:
         steps = await get_steps()
     except Exception as exc:
         _logger.warning(
-            "agy step %d state unreadable after RPC delivery; not typing into the pane: %r",
+            "agy step %d state unreadable; not typing into the pane: %r",
             interaction["step_index"],
             exc,
         )
-        return False
+        return None
     waiting = _waiting_step_at(
         steps,
         trajectory_id=interaction["trajectory_id"],
@@ -351,6 +411,42 @@ async def _step_still_waiting(get_steps: GetSteps, interaction: PendingInteracti
         and waiting["kind"] == interaction["kind"]
         and waiting["spec"] == interaction["spec"]
     )
+
+
+def _requested_command(interaction: PendingInteraction) -> str | None:
+    """What a permission is asked for, ``""`` when agy does not say; ``None`` for a question."""
+    if interaction["kind"] != "permission":
+        return None
+    resource = interaction["spec"].get("resource")
+    target = resource.get("target") if isinstance(resource, dict) else None
+    return target if isinstance(target, str) else ""
+
+
+# How much of a command or question an error in the chat quotes.
+_QUOTED_REQUEST_CHARS = 200
+
+
+def _undelivered_message(interaction: PendingInteraction, *, waits: bool | None) -> str:
+    """
+    What the chat says about an answer that did not reach agy.
+
+    :param waits: Whether agy still waits for it, or ``None`` when that is unknown.
+    """
+    if interaction["kind"] == "permission":
+        asked = _requested_command(interaction) or "a permission"
+    else:
+        asked = "".join(_question_key(interaction)).removeprefix(AGY_QUESTION_PREFIX)
+    asked = " ".join(asked.split())
+    if len(asked) > _QUOTED_REQUEST_CHARS:
+        asked = f"{asked[:_QUOTED_REQUEST_CHARS]}…"
+    if waits:
+        state = "agy still waits for it: answer it in the Terminal."
+    elif waits is None:
+        state = "Omnigent could not check whether agy still waits for it: look in the Terminal."
+    else:
+        state = "agy no longer waits for it: it was answered elsewhere or timed out."
+    outcome = "may not have reached" if waits is None else "did not reach"
+    return f"Your answer to this request {outcome} agy: {asked}\n\n{state}"
 
 
 def _question_key(interaction: PendingInteraction) -> list[str]:
@@ -372,6 +468,7 @@ async def bridge_interaction(
     request_elicitation: RequestElicitation,
     deliver: Deliver = _deliver_via_rpc,
     inject_tui: InjectTui = _inject_via_tui,
+    report_undelivered: ReportUndelivered | None = None,
     max_retries: int = _DEFAULT_MAX_RETRIES,
 ) -> None:
     """
@@ -412,12 +509,19 @@ async def bridge_interaction(
     :param inject_tui: Types the verdict into the native menu. This is the sole
         delivery channel for persistent approvals; other verdicts use it after
         RPC delivery only while the step is still WAITING, to dismiss legacy prompts.
-        Failures are logged without retrying or falling back to RPC, since keys
+        Failures are reported without retrying or falling back to RPC, since keys
         may have partially arrived.
+    :param report_undelivered: Tells the person that their answer did not reach agy. Not
+        called for a missing verdict, nor when agy took the answer over RPC.
     :param max_retries: Upper bound on detect→deliver iterations.
     :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
         all are logged and end the loop so the long-lived caller stays alive.
     """
+
+    async def _undelivered(interaction: PendingInteraction, waits: bool | None) -> None:
+        if report_undelivered is not None:
+            await report_undelivered(_undelivered_message(interaction, waits=waits))
+
     current: PendingInteraction = pending
     for attempt in range(max_retries):
         eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])
@@ -443,7 +547,12 @@ async def bridge_interaction(
 
         # Prefer the surfaced step. A timed-out step may have a newer retry,
         # but being the same kind alone does not make it the same prompt.
-        steps = await get_steps()
+        try:
+            steps = await get_steps()
+        except Exception as exc:
+            _logger.warning("agy steps unreadable; elicitation %s not delivered: %r", eid, exc)
+            await _undelivered(current, None)
+            return
         fresh = _waiting_step_at(
             steps, trajectory_id=current["trajectory_id"], step_index=current["step_index"]
         ) or _freshest_waiting(steps, kind=current["kind"])
@@ -456,6 +565,7 @@ async def bridge_interaction(
                 cascade_id,
                 current["kind"],
             )
+            await _undelivered(current, False)
             return
 
         if fresh["kind"] != current["kind"] or fresh["spec"] != current["spec"]:
@@ -467,6 +577,7 @@ async def bridge_interaction(
                 _logger.warning(
                     "agy interaction changed under elicitation %s; not delivering", eid
                 )
+                await _undelivered(current, False)
                 return
             _logger.info(
                 "agy interaction changed after elicitation %s; requesting fresh consent "
@@ -479,6 +590,8 @@ async def bridge_interaction(
             continue
 
         keys = to_tui_selection_keys(fresh["kind"], result, fresh["spec"])
+        still_waiting = functools.partial(_step_still_waiting, get_steps, fresh)
+        command = _requested_command(fresh)
         if (
             fresh["kind"] == "permission"
             and result.action == "accept"
@@ -488,7 +601,7 @@ async def bridge_interaction(
             # The native menu saves the rule and answers the step. RPC approval
             # first can close that menu, turning the selection into a chat message.
             try:
-                await inject_tui(keys)
+                await inject_tui(keys, command=command, still_waiting=still_waiting)
             except Exception as exc:
                 _logger.warning(
                     "agy persistent approval TUI delivery failed; not falling back to RPC "
@@ -497,6 +610,7 @@ async def bridge_interaction(
                     fresh["step_index"],
                     exc,
                 )
+                await _undelivered(fresh, await still_waiting())
             return
 
         payload = to_interaction_payload(fresh["kind"], result, fresh["spec"])
@@ -510,9 +624,16 @@ async def bridge_interaction(
             )
             # Dismiss only an unchanged WAITING interaction; DONE does not prove
             # the terminal still has a menu that can safely consume these keys.
-            if keys and await _step_still_waiting(get_steps, fresh):
+            waits = await still_waiting() if keys else False
+            if waits is None:
+                await _undelivered(fresh, None)
+            elif waits:
                 try:
-                    await inject_tui([*_question_key(fresh), *keys])
+                    await inject_tui(
+                        [*_question_key(fresh), *keys],
+                        command=command,
+                        still_waiting=still_waiting,
+                    )
                 except Exception as tui_exc:
                     # Best-effort TUI dismissal — the backend step is already
                     # answered, so never undo a delivered verdict over a flaky pane.
@@ -525,6 +646,9 @@ async def bridge_interaction(
                         keys,
                         tui_exc,
                     )
+                    waits = await still_waiting()
+                    if waits is not False:  # else agy took the answer over RPC
+                        await _undelivered(fresh, waits)
             return  # delivered successfully
         except AntigravityRpcError as exc:
             if _INPUT_NOT_REGISTERED not in str(exc).lower():
@@ -536,6 +660,7 @@ async def bridge_interaction(
                     fresh["step_index"],
                     exc,
                 )
+                await _undelivered(fresh, await still_waiting())
                 return
             # The targeted step timed out (status ERROR) before delivery. agy
             # auto-retries with a fresh WAITING step at a HIGHER index; find it
@@ -552,6 +677,7 @@ async def bridge_interaction(
                     fresh["step_index"],
                     cascade_id,
                 )
+                await _undelivered(fresh, False)
                 return
             _logger.info(
                 "agy step %d timed out before delivery; re-surfacing against "
@@ -568,3 +694,4 @@ async def bridge_interaction(
         max_retries,
         cascade_id,
     )
+    await _undelivered(current, await _step_still_waiting(get_steps, current))

@@ -362,7 +362,7 @@ def test_answering_an_approval_sends_keys_while_the_menu_is_on_screen(
     """The verdict path is exempt from the menu refusals: it is how a menu is answered."""
     calls = _fake_tmux(monkeypatch, _APPROVAL_PANE)
     _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
-    assert [c[-2:] for c in calls if "send-keys" in c] == [["1", "Enter"]]
+    assert _sent_keys(calls) == ["1", "Enter"]
 
 
 @pytest.mark.parametrize(
@@ -380,7 +380,7 @@ def test_permission_verdicts_select_agys_menu_row_by_label(
     """agy 1.5.25's real menu, wrapped or not: the row is found by its label."""
     calls = _fake_tmux(monkeypatch, pane)
     _mod.send_interaction_keys_via_tui(_bridge(tmp_path), f"agy-permission:{choice}")
-    assert [c[-2:] for c in calls if "send-keys" in c] == [[row, "Enter"]]
+    assert _sent_keys(calls) == [row, "Enter"]
 
 
 @pytest.mark.parametrize("choice", ["session", "persist"])

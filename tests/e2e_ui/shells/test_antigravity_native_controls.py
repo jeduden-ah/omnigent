@@ -709,6 +709,66 @@ def test_stop_without_a_running_turn_is_harmless(
     assert answer < 300, "Stop reported a failure"
 
 
+def _stop_after_the_reply(
+    session: AntigravitySession, mock_model: _MockModel, word: str, after_s: float
+) -> tuple[float, int, str]:
+    """Stop *after_s* seconds after agy answered a message; return what the web shows then."""
+    before = mock_model.requests
+    _send(session, f"Reply {word}.")
+    _wait_until(lambda: mock_model.requests > before, "agy never asked the model", 60)
+    _wait_until(lambda: _AGY_IDLE_MARKER in _pane(session), "agy never finished", 30)
+    time.sleep(after_s)
+    answer = _stop(session)
+    time.sleep(1)  # custom-lint: disable=sleep-then-assert -- a failure shows a moment later
+    status = _snapshot(session)["status"]
+    _wait_until(lambda: word in _chat_text(session), "the reply never showed", 30)
+    return after_s, answer, status
+
+
+@pytest.mark.parametrize("after_s", [0.0, 0.5, 1.2])
+def test_stop_right_after_the_first_reply_succeeds(
+    session: AntigravitySession, mock_model: _MockModel, after_s: float
+) -> None:
+    """agy is done, but Omnigent has not confirmed that yet when Stop is pressed."""
+    stopped = _stop_after_the_reply(session, mock_model, "first", after_s)
+
+    assert stopped == (after_s, 202, "idle")
+    _assert_next_message_is_answered(session, "after-stop")
+
+
+def test_stop_right_after_a_later_reply_succeeds(
+    session: AntigravitySession, mock_model: _MockModel
+) -> None:
+    _assert_next_message_is_answered(session, "before-stop")
+    moments = [0.0, 0.2, 0.4, 0.7, 1.0, 1.4, 1.8, 2.3]
+
+    stopped = [
+        _stop_after_the_reply(session, mock_model, f"later{number}", after_s)
+        for number, after_s in enumerate(moments)
+    ]
+
+    assert stopped == [(after_s, 202, "idle") for after_s in moments]
+    _assert_next_message_is_answered(session, "after-stop")
+
+
+@pytest.mark.parametrize("after_s", [0.0, 0.7, 1.5])
+def test_stop_right_after_the_parent_replied_ends_its_sub_agent(
+    session: AntigravitySession, mock_model: _MockModel, after_s: float
+) -> None:
+    """The idle parent is not woken to hear that its sub-agent was stopped."""
+    _send(session, "Spawn one.")
+    assert mock_model.holding.wait(90), "the sub-agent never asked the model"
+    _wait_until(lambda: "Command settled." in _pane(session), "the parent never replied", 30)
+    time.sleep(after_s)
+
+    answer = _stop(session)
+
+    assert mock_model.dropped.wait(10), "the sub-agent kept generating after Stop"
+    requests = mock_model.requests
+    _assert_holds(lambda: mock_model.requests == requests, "Stop woke the parent", 5)
+    assert (answer, _snapshot(session)["status"]) == (202, "idle")
+
+
 def _patch(session: AntigravitySession, **settings: str) -> httpx.Response:
     url = f"{session.base_url}/v1/sessions/{session.session_id}"
     return httpx.patch(url, json=settings, timeout=60)
@@ -737,9 +797,11 @@ def _switch_the_model(session: AntigravitySession) -> None:
 
 
 def _switch_the_effort(session: AntigravitySession) -> None:
-    assert "· high" not in _pane(session)
-    _patch(session, reasoning_effort="high").raise_for_status()
-    _wait_until(lambda: "· high" in _pane(session), "agy kept its effort", 20)
+    # agy starts with an effort of its own choice, high since 1.6.5.
+    effort = "low" if "· high" in _pane(session) else "high"
+    assert f"· {effort}" not in _pane(session)
+    _patch(session, reasoning_effort=effort).raise_for_status()
+    _wait_until(lambda: f"· {effort}" in _pane(session), "agy kept its effort", 20)
 
 
 @pytest.mark.parametrize(

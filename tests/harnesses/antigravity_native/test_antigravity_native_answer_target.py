@@ -991,6 +991,7 @@ async def test_a_lost_answer_is_not_replayed_when_its_note_cannot_be_read(
     request = _command(3, "make test")
     agy.waiting = [request]
     agy.ignores_answers = True
+    web.cards_answered = 2
     await web.answer(request, _ANSWERS["always"])
     [note] = (web.bridge_dir / bridge._ASKED_AGAIN_DIR).iterdir()
     if damage is None:
@@ -1001,8 +1002,28 @@ async def test_a_lost_answer_is_not_replayed_when_its_note_cannot_be_read(
 
     await web.answer(request, _ANSWERS["always"])
 
-    assert len(web.cards) == 3
-    assert web.cards[2][0] != web.cards[0][0]
+    *before, after_restart = [eid for eid, _ in web.cards]
+    assert len(before) == 3
+    assert after_restart not in before
+
+
+@pytest.mark.asyncio
+async def test_no_lost_answer_is_replayed_by_a_reader_that_can_write_no_note(
+    agy: _Agy, web: _Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    web.cards_answered = 2
+
+    def _write(_path: Path, _data: dict[str, object]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bridge, "_write_private_json", _write)
+
+    await web.answer(request, _ANSWERS["always"])
+
+    assert len({eid for eid, _ in web.cards}) == 3
 
 
 @pytest.mark.asyncio

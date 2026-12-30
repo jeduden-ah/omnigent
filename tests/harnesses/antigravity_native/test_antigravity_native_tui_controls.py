@@ -68,19 +68,6 @@ _APPROVAL_PANE_80 = _approval_menu(
     width=80,
     status="esc to cancel" + " " * 47 + "Gemini 3.1 Pro · low",
 )
-# A 60-column pane: "(Persist to" lands on row 3's continuation line.
-_APPROVAL_PANE_60 = _approval_menu(
-    "> 1. Yes, run command\n"
-    "  2. Yes, and always allow in this conversation for\n"
-    "     commands that start with 'uname'\n"
-    "  3. Yes, and always allow for commands that start with\n"
-    "     'uname' (Persist to settings.json)\n"
-    "  4. No, cancel\n",
-    width=60,
-    status="esc to cancel" + " " * 27 + "Gemini 3.1 Pro · low",
-)
-# A prompt with no persist pattern offers only the plain rows.
-_APPROVAL_PANE_PLAIN = _approval_menu("> 1. Yes, run command\n  2. No, cancel\n")
 # The menu footer's words far up in the transcript (the user pasted them, or an
 # earlier menu scrolled away); the composer at the bottom is idle.
 _TRANSCRIPT_MENTION_PANE = (
@@ -108,14 +95,6 @@ _BORDERED_MENU_PANE = (
     "│   No, exit                 │\n"
     "│ ↑/↓ Navigate · enter Confirm │\n"
     "Gemini 3.1 Pro · low"
-)
-# Transcript rows that merely START with Yes/No words, and a numbered "Yes" row in
-# the transcript above a menu that has no plain Yes row.
-_YES_NO_WORDS_PANE = "  Yesterday it worked.\n  Nothing changed since.\n> \n? for shortcuts"
-_TRANSCRIPT_YES_ABOVE_MENU_PANE = (
-    "  9. Yes, run command\n"
-    "Run this command?\n"
-    "> 1. No, cancel\n" + _APPROVAL_FOOTER + "\n" + _APPROVAL_STATUS
 )
 _BOOTING_PANE = "loading..."
 _AUTO_UNAVAILABLE_PANE = (
@@ -353,68 +332,6 @@ def test_message_delivery_refuses_a_menu_without_waiting_out_the_prompt_budget(
     assert _pastes(calls) == []
 
 
-# --- answering approval cards still works (send_interaction_keys_via_tui) -----
-
-
-def test_answering_an_approval_sends_keys_while_the_menu_is_on_screen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
-) -> None:
-    """The verdict path is exempt from the menu refusals: it is how a menu is answered."""
-    calls = _fake_tmux(monkeypatch, _APPROVAL_PANE)
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
-    assert _sent_keys(calls) == ["1", "Enter"]
-
-
-@pytest.mark.parametrize(
-    "pane",
-    [_APPROVAL_PANE, _APPROVAL_PANE_80, _APPROVAL_PANE_60],
-    ids=["183-cols", "80-cols", "60-cols"],
-)
-@pytest.mark.parametrize(
-    ("choice", "row"),
-    [("approve", "1"), ("session", "2"), ("persist", "3"), ("reject", "4")],
-)
-def test_permission_verdicts_select_agys_menu_row_by_label(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, pane: str, choice: str, row: str
-) -> None:
-    """agy 1.5.25's real menu, wrapped or not: the row is found by its label."""
-    calls = _fake_tmux(monkeypatch, pane)
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), f"agy-permission:{choice}")
-    assert _sent_keys(calls) == [row, "Enter"]
-
-
-@pytest.mark.parametrize("choice", ["session", "persist"])
-def test_a_missing_always_allow_row_is_refused_not_downgraded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None, choice: str
-) -> None:
-    """The user asked for a standing rule: never silently approve just once instead."""
-    calls = _fake_tmux(monkeypatch, _APPROVAL_PANE_PLAIN)
-    with pytest.raises(RuntimeError, match=f"no '{choice}' row"):
-        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), f"agy-permission:{choice}")
-    assert [c for c in calls if "send-keys" in c] == []
-
-
-def test_no_choice_is_pressed_without_a_menu(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
-) -> None:
-    """Transcript rows starting with "Yesterday"/"Nothing" are not menu rows."""
-    calls = _fake_tmux(monkeypatch, _YES_NO_WORDS_PANE)
-    with pytest.raises(RuntimeError, match="no approval menu"):
-        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
-    assert [c for c in calls if "send-keys" in c] == []
-
-
-def test_rows_above_the_menu_prompt_are_not_menu_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
-) -> None:
-    """The menu block ends at "Run this command?": a numbered transcript row is not it."""
-    calls = _fake_tmux(monkeypatch, _TRANSCRIPT_YES_ABOVE_MENU_PANE)
-    with pytest.raises(RuntimeError, match="no 'approve' row"):
-        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
-    assert [c for c in calls if "send-keys" in c] == []
-
-
 @pytest.mark.parametrize(
     "pane",
     [_APPROVAL_PANE, _APPROVAL_PANE_80, _BORDERED_MENU_PANE],
@@ -430,17 +347,6 @@ def test_real_menu_footers_are_recognised_and_win_over_a_running_turn(
     assert _sent_keys(calls) == []
     # Refused at once, not after waiting out the "running" turn.
     assert sum("capture-pane" in c for c in calls) == 1
-
-
-def test_an_unreadable_menu_rejects_with_escape_and_never_guesses_an_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
-) -> None:
-    """No numbered rows: a reject cancels with Escape, an approval is refused."""
-    calls = _fake_tmux(monkeypatch, "  something agy drew\n  ↑/↓ Navigate · enter Confirm")
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
-    assert [c[-1] for c in calls if "send-keys" in c] == ["Escape"]
-    with pytest.raises(RuntimeError, match="approval menu"):
-        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
 
 
 # --- 3. agy's auto mode falling back is surfaced, never escalated ------------
@@ -615,15 +521,6 @@ def test_auto_mode_never_escalates_to_skip_permissions(monkeypatch: pytest.Monke
 _ACCEPT_EDITS_IDLE_PANE = "> \n? for shortcuts                accept-edits · Gemini 4 Neon · high"
 
 
-def test_a_reject_dismissal_sends_nothing_without_a_menu(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
-) -> None:
-    """With no menu on screen, Escape would cancel the running turn: send nothing."""
-    calls = _fake_tmux(monkeypatch, _RUNNING_PANE)
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
-    assert [c for c in calls if "send-keys" in c] == []
-
-
 def test_a_menu_hiding_the_footer_reports_the_mode_last_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
 ) -> None:
@@ -779,17 +676,6 @@ def test_message_delivery_leaves_a_leftover_picker_to_the_terminal_user(
         _mod.inject_user_message_via_tui(_bridge(tmp_path), content="hello there", timeout_s=0.05)
     assert not str(err.value).startswith(_mod.AGY_APPROVAL_PENDING)
     assert _pastes(calls) == []
-
-
-def test_the_picker_is_no_approval_menu_for_verdicts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast: None
-) -> None:
-    """No approval row is pressed in the picker, and a reject sends nothing."""
-    calls = _fake_tmux(monkeypatch, _PICKER_PANE)
-    with pytest.raises(RuntimeError, match="no approval menu"):
-        _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:approve")
-    _mod.send_interaction_keys_via_tui(_bridge(tmp_path), "agy-permission:reject")
-    assert [c for c in calls if "send-keys" in c] == []
 
 
 @pytest.mark.parametrize(

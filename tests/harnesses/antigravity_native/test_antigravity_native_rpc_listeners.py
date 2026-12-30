@@ -511,16 +511,12 @@ async def test_approval_verdict_reaches_agy(
     async def verdict(_eid: str, _params: ElicitationRequestParams) -> ElicitationResult:
         return ElicitationResult.model_validate({"action": action})
 
-    async def no_pane_menu(_keys: list[str]) -> None:
-        pass
-
     await bridge_interaction(
         _CASCADE_ID,
         pending,
         port=port,
         get_steps=get_steps,
         request_elicitation=verdict,
-        inject_tui=no_pane_menu,
     )
 
     [delivered] = agy.calls("HandleCascadeUserInteraction")

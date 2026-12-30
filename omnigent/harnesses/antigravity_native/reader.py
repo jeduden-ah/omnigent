@@ -3942,10 +3942,7 @@ async def run_reader_with_bridge(
     # Lazy import: the interaction bridge pulls server-route handlers; keeping it
     # out of module import keeps the reader importable from the lightweight CLI
     # process without eagerly loading the server stack.
-    from omnigent.harnesses.antigravity_native.interactions import (
-        bridge_interaction,
-        tui_injector_for,
-    )
+    from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
 
     # Mutable current session id: rotation advances it, and the elicitation hook
     # closure below reads it through this holder so a post-rotation interaction
@@ -3984,11 +3981,6 @@ async def run_reader_with_bridge(
                 port=port,
                 get_steps=_get_steps,
                 request_elicitation=_request_elicitation,
-                # Bind the injector to THIS reader's bridge dir. The default
-                # resolves it from the harness spawn env, which the runner process
-                # hosting this reader does not carry — that failed every web
-                # approval and left agy's own prompt open in the pane.
-                inject_tui=tui_injector_for(bridge_dir),
                 report_undelivered=_report_undelivered,
             )
 

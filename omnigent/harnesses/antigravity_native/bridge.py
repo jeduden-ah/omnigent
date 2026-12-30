@@ -2004,14 +2004,10 @@ _AGY_RESIZE_QUIET_S = 0.6
 # How long a terminal that keeps being resized is waited for.
 _AGY_RESIZE_WAIT_S = 10.0
 _AGY_RESIZE_POLL_S = 0.05
-# How long a waiting answer's menu is looked for.
-_AGY_ANSWER_WAIT_S = 3.0
 # How long a user's /model or /effort may take, of the 20 s the server waits for it, and how
 # much of that must be left to check what was typed: unsent, it would stay in agy's box.
 _AGY_COMMAND_BUDGET_S = 15.0
 _AGY_COMMAND_CHECK_S = 5.0
-# How long agy gets to act on one key of an answer; 1.6.1 and 1.6.5 took under 0.1 s.
-_AGY_ANSWER_SETTLE_S = 0.5
 # Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
@@ -2572,7 +2568,6 @@ def _pane_before_typing(
     *,
     unreadable: str = _UNREADABLE_BEFORE_TYPING,
     no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
-    interaction: bool = False,
     pasted: str = "",
     stop: threading.Event | None = None,
     submitted: bool = False,
@@ -2580,8 +2575,8 @@ def _pane_before_typing(
     """
     Capture agy's pane for a decision to type into it.
 
-    Keys typed into a menu shown instead of agy's input box, or under it, would answer it,
-    so only an answer to a menu agy's RPC reported (*interaction*) may type into one.
+    Keys typed into a menu shown instead of agy's input box, or under it, would answer it.
+    Answers go over agy's RPC, so nothing is ever typed into one.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
@@ -2590,13 +2585,12 @@ def _pane_before_typing(
         e.g. :data:`_UNREADABLE_AFTER_SUBMIT` once a submit key went out.
     :param no_input_box: Error when agy's input box is not on screen,
         e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
-    :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :param stop: Set when the turn is interrupted, which ends the wait for a resized terminal.
     :param submitted: Whether a submit key already reached agy for this message.
     :returns: The pane text, which does not show agy's trust menu.
-    :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
-        screen or a menu is drawn in or under it.
+    :raises _AgyInputBoxHiddenError: When agy's input box is not on screen or a menu is
+        drawn in or under it.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
         trust menu, or when the menu is up.
     """
@@ -2605,7 +2599,7 @@ def _pane_before_typing(
         _raise_if_stopped(stop, submitted=submitted)
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
-    if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
+    if not _agy_input_box_showing(pane, pasted=pasted):
         if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
             pane
         ):
@@ -3713,7 +3707,9 @@ def _submit_and_verify(
     )
 
 
-def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
+def _account_verification_rejected(
+    socket_path: str, tmux_target: str, *, stop: threading.Event | None = None
+) -> bool:
     """
     Whether agy answered the submit with its account-verification notice.
 
@@ -3729,14 +3725,17 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
+    :param stop: Set when the turn is interrupted, which ends the check.
     :returns: ``True`` when the turn was rejected and should be re-delivered.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set first.
     """
     deadline = time.monotonic() + _VERIFY_PROBE_TIMEOUT_S
     pane = ""
     while True:
-        pane = _capture_pane(socket_path, tmux_target) or pane
+        pane = _capture_pane(socket_path, tmux_target, stop=stop) or pane
         if _agy_turn_running(pane):
             return False
+        _raise_if_stopped(stop, submitted=True)
         if time.monotonic() >= deadline:
             return _AGY_VERIFYING_MARKER in pane.lower() and _AGY_IDLE_MARKER in pane
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -4238,7 +4237,7 @@ def inject_user_message_via_tui(
             _raise_if_stopped(stop, submitted=True)
             raise RuntimeError(str(exc)) from exc
         submitted = True
-        if not _account_verification_rejected(socket_path, tmux_target):
+        if not _account_verification_rejected(socket_path, tmux_target, stop=stop):
             return
         if time.monotonic() >= retry_deadline:
             raise RuntimeError(
@@ -4250,169 +4249,6 @@ def inject_user_message_via_tui(
             _VERIFY_RETRY_INTERVAL_S,
         )
         (stop or threading.Event()).wait(_VERIFY_RETRY_INTERVAL_S)
-
-
-def send_interaction_keys_via_tui(
-    bridge_dir: Path,
-    *keys: str,
-    command: str | None = None,
-    still_waiting: Callable[[], bool | None] | None = None,
-) -> None:
-    """
-    Send raw key arguments to the agy TUI pane to answer its in-process prompt.
-
-    RPC and terminal prompt state can diverge. Callers must confirm the same
-    interaction is still waiting before sending post-RPC dismissal keys: a
-    closed prompt would accept those keys as a new chat message. Clients whose
-    trajectory is already DONE while their terminal prompt remains open need
-    manual dismissal; the RPC state cannot safely distinguish that stale menu
-    from an active composer.
-
-    The first argument names the prompt: ``agy-permission:<choice>`` alone, or
-    ``agy-question:<text>`` before the keys. Keys go out only while that prompt is on
-    screen and its step still waits, since another menu would take them as its own answer.
-
-    Each other argument is a tmux ``send-keys`` key argument — a bare ``"1"`` / ``"4"``
-    selects a numbered option, ``"Enter"`` confirms, ``"Escape"`` cancels. They are sent
-    one at a time: agy 1.6.1 and 1.6.5 take the digit alone and may open the next menu
-    at once, so a further key goes out only while the same prompt is still open. Keys are
-    interpreted by tmux (no ``-l``), so named keys like ``Enter`` / ``Escape`` work.
-
-    Refuses while agy's workspace-trust menu is up, or when the pane cannot be read
-    to rule it out: ``("1", "Enter")`` would answer it "Yes, I trust this folder" on
-    the user's behalf.
-
-    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
-    :param keys: The prompt's name and its keys, e.g. ``("agy-permission:approve",)``
-        or ``("agy-question:Which colour?", "1", "Enter")``.
-    :param command: For a permission, what agy asks to allow; the menu must show it.
-        ``None`` skips that check.
-    :param still_waiting: Whether agy still waits for this very answer, ``None`` when that
-        cannot be read, which sends no key. Omitted, only the screen is checked.
-    :returns: None.
-    :raises RuntimeError: When the named prompt is not on screen or its step no longer
-        waits, the tmux target is not advertised, the agy TUI has exited, the pane cannot be
-        read, agy is waiting on its workspace-trust menu, or ``send-keys`` fails.
-    """
-    if not keys:
-        raise RuntimeError("antigravity-native TUI selection requires at least one key")
-    from omnigent.server.routes._antigravity_elicitation import (
-        AGY_PERMISSION_CHOICE_PREFIX,
-        AGY_QUESTION_PREFIX,
-    )
-
-    first_key = keys[0]
-    permission_choice = (
-        first_key.removeprefix(AGY_PERMISSION_CHOICE_PREFIX)
-        if first_key.startswith(AGY_PERMISSION_CHOICE_PREFIX)
-        else None
-    )
-    info = read_tmux_info(bridge_dir)
-    if info is None:
-        raise RuntimeError(
-            "antigravity-native tmux target not advertised (is the agy terminal running?)"
-        )
-    socket_path = info["socket_path"]
-    tmux_target = info["tmux_target"]
-    if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "the agy terminal is no longer running (the TUI exited); restart the session"
-        )
-    text = first_key.removeprefix(AGY_QUESTION_PREFIX)
-    is_question = permission_choice is None and first_key.startswith(AGY_QUESTION_PREFIX)
-
-    def _shown(pane: str) -> bool:
-        """Whether the menu on screen is the one this answer is for."""
-        if is_question:
-            return _agy_question_shown(pane, text)
-        return _agy_menu_open(pane) and (command is None or _agy_menu_asks_for(pane, command))
-
-    def _waits() -> bool:
-        waits = True if still_waiting is None else still_waiting()
-        if waits is None:
-            raise RuntimeError("agy's steps could not be read, so no further key was sent")
-        return waits
-
-    def _answer_keys(pane: str) -> tuple[str, ...]:
-        """The keys for the menu on *pane*, none when nothing is left to reject."""
-        if permission_choice is None:
-            if is_question and _shown(pane):
-                return keys[1:]
-            raise RuntimeError("agy does not show the answered question, so no keys were sent")
-        answer = tuple(_agy_permission_menu_keys(pane, permission_choice))
-        if answer and not _shown(pane):
-            raise RuntimeError("agy's menu asks for something else, so no keys were sent")
-        # Only the input box or a picker in the menu's place shows that nothing waits.
-        known = _agy_input_box_showing(pane) or _agy_menu_footer_index(pane.splitlines())
-        if not answer and (not known or (still_waiting is not None and _waits())):
-            raise RuntimeError(
-                "agy shows no approval menu, so the reject was not sent; "
-                "answer it in the agy terminal"
-            )
-        return answer
-
-    def _pane() -> str:
-        return _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
-
-    give_up = time.monotonic() + _AGY_ANSWER_WAIT_S
-    while True:
-        try:
-            answer = _answer_keys(_pane())
-            if not answer:
-                return
-        except RuntimeError:
-            # While agy waits for this very answer, its menu may still be on its way.
-            if still_waiting is None or time.monotonic() >= give_up or not _waits():
-                raise
-        else:
-            if not _waits():
-                raise RuntimeError("agy no longer waits for this answer, so no keys were sent")
-            # Reading the steps took time, and the menu may have changed meanwhile.
-            pane = _pane()
-            if _shown(pane) and answer == _answer_keys(pane):
-                break
-            if time.monotonic() >= give_up:
-                raise RuntimeError("agy's menu did not hold still, so no keys were sent")
-        time.sleep(_AGY_RESIZE_POLL_S)
-    for index, key in enumerate(answer):
-        if index and not _answer_needs_another_key(
-            _pane, shown=_shown, waits=None if still_waiting is None else _waits
-        ):
-            return
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
-
-
-def _answer_needs_another_key(
-    read_pane: Callable[[], str],
-    *,
-    shown: Callable[[str], bool],
-    waits: Callable[[], bool] | None,
-) -> bool:
-    """
-    Whether the answered prompt is still open a moment after a key of its answer.
-
-    :param shown: Whether a pane shows that prompt.
-    :param waits: Whether agy's steps still wait for the answer; raises when unreadable.
-        ``None`` leaves it to the screen.
-    :raises RuntimeError: When neither can be told, with the answer possibly incomplete.
-    """
-    began = time.monotonic()
-    while True:
-        time.sleep(_AGY_RESIZE_POLL_S)
-        if shown(read_pane()):
-            if time.monotonic() - began < _AGY_ANSWER_SETTLE_S:
-                continue
-            if waits is None:
-                return True
-            # Read the screen again last: the steps took time to read.
-            if not waits():
-                return False
-            if shown(read_pane()):
-                return True
-        elif waits is None or not waits():
-            return False
-        if time.monotonic() - began >= _AGY_ANSWER_WAIT_S:
-            raise RuntimeError("agy still waits, but its menu is off screen; it got one key only")
 
 
 def interrupt_turn_via_tui(
@@ -4444,174 +4280,40 @@ def interrupt_turn_via_tui(
     )
 
 
-# How agy draws a question with no others after it, and the end of its footer.
-_AGY_SINGLE_QUESTION_PREFIX = "Question 1/1:"
-_AGY_QUESTION_FOOTER_END = "esc Skip"
-# What agy draws above the command it asks about, and in place of the rows it leaves out.
-_AGY_MENU_REQUEST = "Requesting permission for:"
-_AGY_MENU_HIDDEN_ROWS_RE = re.compile(r"⋯ \(\d+ lines? hidden\)")
 # A numbered row of agy's selection menu: "> 1. Yes, run command", "  4. No, cancel".
 _AGY_MENU_ROW_RE = re.compile(r"^(?:>\s*)?(\d+)\.\s+(\S.*)$")
-
-
-def _agy_menu_options(pane: str) -> list[tuple[str, str]] | None:
-    """The open APPROVAL menu's numbered rows as ``(digit, label)``, top to bottom.
-
-    :param pane: The captured pane.
-    :returns: The rows, or ``None`` when no approval menu is open (the
-        slash-command picker is not one).
-    """
-    if not _agy_menu_open(pane):
-        return None
-    lines = pane.splitlines()
-    footer = _agy_menu_footer_index(lines)
-    assert footer is not None
-    return _agy_menu_rows(lines, footer)
 
 
 def _agy_menu_rows(lines: list[str], footer: int) -> list[tuple[str, str]]:
     """The numbered rows of the menu block above *footer*, top to bottom.
 
     Walks up from the footer row through the menu block, past the blank row(s)
-    agy draws above the footer: numbered rows, with any other line joined onto the
-    row above it (a label wrapped by a narrow pane, or quoting a command of several
-    lines). Stops at ``Run this command?`` and above row 1, so numbered text in the
-    transcript above the menu is never read as a row.
+    agy draws above the footer: numbered rows, with any indented unnumbered line
+    joined onto the row above it (a label wrapped by a narrow pane). Stops at
+    ``Run this command?``, a blank row after a numbered row, or any other line,
+    so numbered text in the transcript above the menu is never read as a row.
     """
     options: list[tuple[str, str]] = []
     wrapped: list[str] = []
     for line in reversed(lines[:footer]):
         text = _agy_unbordered(line)
-        # agy counts its rows from 1, so what is above a higher number still belongs to them.
-        above = int(options[-1][0]) - 1 if options else None
-        if above == 0 or text == _AGY_MENU_PROMPT:
-            break
         if not text:
-            # agy leaves a blank row between the last option and the footer.
+            # agy leaves a blank row between the last option and the footer; a
+            # blank only ends the block once a row has been read.
+            if options:
+                break
             continue
+        if text == _AGY_MENU_PROMPT:
+            break
         match = _AGY_MENU_ROW_RE.match(text)
-        if match and above in (None, int(match.group(1))):
+        if match:
             options.append((match.group(1), " ".join([match.group(2), *wrapped])))
             wrapped = []
-        elif above is not None or line[:1] in (" ", "\t", *_AGY_MENU_BORDER):
+        elif line[:1] in (" ", "\t", *_AGY_MENU_BORDER):
             wrapped.insert(0, text)
         else:
             break
     return list(reversed(options))
-
-
-def _agy_menu_asks_for(pane: str, target: str) -> bool:
-    """
-    Whether agy's open approval menu asks to allow *target*.
-
-    agy 1.5.25 to 1.6.5 draw a command between ``Requesting permission for:`` and ``Run this
-    command?``, wrapped to the pane. Of a long one they draw the first rows, ending in
-    ``...`` or ``⋯ (76 lines hidden)``, and in a short pane the top scrolls off, so only
-    what is left can be compared. A menu that asks something else than ``Run this
-    command?`` must name the target anywhere. Blanks are ignored.
-
-    :param pane: The captured pane.
-    :param target: The permission's target, e.g. ``"npm test"``.
-    """
-    lines = [_agy_unbordered(line) for line in pane.splitlines()]
-    wanted = "".join(target.split())
-    footer = _agy_menu_footer_index(lines)
-    if footer is None or not wanted:
-        return False
-    prompts = [i for i, line in enumerate(lines[:footer]) if line == _AGY_MENU_PROMPT]
-    end = prompts[-1] if prompts else footer
-    starts = [i for i, line in enumerate(lines[:end]) if line == _AGY_MENU_REQUEST]
-    rows = [line for line in lines[starts[-1] + 1 if starts else 0 : end] if line]
-    hidden = bool(rows) and _AGY_MENU_HIDDEN_ROWS_RE.fullmatch(rows[-1]) is not None
-    shown = "".join("".join(rows[:-1] if hidden else rows).split())
-    if not prompts:
-        return wanted in shown
-    if shown == wanted and not hidden:
-        return True
-    cut = hidden or shown.endswith("...")
-    part = shown.removesuffix("...")
-    if not part:
-        return False
-    if not starts:
-        return part in wanted if cut else wanted.endswith(part)
-    return cut and wanted.startswith(part)
-
-
-def _agy_question_shown(pane: str, question: str) -> bool:
-    """
-    Whether agy's open menu asks exactly *question* and nothing after it.
-
-    agy 1.5.25 and 1.6.1 draw ``Question 1/1: <text>`` over the numbered options and a
-    footer that ends in ``esc Skip``. In a list of questions the digit moves on to the
-    next one, which would take the Enter, so ``1/2`` does not count. Blanks are ignored,
-    since agy wraps the text.
-
-    :param pane: The captured pane.
-    :param question: The question's text, e.g. ``"Which colour do you like?"``.
-    """
-    lines = pane.splitlines()
-    footer = _agy_menu_footer_index(lines)
-    if footer is None or not _agy_unbordered(lines[footer]).endswith(_AGY_QUESTION_FOOTER_END):
-        return False
-    rows = [_agy_unbordered(line) for line in lines[:footer]]
-    starts = [i for i, row in enumerate(rows) if row.startswith(_AGY_SINGLE_QUESTION_PREFIX)]
-    if not starts:
-        return False
-    shown = "".join("".join(rows[starts[-1] :]).split())
-    asked = "".join(f"{_AGY_SINGLE_QUESTION_PREFIX}{question}".split())
-    return shown.startswith((f"{asked}1.", f"{asked}>1."))
-
-
-def _agy_permission_menu_keys(pane: str, choice: str) -> list[str]:
-    """
-    The keys that pick *choice* in agy's open approval menu, found by label.
-
-    agy 1.5.25 (captured on a Gemini-API-key account) shows "Run this command?"
-    over ``1. Yes, run command``, ``2. Yes, and always allow in this conversation
-    for commands that start with '<p>'``, ``3. Yes, and always allow for commands
-    that start with '<p>' (Persist to settings.json)`` and ``4. No, cancel``. The
-    order matches agy 1.2.7's, but other accounts and modes add rows (Auto mode,
-    always-deny), so rows are matched by wording, never by a fixed digit.
-
-    :param pane: The captured pane.
-    :param choice: ``"approve"``, ``"session"``, ``"persist"`` or ``"reject"``.
-    :returns: ``[<row digit>, "Enter"]``. For a reject: ``["Escape"]`` when the
-        menu has no plain "No" row, ``[]`` when no menu is open (Escape would
-        cancel a running turn).
-    :raises RuntimeError: Without a menu (except reject), or when the menu has no
-        row for an approving choice: a standing rule is never downgraded to a
-        one-time approval, nor a guess pressed.
-    """
-    options = _agy_menu_options(pane)
-    if options is None:
-        if choice == "reject":
-            return []
-        raise RuntimeError(f"agy shows no approval menu, so no keys were sent for {choice!r}")
-
-    def _plain(label: str) -> bool:
-        return not any(word in label for word in ("always", "auto mode", "tell "))
-
-    wanted = {
-        "approve": lambda label: label.startswith("yes, ") and _plain(label),
-        "session": lambda label: (
-            label.startswith("yes, ") and "always allow in this conversation" in label
-        ),
-        "persist": lambda label: label.startswith("yes, ") and "(persist to" in label,
-        "reject": lambda label: (
-            label.startswith("no, cancel") or (label.startswith("no, ") and _plain(label))
-        ),
-    }.get(choice)
-    if wanted is None:
-        raise RuntimeError(f"unknown agy permission choice {choice!r}")
-    for digit, label in options:
-        if wanted(label.lower()):
-            return [digit, "Enter"]
-    if choice == "reject":
-        return ["Escape"]  # the menu is open: Escape cancels the prompt
-    raise RuntimeError(
-        f"agy's approval menu offers no {choice!r} row, so no keys were sent; "
-        "answer it in the agy terminal"
-    )
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

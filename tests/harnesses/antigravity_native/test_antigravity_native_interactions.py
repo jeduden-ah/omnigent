@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.harnesses.antigravity_native import interactions
 from omnigent.harnesses.antigravity_native.interactions import (
     _freshest_waiting,
     agy_elicitation_id,
@@ -52,8 +53,10 @@ _TRAJ = "test-trajectory-id"
 # ---------------------------------------------------------------------------
 
 
-# Names the question of _question_step, so the keys can only answer that one.
-_QUESTION_KEY = "agy-question:Pick one"
+@pytest.fixture(autouse=True)
+def _short_wait_for_agy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most fakes keep naming the answered step, which would be waited out each time."""
+    monkeypatch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.0)
 
 
 def _question_step(
@@ -207,31 +210,6 @@ class _DeliverRecorder:
                 raise err
 
 
-class _InjectTuiRecorder:
-    """
-    Records every ``inject_tui`` call's key sequence (and optionally raises).
-
-    Stands in for :func:`_inject_via_tui` so a test can assert the EXACT tmux key
-    sequence the bridge types into the agy TUI pane after a successful RPC
-    delivery (#1200), without a live pane. Mirrors :class:`_DeliverRecorder`.
-    """
-
-    def __init__(self, *, error: Exception | None = None) -> None:
-        """
-        :param error: When not ``None``, raised on every call so a test can drive
-            the best-effort "TUI dismissal failed but the verdict still landed"
-            branch.
-        """
-        self.calls: list[list[str]] = []
-        self._error = error
-
-    async def __call__(self, keys: list[str], **_checks: object) -> None:
-        """Record one TUI key sequence, raising the scripted error if set."""
-        self.calls.append(list(keys))
-        if self._error is not None:
-            raise self._error
-
-
 def _steps_returner(*frames: list[dict[str, Any]]) -> Any:
     """
     Build a ``get_steps`` fake that returns successive snapshots per call.
@@ -289,7 +267,6 @@ async def test_happy_path_delivers_selected_option_to_fresh_step() -> None:
         ElicitationResult(action="accept", content={"0": "Second"})
     )
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -298,7 +275,6 @@ async def test_happy_path_delivers_selected_option_to_fresh_step() -> None:
         get_steps=_steps_returner([waiting]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert len(deliver.calls) == 1
@@ -311,8 +287,6 @@ async def test_happy_path_delivers_selected_option_to_fresh_step() -> None:
     # The elicitation was published under the deterministic id for these ids.
     assert len(elicit_calls) == 1
     assert elicit_calls[0][0] == agy_elicitation_id(_CASCADE, _TRAJ, 3)
-    # The TUI prompt was dismissed by typing the selected option id + Enter.
-    assert inject_tui.calls == [[_QUESTION_KEY, "2", "Enter"]]
 
 
 @pytest.mark.asyncio
@@ -328,7 +302,6 @@ async def test_changed_fallback_question_requires_a_new_answer() -> None:
         ElicitationResult(action="accept", content={"0": "Second"}),
     )
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -337,7 +310,6 @@ async def test_changed_fallback_question_requires_a_new_answer() -> None:
         get_steps=_steps_returner([fallback]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert [call[0] for call in elicit_calls] == [
@@ -347,7 +319,6 @@ async def test_changed_fallback_question_requires_a_new_answer() -> None:
     assert len(deliver.calls) == 1
     assert deliver.calls[0]["step_index"] == 4
     assert deliver.calls[0]["payload"]["askQuestion"]["responses"][0]["selectedOptionIds"] == ["1"]
-    assert inject_tui.calls == [[_QUESTION_KEY, "1", "Enter"]]
 
 
 # ---------------------------------------------------------------------------
@@ -440,7 +411,6 @@ async def test_permission_accept_delivers_allow_true() -> None:
     waiting = _permission_step(step_index=2)
     request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -449,25 +419,20 @@ async def test_permission_accept_delivers_allow_true() -> None:
         get_steps=_steps_returner([waiting]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert len(deliver.calls) == 1
     assert deliver.calls[0]["payload"] == {"permission": {"allow": True}}
     assert deliver.calls[0]["step_index"] == 2
-    # #1200: Approve drives agy's TUI prompt to option 1 ("Yes") + Enter, so the
-    # attended terminal advances (the RPC alone leaves the TUI prompt open).
-    assert inject_tui.calls == [["agy-permission:approve"]]
 
 
 @pytest.mark.asyncio
-async def test_permission_reject_delivers_allow_false_and_types_no() -> None:
-    """Permission rejected → deliver ``allow: False`` AND type option 4 ("No")."""
+async def test_permission_reject_delivers_allow_false() -> None:
+    """Permission rejected → deliver ``allow: False``."""
     pending = _pending_permission(step_index=2)
     waiting = _permission_step(step_index=2)
     request, _ = _elicitation_returner(ElicitationResult(action="decline", content=None))
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -476,49 +441,9 @@ async def test_permission_reject_delivers_allow_false_and_types_no() -> None:
         get_steps=_steps_returner([waiting]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
-    # #1200: Reject drives agy's TUI prompt to its plain "No" row, found by label.
-    assert inject_tui.calls == [["agy-permission:reject"]]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "persist,choice",
-    [("session", "agy-permission:session"), ("always", "agy-permission:persist")],
-)
-@pytest.mark.parametrize("tui_fails", [False, True])
-async def test_persist_accept_uses_only_the_native_menu(
-    persist: str, choice: str, tui_fails: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    """RPC must not close the menu before saving, even as a delivery fallback."""
-    pending = _pending_permission(step_index=2, persist_pattern="ls")
-    waiting = _permission_step(step_index=2, persist_pattern="ls")
-    result = ElicitationResult.model_validate({"action": "accept", "_meta": {"persist": persist}})
-    request, _ = _elicitation_returner(result)
-    deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder(error=RuntimeError("pane exited") if tui_fails else None)
-
-    async def inject(keys: list[str], **_checks: object) -> None:
-        assert deliver.calls == [], "RPC would close the native permission menu"
-        await inject_tui(keys)
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([waiting]),
-        request_elicitation=request,
-        deliver=deliver,
-        inject_tui=inject,
-    )
-
-    assert deliver.calls == []
-    assert inject_tui.calls == [[choice]]
-    if tui_fails:
-        assert "not falling back to RPC" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -543,14 +468,12 @@ async def test_changed_permission_requires_fresh_consent(
         {"action": "accept", **({"_meta": {"persist": persist}} if persist else {})}
     )
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
     elicit_calls: list[str] = []
 
     async def request(eid: str, params: ElicitationRequestParams) -> ElicitationResult:
         elicit_calls.append(eid)
-        # Neither channel may consume the old approval before the new answer.
+        # Nothing may consume the old approval before the new answer.
         assert deliver.calls == []
-        assert inject_tui.calls == []
         if len(elicit_calls) == 1:
             return result
         assert params.model_extra is not None
@@ -567,7 +490,6 @@ async def test_changed_permission_requires_fresh_consent(
         get_steps=_steps_returner([fallback]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert elicit_calls == [
@@ -577,7 +499,6 @@ async def test_changed_permission_requires_fresh_consent(
     assert len(deliver.calls) == 1
     assert deliver.calls[0]["step_index"] == 3
     assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
-    assert inject_tui.calls == [["agy-permission:reject"]]
 
 
 @pytest.mark.asyncio
@@ -587,7 +508,6 @@ async def test_changed_prompt_reusing_step_ids_does_not_deliver() -> None:
     changed = _permission_step(step_index=2, persist_pattern="rm")
     request, calls = _elicitation_returner(ElicitationResult(action="accept"))
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -596,22 +516,19 @@ async def test_changed_prompt_reusing_step_ids_does_not_deliver() -> None:
         get_steps=_steps_returner([changed]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert len(calls) == 1
     assert deliver.calls == []
-    assert inject_tui.calls == []
 
 
 @pytest.mark.asyncio
-async def test_fallback_gate_with_matching_pattern_still_types_persist_entry() -> None:
+async def test_fallback_gate_with_matching_pattern_still_persists() -> None:
     """agy's own same-gate timeout-retry still honors the persist choice.
 
     The surfaced gate timed out and agy re-asked the SAME command with the SAME
-    persist pattern at a new index. The on-screen menu offers the pattern the
-    user consented to, so a persist accept must still type the always-allow
-    entry rather than being needlessly downgraded.
+    persist pattern at a new index, so a persist accept must still carry the rule
+    rather than being needlessly downgraded.
     """
     pending = _pending_permission(step_index=2, persist_pattern="ls")
     fallback = _permission_step(step_index=3, persist_pattern="ls")
@@ -620,7 +537,6 @@ async def test_fallback_gate_with_matching_pattern_still_types_persist_entry() -
     )
     request, _ = _elicitation_returner(result)
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -629,133 +545,20 @@ async def test_fallback_gate_with_matching_pattern_still_types_persist_entry() -
         get_steps=_steps_returner([fallback]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
-    assert deliver.calls == []
-    assert inject_tui.calls == [["agy-permission:session"]]
-
-
-@pytest.mark.asyncio
-async def test_tui_dismissal_failure_does_not_undo_delivered_verdict() -> None:
-    """A TUI send-keys failure is best-effort: the RPC verdict still stands.
-
-    The backend step is already answered by the time the keystroke is typed, so a
-    flaky/exited pane must NOT raise out of ``bridge_interaction`` (which would
-    look like the verdict failed). The delivery is recorded; the TUI error is
-    swallowed (logged).
-    """
-    pending = _pending_permission(step_index=2)
-    waiting = _permission_step(step_index=2)
-    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
-    deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder(error=RuntimeError("the agy terminal exited"))
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([waiting]),
-        request_elicitation=request,
-        deliver=deliver,
-        inject_tui=inject_tui,
-    )
-
-    # The RPC verdict was delivered exactly once and the bridge returned cleanly
-    # despite the TUI keystroke raising.
-    assert len(deliver.calls) == 1
-    assert deliver.calls[0]["payload"] == {"permission": {"allow": True}}
-    assert inject_tui.calls == [["agy-permission:approve"]]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "after_delivery",
-    [
-        [],
-        [{**_permission_step(step_index=2), "status": "CORTEX_STEP_STATUS_DONE"}],
-        [_permission_step(step_index=3)],
-        [_question_step(step_index=2)],
-        [_permission_step(step_index=2, persist_pattern="different-command")],
-    ],
-    ids=["closed", "done", "different-step", "different-kind", "changed-options"],
-)
-async def test_no_tui_keystroke_when_rpc_already_closed_the_menu(
-    after_delivery: list[dict[str, Any]],
-) -> None:
-    """RPC delivery closes agy's menu, so typing the selection would become a chat prompt."""
-    pending = _pending_permission(step_index=2)
-    waiting = _permission_step(step_index=2)
-    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
-    deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        # A different or changed menu cannot consume this verdict's keys.
-        get_steps=_steps_returner([waiting], after_delivery),
-        request_elicitation=request,
-        deliver=deliver,
-        inject_tui=inject_tui,
-    )
-
-    assert len(deliver.calls) == 1
-    assert inject_tui.calls == []
-
-
-@pytest.mark.asyncio
-async def test_no_tui_keystroke_when_post_delivery_reread_fails() -> None:
-    """With the menu state unknown, typing risks a stray prompt, so nothing is sent."""
-    pending = _pending_permission(step_index=2)
-    waiting = _permission_step(step_index=2)
-    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
-    deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
-    reads = {"n": 0}
-
-    async def _get_steps() -> list[dict[str, Any]]:
-        reads["n"] += 1
-        if reads["n"] > 1:
-            raise AntigravityRpcError("agy went away")
-        return [waiting]
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_get_steps,
-        request_elicitation=request,
-        deliver=deliver,
-        inject_tui=inject_tui,
-    )
-
-    assert len(deliver.calls) == 1
-    assert inject_tui.calls == []
-
-
-@pytest.mark.asyncio
-async def test_no_tui_keystroke_when_nothing_delivered() -> None:
-    """When the elicitation returns None (timeout/cancel), no TUI key is typed."""
-    pending = _pending_permission(step_index=2)
-    waiting = _permission_step(step_index=2)
-    request, _ = _elicitation_returner(None)
-    deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([waiting]),
-        request_elicitation=request,
-        deliver=deliver,
-        inject_tui=inject_tui,
-    )
-
-    assert deliver.calls == []
-    assert inject_tui.calls == []
+    assert [(call["step_index"], call["payload"]) for call in deliver.calls] == [
+        (
+            3,
+            {
+                "permission": {
+                    "allow": True,
+                    "scope": "PERMISSION_SCOPE_CONVERSATION",
+                    "persistGrants": {"allow": ["command(ls)"]},
+                }
+            },
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -801,7 +604,6 @@ async def test_delivery_pins_to_captured_step_over_distinct_higher_gate() -> Non
     distinct = _question_step(step_index=6)  # a DIFFERENT same-kind gate, higher index
     request, _ = _elicitation_returner(ElicitationResult(action="accept", content={"0": "First"}))
     deliver = _DeliverRecorder()
-    inject_tui = _InjectTuiRecorder()
 
     await bridge_interaction(
         _CASCADE,
@@ -810,7 +612,6 @@ async def test_delivery_pins_to_captured_step_over_distinct_higher_gate() -> Non
         get_steps=_steps_returner([captured, distinct]),
         request_elicitation=request,
         deliver=deliver,
-        inject_tui=inject_tui,
     )
 
     assert len(deliver.calls) == 1
@@ -967,46 +768,3 @@ def test_elicitation_id_is_deterministic_and_index_sensitive() -> None:
     assert a == b
     assert a != c
     assert a.startswith("elicit_agy_")
-
-
-# ---------------------------------------------------------------------------
-# TUI injector binding (runner-hosted reader)
-# ---------------------------------------------------------------------------
-
-
-def test_tui_injector_for_binds_an_explicit_bridge_dir(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    The injector takes its bridge dir as an argument, not from the spawn env.
-
-    The reader runs INSIDE the runner process, which never carries
-    ``HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR`` — that variable is set only for the
-    harness subprocess. Resolving it from the env therefore failed every single
-    web approval with "... is required", leaving agy's own permission prompt open
-    in the pane while the backend step had already been answered.
-    """
-    import asyncio
-
-    import omnigent.harnesses.antigravity_native.bridge as bridge_mod
-    from omnigent.harnesses.antigravity_native.interactions import tui_injector_for
-
-    monkeypatch.delenv("HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR", raising=False)
-    calls: list[tuple[Any, tuple[str, ...]]] = []
-    monkeypatch.setattr(
-        bridge_mod,
-        "send_interaction_keys_via_tui",
-        lambda bridge_dir, *keys, **_checks: calls.append((bridge_dir, keys)),
-    )
-
-    bridge_dir = tmp_path / "bridge"
-
-    async def _waits() -> bool:
-        return True
-
-    async def _inject() -> None:
-        await tui_injector_for(bridge_dir)(["1", "Enter"], command=None, still_waiting=_waits)
-
-    asyncio.run(_inject())
-
-    assert calls == [(bridge_dir, ("1", "Enter"))]

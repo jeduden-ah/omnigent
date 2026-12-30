@@ -10,7 +10,6 @@ import pytest
 from omnigent.server.routes._antigravity_elicitation import (
     to_elicitation_params,
     to_interaction_payload,
-    to_tui_selection_keys,
 )
 from omnigent.server.schemas import ElicitationResult
 
@@ -442,143 +441,42 @@ class TestToInteractionPayloadPermission:
         payload = to_interaction_payload("permission", result, self._spec())
         assert payload == {"permission": {"allow": False}}
 
-    def test_always_allow_accept_keeps_rpc_payload_allow_only(self) -> None:
-        """The persist choice rides the TUI channel; the RPC stays allow-only."""
-        result = ElicitationResult.model_validate(
-            {"action": "accept", "_meta": {"persist": "always"}}
-        )
-        spec = _PERSISTABLE_PERMISSION_PENDING["spec"]
-        assert isinstance(spec, dict)
-        payload = to_interaction_payload("permission", result, spec)
-        assert payload == {"permission": {"allow": True}}
-
-
-# ── to_tui_selection_keys: web verdict → agy TUI keystrokes (#1200) ──
-
-
-class TestToTuiSelectionKeysPermission:
-    """Tests for permission verdict → agy TUI numbered-prompt keystrokes."""
-
-    def _spec(self) -> dict[str, object]:
-        spec = _PERMISSION_PENDING["spec"]
-        assert isinstance(spec, dict)
-        return spec
-
-    def test_accept_types_option_1_then_enter(self) -> None:
-        """Approve → the plain "Yes" row, picked by label (the always-safe choice)."""
-        result = ElicitationResult(action="accept")
-        assert to_tui_selection_keys("permission", result, self._spec()) == [
-            "agy-permission:approve"
-        ]
-
-    def test_decline_types_option_4_then_enter(self) -> None:
-        """Reject → the plain "No" row, picked by label."""
-        result = ElicitationResult(action="decline")
-        assert to_tui_selection_keys("permission", result, self._spec()) == [
-            "agy-permission:reject"
-        ]
-
-    def test_cancel_types_option_4_then_enter(self) -> None:
-        """Cancel maps to the reject option, like the RPC ``allow: False`` path."""
-        result = ElicitationResult(action="cancel")
-        assert to_tui_selection_keys("permission", result, self._spec()) == [
-            "agy-permission:reject"
-        ]
-
-    def _persistable_spec(self) -> dict[str, object]:
-        spec = _PERSISTABLE_PERMISSION_PENDING["spec"]
-        assert isinstance(spec, dict)
-        return spec
-
-    def test_session_persist_accept_types_option_2_then_enter(self) -> None:
-        """A session persist accept selects agy's conversation-scoped entry."""
-        result = ElicitationResult.model_validate(
-            {"action": "accept", "_meta": {"persist": "session"}}
-        )
-        keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["agy-permission:session"]
-
-    def test_always_persist_accept_types_option_3_then_enter(self) -> None:
-        """An always persist accept selects agy's settings-persisted entry."""
-        result = ElicitationResult.model_validate(
-            {"action": "accept", "_meta": {"persist": "always"}}
-        )
-        keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["agy-permission:persist"]
-
-    @pytest.mark.parametrize("persist", ["session", "always"])
-    def test_unadvertised_persist_falls_back_to_plain_approve(self, persist: str) -> None:
-        """A persist verdict against a non-persistable prompt must type "Yes".
-
-        The always-allow menu entries only exist when the spec advertised a
-        persist pattern; falling back keeps a stale or crafted verdict from
-        selecting a different menu entry.
-        """
+    @pytest.mark.parametrize(
+        ("persist", "scope"),
+        [("session", "PERMISSION_SCOPE_CONVERSATION"), ("always", "PERMISSION_SCOPE_GLOBAL")],
+    )
+    def test_a_persist_accept_carries_the_rule_agy_suggested(
+        self, persist: str, scope: str
+    ) -> None:
+        """Without the scope agy forgets the rule after the turn."""
         result = ElicitationResult.model_validate(
             {"action": "accept", "_meta": {"persist": persist}}
         )
-        assert to_tui_selection_keys("permission", result, self._spec()) == [
-            "agy-permission:approve"
-        ]
+        spec = _PERSISTABLE_PERMISSION_PENDING["spec"]
+        assert isinstance(spec, dict)
+        rule = f"command({spec['suggestedPersistPattern']})"
+        payload = to_interaction_payload("permission", result, spec)
+        assert payload == {
+            "permission": {"allow": True, "scope": scope, "persistGrants": {"allow": [rule]}}
+        }
 
-    def test_plain_accept_on_persistable_prompt_types_option_1(self) -> None:
-        """Approve without a persist choice stays the bare "Yes" row."""
-        result = ElicitationResult(action="accept")
-        keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["agy-permission:approve"]
-
-    def test_persist_decline_still_types_option_4(self) -> None:
-        """A decline can never ride the persist path into an approve option."""
+    @pytest.mark.parametrize("persist", ["session", "always", "forever"])
+    @pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+    def test_no_rule_is_sent_that_agy_or_the_person_did_not_choose(
+        self, persist: str, action: str
+    ) -> None:
+        """agy suggested none, the person said no, or the choice is unknown."""
         result = ElicitationResult.model_validate(
-            {"action": "decline", "_meta": {"persist": "always"}}
+            {"action": action, "_meta": {"persist": persist}}
         )
-        keys = to_tui_selection_keys("permission", result, self._persistable_spec())
-        assert keys == ["agy-permission:reject"]
-
-
-class TestToTuiSelectionKeysAskQuestion:
-    """Tests for ask_question verdict → agy TUI numbered-prompt keystrokes."""
-
-    def _spec(self) -> dict[str, object]:
-        spec = _ASK_QUESTION_PENDING["spec"]
-        assert isinstance(spec, dict)
-        return spec
-
-    def test_accept_types_selected_option_id_then_enter(self) -> None:
-        """A single-select answer types its option id + Enter."""
-        result = ElicitationResult(action="accept", content={"0": "CLI tool"})
-        assert to_tui_selection_keys("ask_question", result, self._spec()) == ["2", "Enter"]
-
-    def test_multi_select_types_all_ids_then_enter(self) -> None:
-        """A multi-select answer types every selected option id, then Enter."""
-        spec = _MULTI_SELECT_PENDING["spec"]
-        assert isinstance(spec, dict)
-        result = ElicitationResult(action="accept", content={"0": ["React", "Angular"]})
-        assert to_tui_selection_keys("ask_question", result, spec) == ["1", "3", "Enter"]
-
-    def test_decline_types_escape(self) -> None:
-        """A decline (no concrete option id) dismisses the TUI prompt with Escape."""
-        result = ElicitationResult(action="decline")
-        assert to_tui_selection_keys("ask_question", result, self._spec()) == ["Escape"]
-
-    def test_write_in_only_answer_types_escape(self) -> None:
-        """An answer that is purely free-form (no matching option id) → Escape.
-
-        agy's TUI numbered prompt cannot accept a write-in by digit; the RPC
-        ``writeInResponse`` carries the text, so the keystroke just dismisses the
-        stale TUI surface.
-        """
-        result = ElicitationResult(action="accept", content={"0": "Something custom"})
-        assert to_tui_selection_keys("ask_question", result, self._spec()) == ["Escape"]
-
-
-class TestToTuiSelectionKeysUnknownKind:
-    """Guard against unknown interaction kinds in the TUI-key mapper."""
-
-    def test_unknown_kind_raises(self) -> None:
-        result = ElicitationResult(action="accept")
-        with pytest.raises(ValueError, match="unknown_kind"):
-            to_tui_selection_keys("unknown_kind", result, {})
+        specs = [self._spec()]
+        if action != "accept" or persist == "forever":
+            persistable = _PERSISTABLE_PERMISSION_PENDING["spec"]
+            assert isinstance(persistable, dict)
+            specs.append(persistable)
+        for spec in specs:
+            payload = to_interaction_payload("permission", result, spec)
+            assert payload == {"permission": {"allow": action == "accept"}}
 
 
 # ── unknown kind guard ───────────────────────────────────────────────

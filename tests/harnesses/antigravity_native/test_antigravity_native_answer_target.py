@@ -2,7 +2,7 @@
 
 agy's RPC names the step an answer is for, while a key goes to whatever menu is on screen, whose
 text the agent chooses. So no answer is ever typed. Measured on agy 1.5.25, 1.6.1 and 1.6.5: the
-RPC also carries the rule that agy's own always-allow rows send.
+RPC can do what agy's own always-allow rows do.
 The tests run the reader's own wiring, with agy's screen, its RPC steps and the server faked.
 """
 
@@ -33,12 +33,12 @@ _ANSWERS: dict[str, dict[str, Any]] = {
 
 
 def _expected(name: str, pattern: str) -> dict[str, Any]:
-    """What agy must be told, as its own menu tells it (``always`` into another file)."""
+    """What agy must be told to do what its own menu row does."""
     rule = {"persistGrants": {"allow": [f"command({pattern})"]}}
     return {
         "approve": {"allow": True},
         "reject": {"allow": False},
-        "session": {"allow": True, **rule},
+        "session": {"allow": True, "scope": "PERMISSION_SCOPE_CONVERSATION", **rule},
         "always": {"allow": True, "scope": "PERMISSION_SCOPE_GLOBAL", **rule},
     }[name]
 
@@ -166,8 +166,8 @@ class _Web:
             patch.setattr(reader, "_request_agy_elicitation", _verdict)
             patch.setattr(reader, "get_trajectory_steps", self.agy.steps)
             patch.setattr(interactions, "handle_user_interaction", self.agy.answer)
-            patch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.05, raising=False)
-            patch.setattr(interactions, "_ANSWER_TAKEN_POLL_S", 0.001, raising=False)
+            patch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.05)
+            patch.setattr(interactions, "_ANSWER_TAKEN_POLL_S", 0.001)
             patch.setattr(
                 "omnigent.cli_auth.open_server_client",
                 lambda url, **_kwargs: httpx.AsyncClient(

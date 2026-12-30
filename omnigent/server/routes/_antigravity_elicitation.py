@@ -161,8 +161,8 @@ def _suggested_persist_pattern(spec: object) -> str | None:
     agy offers an always-allow menu entry only when the spec carries
     ``persistSuggestionType == PERSIST_SUGGESTION_TYPE_SUGGESTED`` AND a
     non-empty ``suggestedPersistPattern``. Both are required here so the web
-    card never offers (and the TUI mapper never types) a persist choice agy's
-    own prompt does not have.
+    card never offers, and no answer ever carries, a persist choice agy's own
+    prompt does not have.
 
     :param spec: The ``requestedInteraction.permission`` block.
     :returns: The advertised persist pattern, or ``None`` when the prompt
@@ -261,14 +261,14 @@ def to_interaction_payload(
         question text for ask_question responses).
     :returns: The variant dict that becomes the ``interaction`` body:
         ``{"askQuestion": {"responses": [...]}}`` or
-        ``{"permission": {"allow": <bool>}}``.
+        ``{"permission": {"allow": <bool>, ...}}``.
     :raises ValueError: When ``kind`` is not ``"ask_question"`` or
         ``"permission"``.
     """
     if kind == "ask_question":
         return _agy_ask_question_response(result, spec)
     if kind == "permission":
-        return _agy_permission_response(result)
+        return _agy_permission_response(result, spec)
     raise ValueError(f"Unsupported agy interaction kind: {kind!r}")
 
 
@@ -367,119 +367,44 @@ def _agy_ask_question_response(
     return {"askQuestion": {"responses": responses}}
 
 
-def _agy_permission_response(result: ElicitationResult) -> dict[str, Any]:
+# How long agy keeps an allow rule, by the web's ``_meta.persist``.
+_PERSIST_SCOPES = {
+    "session": "PERMISSION_SCOPE_CONVERSATION",
+    "always": "PERMISSION_SCOPE_GLOBAL",
+}
+
+
+def _agy_permission_response(result: ElicitationResult, spec: dict[str, Any]) -> dict[str, Any]:
     """
     Build the ``permission`` interaction payload from a web result.
 
     ``accept`` → ``allow: True``; ``decline`` or ``cancel`` → ``allow: False``.
 
-    RPC carries only ``allow``. The bridge sends persistent approvals solely
-    through the native menu, which records the rule and answers the step.
+    An accept with ``_meta.persist`` also carries the rule to remember, as measured on agy
+    1.5.25, 1.6.1 and 1.6.5. ``"session"`` acts like agy's own row 2: the rule holds for this
+    conversation's later turns, here also once agy restarts and resumes it. ``"always"`` acts
+    like row 3: it holds in later conversations and after a restart, only agy saves it to
+    ``config/config.json`` instead of ``settings.json``, both in the session's
+    ``--gemini_dir``. A user's deny or ask rule outranks ``"always"`` as it outranks row 3.
+    The scope and the rule are both needed: without a scope agy forgets the rule after the
+    turn, and a scope alone remembers nothing.
 
     :param result: Web-submitted elicitation verdict.
-    :returns: ``{"permission": {"allow": <bool>}}``
+    :param spec: The consented ``permission`` block, whose suggested pattern is the rule. A
+        prompt that suggests none is allowed once.
+    :returns: ``{"permission": {"allow": <bool>, ...}}``
     """
-    return {"permission": {"allow": result.action == "accept"}}
-
-
-# A permission verdict travels to the bridge as ONE symbolic key,
-# ``agy-permission:<choice>``; the bridge presses the menu row whose label matches
-# (``send_interaction_keys_via_tui``). agy's menu order changes between releases.
-AGY_PERMISSION_CHOICE_PREFIX = "agy-permission:"
-_AGY_TUI_PERMISSION_APPROVE = f"{AGY_PERMISSION_CHOICE_PREFIX}approve"
-_AGY_TUI_PERMISSION_SESSION_ALLOW = f"{AGY_PERMISSION_CHOICE_PREFIX}session"
-_AGY_TUI_PERMISSION_PERSIST_ALLOW = f"{AGY_PERMISSION_CHOICE_PREFIX}persist"
-_AGY_TUI_PERMISSION_REJECT = f"{AGY_PERMISSION_CHOICE_PREFIX}reject"
-# Goes before a question's keys, with the question's text; the bridge types them only
-# while agy shows that question.
-AGY_QUESTION_PREFIX = "agy-question:"
-# Confirms a typed question answer.
-_AGY_TUI_CONFIRM_KEY = "Enter"
-
-
-def to_tui_selection_keys(
-    kind: str,
-    result: ElicitationResult,
-    spec: dict[str, Any],
-) -> list[str]:
-    """
-    Map an elicitation result to the tmux keys that answer agy's TUI prompt.
-
-    Persistent approvals go directly to the native menu so it can save the rule
-    before answering the step. Other verdicts use these keys as best-effort
-    dismissal for legacy prompts left open after RPC delivery.
-
-    * **permission** — one symbolic key the bridge resolves against the menu on
-      screen, by label: ``agy-permission:approve`` ("Yes, run command"),
-      ``:session`` ("Yes, and always allow in this conversation ..."),
-      ``:persist`` ("Yes, and always allow ... (Persist to ...)") and
-      ``:reject`` ("No, cancel"; Escape when no plain "No" row is readable).
-      agy 1.2.7 showed exactly those four rows as 1-4; agy 1.5.25 adds Auto-mode
-      and always-deny rows, so a fixed digit could press the wrong one. Both
-      always-allow entries are pattern-scoped and exist only when the spec
-      advertised a persist pattern; rejection is a best-effort dismissal after
-      the RPC verdict.
-    * **ask_question** — type the selected option id(s) ("1".."N") then ``Enter``;
-      agy's TUI numbers questions' options the same way its RPC ``selectedOptionIds``
-      do. A decline/cancel (or no usable selection) presses ``Escape`` to dismiss.
-
-    :param kind: Interaction kind — ``"ask_question"`` or ``"permission"``.
-    :param result: The web-submitted elicitation verdict.
-    :param spec: The consented ``askQuestion`` / ``permission`` block. The bridge
-        verifies it still matches the delivered prompt before answering either
-        channel; questions use it to map answer labels back to option ids.
-    :returns: Ordered tmux key arguments to send into the agy pane (possibly
-        empty when no keystroke is warranted, e.g. an unsupported kind).
-    :raises ValueError: When ``kind`` is not ``"ask_question"`` or ``"permission"``.
-    """
-    if kind == "permission":
-        if result.action != "accept":
-            return [_AGY_TUI_PERMISSION_REJECT]
-        persist = result.meta.get("persist") if result.meta is not None else None
-        if _suggested_persist_pattern(spec) is not None:
-            if persist == "session":
-                return [_AGY_TUI_PERMISSION_SESSION_ALLOW]
-            if persist == "always":
-                return [_AGY_TUI_PERMISSION_PERSIST_ALLOW]
-        if persist in ("session", "always"):
-            _logger.info(
-                "agy persist accept downgraded to one-time approve: the "
-                "consented gate advertises no always-allow entry"
-            )
-        return [_AGY_TUI_PERMISSION_APPROVE]
-    if kind == "ask_question":
-        return _agy_ask_question_tui_keys(result, spec)
-    raise ValueError(f"Unsupported agy interaction kind: {kind!r}")
-
-
-def _agy_ask_question_tui_keys(
-    result: ElicitationResult,
-    spec: dict[str, Any],
-) -> list[str]:
-    """
-    Map an ``ask_question`` result to the tmux keys answering agy's TUI prompt.
-
-    Reuses :func:`_agy_ask_question_response` to resolve the web answer back to
-    agy's option ids (``"1".."N"``), then types the FIRST question's selected
-    option id(s) followed by ``Enter``. agy's TUI shows one question's options as
-    a numbered list, so the option id is exactly the digit to press. A decline /
-    cancel — or any answer that resolves to no concrete option id — presses
-    ``Escape`` to dismiss the prompt (the RPC ``askQuestion`` skip already tells
-    the backend; the keystroke clears the TUI surface).
-
-    :param result: The web-submitted elicitation verdict.
-    :param spec: The ``askQuestion`` spec block (option id↔text map).
-    :returns: Ordered tmux key arguments (digits + ``Enter``, or ``["Escape"]``).
-    """
-    payload = _agy_ask_question_response(result, spec)
-    responses = payload.get("askQuestion", {}).get("responses", [])
-    selected: list[str] = []
-    if isinstance(responses, list) and responses:
-        first = responses[0]
-        if isinstance(first, dict):
-            ids = first.get("selectedOptionIds")
-            if isinstance(ids, list):
-                selected = [oid for oid in ids if isinstance(oid, str) and oid]
-    if not selected:
-        return ["Escape"]
-    return [*selected, _AGY_TUI_CONFIRM_KEY]
+    if result.action != "accept":
+        return {"permission": {"allow": False}}
+    permission: dict[str, Any] = {"allow": True}
+    persist = result.meta.get("persist") if result.meta is not None else None
+    if isinstance(persist, str) and persist in _PERSIST_SCOPES:
+        pattern = _suggested_persist_pattern(spec)
+        resource = spec.get("resource")
+        action = resource.get("action") if isinstance(resource, dict) else None
+        if pattern is None or not isinstance(action, str) or not action:
+            _logger.info("agy suggests no rule to remember for this prompt; allowing it once")
+        else:
+            permission["persistGrants"] = {"allow": [f"{action}({pattern})"]}
+            permission["scope"] = _PERSIST_SCOPES[persist]
+    return {"permission": permission}

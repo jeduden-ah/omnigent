@@ -38,7 +38,6 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_bridge_state,
     read_tmux_info,
     seed_isolated_agy_home,
-    send_interaction_keys_via_tui,
     update_conversation_id,
     write_agent_instructions,
     write_bridge_state,
@@ -1358,12 +1357,6 @@ _AGY_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\n? for shortcuts"
 _AGY_RUNNING_PANE = f"{'─' * 60}\n>\n{'─' * 60}\nesc to cancel"
 # agy asking to approve a tool call, the menu an approval's keys answer.
 _AGY_TOOL_APPROVAL_PANE = "Run `npm test`?\n> 1. Yes\n  2. Yes, and don't ask again\n  4. No\n"
-# A question agy asks, and the key that names it.
-_AGY_QUESTION_PANE = (
-    "Question 1/1: Which colour?\n\n> 1. Red\n  2. Green\n  3. Write-in...\n\n"
-    "  ↑/↓ Navigate · enter Select · esc Skip\nesc to cancel      Gemini 3.1 Pro · low"
-)
-_AGY_QUESTION = "agy-question:Which colour?"
 _AGY_SOCKET = "/tmp/ex/tmux.sock"
 
 
@@ -1502,9 +1495,8 @@ def test_inject_user_message_via_tui_stops_at_workspace_trust_menu(
 
 
 @pytest.mark.parametrize("fault", ["exit_status", "timeout"])
-@pytest.mark.parametrize("delivery", ["message", "approval"])
 def test_agy_pane_that_cannot_be_read_is_never_typed_into(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, fault: str, delivery: str
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, fault: str
 ) -> None:
     """A failed capture could hide agy's trust menu, so Omnigent types nothing at all."""
     bridge_dir = tmp_path / "bridge"
@@ -1513,10 +1505,7 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
     agy_pane.capture_fault = fault
 
     with pytest.raises(RuntimeError, match="could not read the agy terminal"):
-        if delivery == "message":
-            inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
-        else:
-            send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
 
     assert agy_pane.typed == []
 
@@ -2578,7 +2567,7 @@ def test_redelivery_stopped_before_its_submit_may_still_have_reached_agy(
             raise AgyMessageNotSentError("agy's input box is not showing")
 
     monkeypatch.setattr(_mod, "_paste_and_submit", _paste_and_submit)
-    monkeypatch.setattr(_mod, "_account_verification_rejected", lambda *_args: True)
+    monkeypatch.setattr(_mod, "_account_verification_rejected", lambda *_args, **_kwargs: True)
 
     with pytest.raises(RuntimeError, match="input box is not showing") as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
@@ -2624,8 +2613,7 @@ def test_delivery_types_only_the_paste_and_its_submit_keys(
     """
     Every other key is bound to something in agy, e.g. Ctrl+K to approving a sub-agent's step.
 
-    Menu answers go through :func:`send_interaction_keys_via_tui`, only once agy's RPC reports
-    the menu, so they are not message delivery.
+    Answers to agy's menus go over its RPC and are never typed.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
@@ -3927,13 +3915,11 @@ def test_trust_written_without_an_observed_answer_is_never_recorded(
     assert not (session / "trust_pending.json").exists()
 
 
-@pytest.mark.parametrize("delivery", ["message", "approval"])
 def test_trust_written_after_omnigent_typed_into_agy_is_never_recorded(
     agy_trust_root: Path,
     tmp_path: Path,
     agy_pane: _FakeAgyPane,
     _fast_tmux_timeouts: None,
-    delivery: str,
 ) -> None:
     """Once Omnigent's own keys reach the pane, a later trust entry may be their answer."""
     repo = tmp_path / "repo"
@@ -3943,13 +3929,9 @@ def test_trust_written_after_omnigent_typed_into_agy_is_never_recorded(
     _show_agy_trust_menu(session, agy_pane, repo)
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
 
-    if delivery == "message":
-        # A spent readiness budget skips the check that would settle the note first.
-        agy_pane.screen = _AGY_IDLE_COMPOSER_PANE
-        inject_user_message_via_tui(session, content="hi", timeout_s=0.0)
-    else:
-        agy_pane.screen = _AGY_QUESTION_PANE
-        send_interaction_keys_via_tui(session, _AGY_QUESTION, "1", "Enter")
+    # A spent readiness budget skips the check that would settle the note first.
+    agy_pane.screen = _AGY_IDLE_COMPOSER_PANE
+    inject_user_message_via_tui(session, content="hi", timeout_s=0.0)
     assert agy_pane.typed
     _record_agy_trust(session, repo)
     _check_agy_ready(session, agy_pane)
@@ -4985,83 +4967,6 @@ def test_seeding_and_mcp_config_never_mutate_real_gemini_dir(
     assert real_listing_after == real_listing_before
     # The relay config DID land in the isolated tree (positive control).
     assert (agy_gemini_dir(bridge_dir) / "config" / "mcp_config.json").is_file()
-
-
-# ---------------------------------------------------------------------------
-# Interaction-prompt TUI delivery (send_interaction_keys_via_tui) — #1200
-# ---------------------------------------------------------------------------
-
-
-def test_send_interaction_keys_via_tui_confirms_a_digit_that_left_the_menu_open(
-    tmp_path: Path, agy_pane: _FakeAgyPane
-) -> None:
-    """Enter follows on its own, since the digit alone may already have answered."""
-    bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = _AGY_QUESTION_PANE
-
-    send_interaction_keys_via_tui(bridge_dir, _AGY_QUESTION, "1", "Enter")
-
-    send = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main"]
-    assert agy_pane.typed == [[*send, "1"], [*send, "Enter"]]
-
-
-def test_send_interaction_keys_via_tui_reject_sequence(
-    tmp_path: Path, agy_pane: _FakeAgyPane
-) -> None:
-    """A skipped question's Escape is forwarded verbatim."""
-    bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = _AGY_QUESTION_PANE
-
-    send_interaction_keys_via_tui(bridge_dir, _AGY_QUESTION, "Escape")
-
-    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]]
-
-
-@pytest.mark.parametrize("menu_pane", [_AGY_TRUST_MENU_PANE, _AGY_BOXED_TRUST_MENU_PANE])
-def test_send_interaction_keys_via_tui_refuses_at_workspace_trust_menu(
-    tmp_path: Path, agy_pane: _FakeAgyPane, menu_pane: str
-) -> None:
-    """An approval's ``1`` + Enter would answer agy's trust menu "Yes", so nothing is sent."""
-    bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    agy_pane.screen = menu_pane
-
-    with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo"):
-        send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
-
-    assert agy_pane.typed == []
-
-
-def test_send_interaction_keys_via_tui_raises_without_target(tmp_path: Path) -> None:
-    """No advertised tmux target → a clear RuntimeError (no silent drop)."""
-    with pytest.raises(RuntimeError, match="tmux target not advertised"):
-        send_interaction_keys_via_tui(tmp_path / "bridge", "1", "Enter")
-
-
-def test_send_interaction_keys_via_tui_raises_when_pane_gone(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An exited agy pane → RuntimeError so the bridge logs the best-effort miss."""
-    bridge_dir = tmp_path / "bridge"
-    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-
-    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        del kwargs
-        # has-session reports the pane is gone (non-zero exit).
-        return SimpleNamespace(returncode=1, stdout="", stderr="")
-
-    monkeypatch.setattr("subprocess.run", _fake_run)
-    with pytest.raises(RuntimeError, match="no longer running"):
-        send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
-
-
-def test_send_interaction_keys_via_tui_rejects_empty_keys(tmp_path: Path) -> None:
-    """No keys is a programming error, not an empty send-keys call."""
-    with pytest.raises(RuntimeError, match="at least one key"):
-        send_interaction_keys_via_tui(tmp_path / "bridge")
 
 
 @pytest.mark.parametrize(

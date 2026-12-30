@@ -4736,7 +4736,7 @@ def test_readiness_time_does_not_spend_the_fence_wait_budget(
     monkeypatch.setattr(bridge, "_session_alive", lambda *_args: True)
     monkeypatch.setattr(bridge, "_wait_for_agy_prompt_ready", lambda *_a, **_k: None)
     monkeypatch.setattr(bridge, "_paste_and_submit", paste)
-    monkeypatch.setattr(bridge, "_account_verification_rejected", lambda *_args: False)
+    monkeypatch.setattr(bridge, "_account_verification_rejected", lambda *_a, **_k: False)
     monkeypatch.setattr(bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1]))
     executor = _executor(tmp_path)
     error, _ = asyncio.run(executor._deliver("message", stop=threading.Event()))

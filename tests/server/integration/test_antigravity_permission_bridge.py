@@ -17,10 +17,13 @@ from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from tests.server.helpers import create_test_session, start_session_stream_collector
 
 
-@pytest.mark.parametrize("persist, choice", [("session", "session"), ("always", "persist")])
+@pytest.mark.parametrize(
+    "persist, scope",
+    [("session", "PERMISSION_SCOPE_CONVERSATION"), ("always", "PERMISSION_SCOPE_GLOBAL")],
+)
 @pytest.mark.parametrize("changed_command", [False, True])
 async def test_permission_consent_through_reader_and_server(
-    client: httpx.AsyncClient, persist: str, choice: str, changed_command: bool
+    client: httpx.AsyncClient, persist: str, scope: str, changed_command: bool
 ) -> None:
     """Only an unchanged retry may use the answer returned over the hook transport."""
     session = await create_test_session(client, "agy-consent-bridge")
@@ -37,7 +40,6 @@ async def test_permission_consent_through_reader_and_server(
     if changed_command:
         retry["requestedInteraction"]["permission"]["resource"]["target"] = "pwd -P"
     delivered: list[dict[str, object]] = []
-    typed: list[list[str]] = []
 
     async def get_steps() -> list[dict[str, object]]:
         return [retry]
@@ -57,11 +59,6 @@ async def test_permission_consent_through_reader_and_server(
     ) -> None:
         delivered.append(payload)
 
-    async def inject_tui(keys: list[str], **_checks: object) -> None:
-        if not changed_command:
-            assert delivered == [], "RPC must not close the menu before persistence"
-        typed.append(keys)
-
     collector = await start_session_stream_collector(session_id)
 
     async def next_prompt() -> dict:
@@ -79,7 +76,6 @@ async def test_permission_consent_through_reader_and_server(
             get_steps=get_steps,
             request_elicitation=request,
             deliver=deliver,
-            inject_tui=inject_tui,
         )
     )
     try:
@@ -96,16 +92,14 @@ async def test_permission_consent_through_reader_and_server(
             assert second["elicitation_id"] != first["elicitation_id"]
             assert second["params"]["command"] == "pwd -P"
             assert delivered == []
-            assert typed == []
             response = await client.post(
                 f"/v1/sessions/{session_id}/elicitations/{second['elicitation_id']}/resolve",
                 json={"action": "decline"},
             )
             assert response.status_code == 202, response.text
         await asyncio.wait_for(task, timeout=5)
-        assert delivered == ([{"permission": {"allow": False}}] if changed_command else [])
-        # The bridge presses the menu row with this label; agy's row numbers differ by release.
-        assert typed == [[f"agy-permission:{'reject' if changed_command else choice}"]]
+        allowed = {"allow": True, "scope": scope, "persistGrants": {"allow": ["command(pwd)"]}}
+        assert delivered == [{"permission": {"allow": False} if changed_command else allowed}]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -201,10 +201,6 @@ def bridge_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _reject(bridge_dir: Path) -> None:
-    bridge.send_interaction_keys_via_tui(bridge_dir, "agy-permission:reject")
-
-
 def _to_default(bridge_dir: Path) -> None:
     assert bridge.inject_permission_mode(bridge_dir, mode="default", timeout_s=5.0) == "default"
 
@@ -218,10 +214,6 @@ _EVERY_SEND = pytest.mark.parametrize(
         pytest.param(keys._effort, {}, id="effort"),
         pytest.param(keys._mode, {}, id="mode"),
         pytest.param(_to_default, {"mode": 1}, id="mode-to-default"),
-        pytest.param(keys._approve, {"menu": True}, id="approval"),
-        pytest.param(_reject, {"menu": True}, id="reject"),
-        pytest.param(keys._answer, {"asks": _QUESTION}, id="answer"),
-        pytest.param(keys._skip, {"asks": _QUESTION}, id="skip"),
     ],
 )
 
@@ -495,10 +487,6 @@ _STEADY_S = {
     keys._effort: 0.4,
     keys._mode: 0.6,
     _to_default: 0.85,
-    keys._approve: 0.7,
-    _reject: 0.7,
-    keys._answer: 0.7,
-    keys._skip: 0.7,
 }
 
 
@@ -626,21 +614,6 @@ def test_a_switch_on_a_screen_that_stays_stale_is_refused(
     assert 0.5 <= agy.clock.now - started <= 6.0
 
 
-@pytest.mark.parametrize("send", [keys._approve, _reject, keys._answer], ids=keys._name)
-def test_an_answer_whose_menu_never_comes_back_is_refused(
-    agy: _ResizedAgy, bridge_dir: Path, send: Callable[[Path], None]
-) -> None:
-    """A reject too: agy may still be waiting for it behind a screen that shows nothing."""
-    keys._set(agy, running=True, gap_from_read=1, gap_s=1e9)
-    started = agy.clock.now
-
-    with pytest.raises(RuntimeError, match=r"no approval menu|does not show the answered"):
-        send(bridge_dir)
-
-    assert agy.keys == []
-    assert 0.5 <= agy.clock.now - started <= 6.0
-
-
 @pytest.mark.parametrize(
     ("asks", "within_s"),
     # The wait for a ready box, 5 s here, does not know a question.
@@ -687,17 +660,27 @@ def test_a_draft_that_shows_when_the_box_returns_still_blocks(
     assert agy.sent() == ([], [], "half a thought", 0)
 
 
-def test_a_stop_ends_the_check_of_a_sent_message(agy: _ResizedAgy, bridge_dir: Path) -> None:
+def test_a_stop_ends_the_check_of_a_sent_message(
+    agy: _ResizedAgy, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The panel is dragged after the submit, so whether agy took the turn cannot be read."""
     pressed = agy.press
 
     def _press(key: str) -> None:
         pressed(key)
         if key == "Enter":
-            agy.gap_from_read = agy.reads + 3
+            agy.gap_from_read = agy.reads + 2
             agy.gaps = 10_000
 
     agy.press = _press  # type: ignore[method-assign]
+    check = bridge._account_verification_rejected
+    checked_from: list[int] = []
+
+    def _check(*args: str, **kwargs: threading.Event | None) -> bool:
+        checked_from.append(agy.reads + 1)
+        return check(*args, **kwargs)
+
+    monkeypatch.setattr(bridge, "_account_verification_rejected", _check)
     started = agy.clock.now
 
     with pytest.raises(bridge.AgyDeliveryStoppedAfterSubmitError):
@@ -706,4 +689,5 @@ def test_a_stop_ends_the_check_of_a_sent_message(agy: _ResizedAgy, bridge_dir: P
         )
 
     assert agy.submitted == ["hi"]
+    assert checked_from == [agy.gap_from_read], "the drag did not start with the check"
     assert agy.clock.now < started + 3.0

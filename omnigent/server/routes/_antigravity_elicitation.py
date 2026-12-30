@@ -151,6 +151,8 @@ def _agy_ask_question_params(
 # agy marks a permission prompt as carrying an "always allow" choice with this
 # ``persistSuggestionType`` value plus a concrete ``suggestedPersistPattern``
 # (the pattern its own TUI menu offers to remember, e.g. the command word).
+# The spec field with the rule agy suggests to remember.
+SUGGESTED_RULE = "suggestedPersistPattern"
 _PERSIST_SUGGESTED = "PERSIST_SUGGESTION_TYPE_SUGGESTED"
 
 
@@ -164,18 +166,28 @@ def _suggested_persist_pattern(spec: object) -> str | None:
     card never offers, and no answer ever carries, a persist choice agy's own
     prompt does not have.
 
+    The agent words the pattern, and the card calls it the start of a command. As measured
+    on agy 1.5.25, 1.6.1 and 1.6.5 that holds for all but two, for which this returns
+    ``None``: after ``regex:`` agy reads a regular expression (``regex:mkdir`` allows every
+    ``mkdir``), and a lone ``*`` allows everything (1.6 drops it without a word). A ``*`` within
+    other text, ``)``, quotes, ``?`` and ``[]`` are plain text to agy, so nothing is escaped.
+
     :param spec: The ``requestedInteraction.permission`` block.
-    :returns: The advertised persist pattern, or ``None`` when the prompt
-        offers no always-allow choice.
+    :returns: The advertised persist pattern, or ``None`` when no always-allow choice may be
+        offered.
     """
     if not isinstance(spec, dict):
         return None
     if spec.get("persistSuggestionType") != _PERSIST_SUGGESTED:
         return None
-    pattern = spec.get("suggestedPersistPattern")
-    if isinstance(pattern, str) and pattern:
-        return pattern
-    return None
+    pattern = spec.get(SUGGESTED_RULE)
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    text = pattern.strip().lower()
+    if text == "*" or text.startswith("regex:"):
+        _logger.warning("agy suggests a rule that allows more than its text; not offered")
+        return None
+    return pattern
 
 
 def _agy_permission_params(

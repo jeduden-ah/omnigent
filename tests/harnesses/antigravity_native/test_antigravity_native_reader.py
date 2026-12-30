@@ -67,7 +67,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_tmux_target,
 )
 from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
-from omnigent.harnesses.antigravity_native.steps import PendingInteraction
+from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
 from tests._helpers.polling import poll_until_async
 
 # ---------------------------------------------------------------------------
@@ -1146,9 +1146,7 @@ async def test_step_leaving_waiting_withdraws_surfaced_elicitation(
         )
 
     # Exactly one withdraw was posted, for THIS step's deterministic id.
-    expected_traj = waiting["metadata"]["sourceTrajectoryStepInfo"]["trajectoryId"]
-    expected_idx = waiting["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"]
-    expected_id = agy_elicitation_id(_CASCADE_ID, expected_traj, expected_idx)
+    expected_id = agy_elicitation_id(_CASCADE_ID, cast(Any, pending_interaction(waiting)))
     withdraws = [body for body in captured if body.get("type") == "external_elicitation_resolved"]
     assert len(withdraws) == 1
     assert withdraws[0]["data"]["elicitation_id"] == expected_id
@@ -1261,11 +1259,7 @@ async def test_withdraw_helper_pops_and_posts_once_directly() -> None:
     waiting = _permission_waiting()
     done = _permission_done()
     key = reader._step_key(waiting)
-    eid = agy_elicitation_id(
-        _CASCADE_ID,
-        waiting["metadata"]["sourceTrajectoryStepInfo"]["trajectoryId"],
-        waiting["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"],
-    )
+    eid = agy_elicitation_id(_CASCADE_ID, cast(Any, pending_interaction(waiting)))
     state = reader._ReaderState(
         seen=set(),
         interacted=set(),
@@ -1297,11 +1291,7 @@ async def test_withdraw_helper_noop_while_still_waiting() -> None:
 
     waiting = _permission_waiting()
     key = reader._step_key(waiting)
-    eid = agy_elicitation_id(
-        _CASCADE_ID,
-        waiting["metadata"]["sourceTrajectoryStepInfo"]["trajectoryId"],
-        waiting["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"],
-    )
+    eid = agy_elicitation_id(_CASCADE_ID, cast(Any, pending_interaction(waiting)))
     state = reader._ReaderState(
         seen=set(),
         interacted=set(),
@@ -2370,11 +2360,7 @@ async def test_stream_waiting_then_non_waiting_withdraws_elicitation(
             timeout=5.0,
         )
 
-    expected_id = agy_elicitation_id(
-        _CASCADE_ID,
-        waiting["metadata"]["sourceTrajectoryStepInfo"]["trajectoryId"],
-        waiting["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"],
-    )
+    expected_id = agy_elicitation_id(_CASCADE_ID, cast(Any, pending_interaction(waiting)))
     withdraws = [b for b in captured if b.get("type") == "external_elicitation_resolved"]
     assert len(withdraws) == 1
     assert withdraws[0]["data"]["elicitation_id"] == expected_id

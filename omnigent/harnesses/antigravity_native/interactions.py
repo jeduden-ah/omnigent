@@ -10,22 +10,19 @@ The gotcha (design ``docs/antigravity-native-rpc-core-design.md`` §2.1, memory
 ``agy-rpc-interaction-bridge``): a WAITING interaction **times out** server-side
 (→ ``CORTEX_STEP_STATUS_ERROR``), after which agy **auto-retries with a fresh
 WAITING step at a HIGHER ``stepIndex``**. Omnigent elicitations wait on a human
-(potentially slow), so by the time a verdict arrives the captured
-``trajectoryId`` / ``stepIndex`` may be STALE. Consequences this module handles:
+(potentially slow), so the step may be gone by the time a verdict arrives. Consequences:
 
-* The bridge **re-reads the freshest WAITING step at delivery time** and targets
-  THAT step's ids — never the ones captured at detection.
-* ``HTTP 500 "input not registered for step N"`` is **overloaded**: it means
-  either a missing ``trajectoryId`` *or* a step that already timed out. After a
-  delivery raises it, the bridge re-reads for a NEW (higher-index) WAITING step
-  and re-surfaces the elicitation against it (so the retry step gets a fresh
-  elicitation id and the web UI re-prompts).
-* The whole loop is bounded by ``max_retries`` so a pathological retry storm
-  cannot spin forever.
+* A verdict goes only to the exact step it was given for, and only while that step still
+  asks the same. A retry step is a new request, even with the same text: the reader's
+  re-scan after each bridge gives it its own card. A verdict may carry a standing rule.
+* ``HTTP 500 "input not registered for step N"`` means that agy did not take the answer.
+  It is sent again for a moment while the step still waits.
+* An answer that did not certainly arrive is reported in the chat, and a step that still
+  waits is asked again under a new elicitation id (see :func:`bridge_interaction`).
 
 Seam design (so the timeout logic is unit-testable without a live agy):
 
-* ``get_steps`` — re-reads the freshest trajectory steps (production wraps
+* ``get_steps`` — re-reads the trajectory steps (production wraps
   :func:`omnigent.harnesses.antigravity_native.rpc.get_trajectory_steps`).
 * ``request_elicitation`` — publishes the elicitation under a deterministic id
   and long-poll-awaits the user's result; returns ``None`` on timeout/cancel
@@ -38,19 +35,21 @@ Seam design (so the timeout logic is unit-testable without a live agy):
 
 No answer is ever typed into the pane: a key goes to whatever menu is on screen, and the
 agent chooses that menu's text, while the RPC names the step. agy 1.5.25 to 1.6.5 close the
-menu themselves, and the RPC carries the always-allow choices too. Early releases ended the
-step but left their menu open; the person closes that one in the Terminal.
+menu themselves, and the RPC carries the always-allow choices too.
 
-The deterministic elicitation id is derived from
-``(cascade_id, trajectory_id, step_index)`` (mirrors
-:func:`omnigent.harnesses.codex_native.elicitation.codex_elicitation_id`), so a
-timeout-retry step (new ``step_index``) yields a NEW id → a fresh elicitation is
-surfaced for the retry rather than silently reusing the stale card.
+Known limit: early releases may end the step but leave their menu open. The chat does not say
+so; the person closes that menu in the Terminal. Upstream still types into the menu for them
+(#1200, #1207, #6653), so a merge conflicts here, in ``reader.py`` and in ``bridge.py``: keep
+this side, without ``to_tui_selection_keys``, ``InjectTui`` and ``send_interaction_keys_via_tui``.
+
+The deterministic elicitation id (:func:`agy_elicitation_id`) differs for every step, request
+and repeated card, so none replays the verdict cached for an earlier one.
 """
 
 from __future__ import annotations
 
 import asyncio
+import enum
 import hashlib
 import json
 import logging
@@ -64,6 +63,7 @@ from omnigent.harnesses.antigravity_native.rpc import (
 )
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
 from omnigent.server.routes._antigravity_elicitation import (
+    SUGGESTED_RULE,
     to_elicitation_params,
     to_interaction_payload,
 )
@@ -76,23 +76,13 @@ _logger = logging.getLogger(__name__)
 # two harnesses produce ids of the same shape/cardinality.
 _AGY_ELICITATION_ID_DIGEST_LENGTH = 32
 
-# Substring agy returns (inside an HTTP 500 body) when the targeted step is no
-# longer accepting input — either a missing ``trajectoryId`` or, the case this
-# module retries, a step that already timed out (status ERROR) before delivery.
-# Matched case-INSENSITIVELY against agy's raw body (see the delivery
-# error-handling below): this substring is the SOLE discriminator between a
-# retryable step-timeout race and a fatal delivery error, so a capitalization
-# change in agy's message must not silently reclassify the race as fatal.
+# Substring agy returns (inside an HTTP 500 body) when it did not take the answer for a step:
+# a missing ``trajectoryId`` or a step that is over. Matched case-INSENSITIVELY, since it
+# alone tells such a refusal from a call that agy may have acted on.
 _INPUT_NOT_REGISTERED = "input not registered"
 
-# Default bound on the detect→elicit→deliver loop. Each iteration surfaces one
-# elicitation and attempts one delivery; a timeout-retry consumes one iteration.
-# A handful covers any realistic chain of agy timeout-retries while guaranteeing
-# the loop terminates even if every delivery keeps racing a fresh ERROR step.
-_DEFAULT_MAX_RETRIES = 5
 
-
-# A re-reader of the freshest trajectory steps (production wraps
+# A re-reader of the trajectory steps (production wraps
 # ``get_trajectory_steps(port, cascade_id)``).
 GetSteps = Callable[[], Awaitable[list[dict[str, object]]]]
 
@@ -128,38 +118,31 @@ class Deliver(Protocol):
         ...
 
 
-# Tells the person in the chat that their answer did not arrive, with a message.
-ReportUndelivered = Callable[[str], Awaitable[None]]
+# Tells the person in the chat that their answer did not arrive: elicitation id, message.
+ReportUndelivered = Callable[[str, str], Awaitable[None]]
 
-# How long agy may take to end the step it was answered; 1.6.1 and 1.6.5 took under 0.1 s.
+# How long agy may take to end the step it was answered, and how long a refused answer is
+# sent again; 1.6.1 and 1.6.5 took under 0.1 s.
 _ANSWER_TAKEN_WAIT_S = 3.0
 _ANSWER_TAKEN_POLL_S = 0.1
 
 
-def agy_elicitation_id(cascade_id: str, trajectory_id: str, step_index: int) -> str:
+def agy_elicitation_id(cascade_id: str, pending: PendingInteraction) -> str:
     """
     Build the Omnigent elicitation id for one agy WAITING interaction.
 
-    Deterministic over ``(cascade_id, trajectory_id, step_index)`` so a
-    timeout-retry step (which agy issues at a HIGHER ``step_index``) maps to a
-    DIFFERENT id — surfacing a fresh elicitation for the retry rather than
-    re-using the stale card. Mirrors
+    Deterministic over the step, what it asks and how often it was asked again, since the
+    server replays the verdict it has for an id: a timeout-retry step, another request in
+    the same step and a repeated card each get their OWN id and verdict, also after the
+    reader restarts. Mirrors
     :func:`omnigent.harnesses.codex_native.elicitation.codex_elicitation_id`.
 
     :param cascade_id: agy cascade id (equal to the conversation id).
-    :param trajectory_id: agy trajectory id from the WAITING step.
-    :param step_index: Trajectory step index of the WAITING step.
+    :param pending: The WAITING interaction.
     :returns: Stable elicitation id beginning with ``"elicit_agy_"``.
     """
-    payload = json.dumps(
-        {
-            "cascade_id": cascade_id,
-            "trajectory_id": trajectory_id,
-            "step_index": step_index,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    identity = {"cascade_id": cascade_id, "attempt": 0, **pending}
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()[:_AGY_ELICITATION_ID_DIGEST_LENGTH]
     return f"elicit_agy_{digest}"
 
@@ -200,115 +183,33 @@ async def _deliver_via_rpc(
     )
 
 
-def _freshest_waiting(
-    steps: list[dict[str, object]],
-    *,
-    kind: str,
-    after_index: int | None = None,
-) -> PendingInteraction | None:
-    """
-    Return the highest-index WAITING interaction from a steps snapshot.
+class _Step(enum.Enum):
+    """What agy does with the step a person answered."""
 
-    The crux of the timeout handling: when several WAITING steps are present
-    (agy left timed-out ones behind and issued retries), the freshest — highest
-    ``step_index`` — is the live one to deliver against. Only steps of the
-    requested ``kind`` are eligible: agy keys delivery on
-    ``trajectoryId``+``stepIndex`` with no kind check, so pairing a payload built
-    for one kind with a WAITING step of a different kind would mis-deliver (e.g.
-    answer a question against a stray permission step). When no WAITING step of
-    the requested kind exists, ``None`` is returned and the caller stops cleanly.
-
-    :param steps: A trajectory steps snapshot (from ``get_steps``).
-    :param kind: Required interaction kind (``"ask_question"`` / ``"permission"``).
-    :param after_index: When set, only steps with ``step_index > after_index``
-        are considered — used after a timeout to require a strictly NEWER step
-        than the one that just failed, so the loop cannot re-target the same
-        stale index.
-    :returns: The freshest same-``kind`` :class:`PendingInteraction`, or ``None``
-        when no WAITING step of that kind exists.
-    """
-    same_kind: PendingInteraction | None = None
-    for step in steps:
-        pending = pending_interaction(step)
-        if pending is None:
-            continue
-        if after_index is not None and pending["step_index"] <= after_index:
-            continue
-        if pending["kind"] != kind:
-            continue
-        if same_kind is None or pending["step_index"] > same_kind["step_index"]:
-            same_kind = pending
-    return same_kind
+    OVER = "over"  # it no longer waits
+    WAITS = "waits"  # it waits for the answered request
+    ASKS_OTHER = "asks_other"  # it waits for a different request
+    UNKNOWN = "unknown"
 
 
-def _waiting_step_at(
-    steps: list[dict[str, object]],
-    *,
-    trajectory_id: str,
-    step_index: int,
-) -> PendingInteraction | None:
-    """
-    Return the WAITING interaction at an exact ``(trajectory_id, step_index)``.
-
-    Pins verdict delivery to the step the elicitation was surfaced for rather than
-    the freshest WAITING step (which could be a different gate that appeared
-    meanwhile). Returns ``None`` when that step is no longer WAITING (timed out or
-    answered), letting the caller inspect ``_freshest_waiting`` for a retry.
-
-    :param steps: Trajectory steps snapshot.
-    :param trajectory_id: The surfaced step's trajectory id.
-    :param step_index: The surfaced step's index.
-    :returns: The matching WAITING :class:`PendingInteraction`, or ``None``.
-    """
-    for step in steps:
-        pending = pending_interaction(step)
-        if pending is None:
-            continue
-        if pending["trajectory_id"] == trajectory_id and pending["step_index"] == step_index:
-            return pending
-    return None
-
-
-async def _step_still_waiting(get_steps: GetSteps, interaction: PendingInteraction) -> bool | None:
-    """
-    Whether agy still waits for an answer to exactly *interaction*.
-
-    :param get_steps: Re-reads the freshest trajectory steps.
-    :param interaction: The interaction the person answered.
-    :returns: ``True`` only when the same step is WAITING with the same request, ``False``
-        when it is not, ``None`` when agy's steps cannot be read.
-    """
+async def _read_step(get_steps: GetSteps, interaction: PendingInteraction) -> _Step:
+    """Read what agy does with the step of *interaction*; any failure is ``UNKNOWN``."""
     try:
-        steps = await get_steps()
+        for step in await get_steps():
+            waiting = pending_interaction(step)
+            if waiting is not None and (waiting["trajectory_id"], waiting["step_index"]) == (
+                interaction["trajectory_id"],
+                interaction["step_index"],
+            ):
+                same = (waiting["kind"], waiting["spec"]) == (
+                    interaction["kind"],
+                    interaction["spec"],
+                )
+                return _Step.WAITS if same else _Step.ASKS_OTHER
     except Exception as exc:
-        _logger.warning(
-            "agy step %d state unreadable: %r",
-            interaction["step_index"],
-            exc,
-        )
-        return None
-    waiting = _waiting_step_at(
-        steps,
-        trajectory_id=interaction["trajectory_id"],
-        step_index=interaction["step_index"],
-    )
-    return (
-        waiting is not None
-        and waiting["kind"] == interaction["kind"]
-        and waiting["spec"] == interaction["spec"]
-    )
-
-
-async def _still_waiting_after_answer(
-    get_steps: GetSteps, interaction: PendingInteraction
-) -> bool | None:
-    """:func:`_step_still_waiting` once agy had time to act on the answer it was sent."""
-    give_up = time.monotonic() + _ANSWER_TAKEN_WAIT_S
-    while True:
-        waits = await _step_still_waiting(get_steps, interaction)
-        if waits is False or time.monotonic() >= give_up:
-            return waits
-        await asyncio.sleep(_ANSWER_TAKEN_POLL_S)
+        _logger.warning("agy step %d state unreadable: %r", interaction["step_index"], exc)
+        return _Step.UNKNOWN
+    return _Step.OVER
 
 
 def _requested_text(interaction: PendingInteraction) -> str:
@@ -328,28 +229,70 @@ def _requested_text(interaction: PendingInteraction) -> str:
 _QUOTED_REQUEST_CHARS = 200
 
 
-def _undelivered_message(
-    interaction: PendingInteraction, *, waits: bool | None, sent: bool
-) -> str:
+_WHAT_NOW = {
+    _Step.WAITS: "agy still waits for it, so Omnigent asks again.",
+    _Step.ASKS_OTHER: "agy now waits for a different request, which Omnigent asks separately.",
+    _Step.UNKNOWN: "Omnigent could not check whether agy still waits for it: "
+    "look in the Terminal.",
+}
+
+
+def _undelivered_message(interaction: PendingInteraction, step: _Step, *, sent: bool) -> str:
     """
     What the chat says about an answer that is not known to have reached agy.
 
-    :param waits: Whether agy still waits for it, or ``None`` when that is unknown.
-    :param sent: Whether agy may have received it.
+    :param step: What agy does with the answered step now.
+    :param sent: Whether agy may have received the answer.
     """
     asked = " ".join(_requested_text(interaction).split()) or "a permission"
     if len(asked) > _QUOTED_REQUEST_CHARS:
         asked = f"{asked[:_QUOTED_REQUEST_CHARS]}…"
-    if waits:
-        state = "agy still waits for it: answer it in the Terminal."
-    elif waits is None:
-        state = "Omnigent could not check whether agy still waits for it: look in the Terminal."
-    elif sent:
-        state = "agy no longer waits for it: look in the Terminal for what it did."
-    else:
-        state = "agy no longer waits for it: it was answered elsewhere or timed out."
-    outcome = "may not have reached" if sent and not waits else "did not reach"
+    over = (
+        "look in the Terminal for what it did."
+        if sent
+        else "it was answered elsewhere or timed out. If agy asks again, so does Omnigent."
+    )
+    state = _WHAT_NOW.get(step, f"agy no longer waits for it: {over}")
+    outcome = "may not have reached" if sent and step is not _Step.WAITS else "did not reach"
     return f"Your answer to this request {outcome} agy: {asked}\n\n{state}"
+
+
+async def _send_answer(
+    send: Callable[[], Awaitable[None]], read_step: Callable[[], Awaitable[_Step]]
+) -> tuple[bool | None, _Step]:
+    """
+    Send one answer, again while agy refuses it but still waits, and see what agy does.
+
+    :returns: Whether agy took the call, ``None`` when that is unknown, and its step then.
+    """
+    give_up = time.monotonic() + _ANSWER_TAKEN_WAIT_S
+    taken: bool | None = False
+    while True:
+        if not taken:
+            try:
+                await send()
+                taken = True
+            except Exception as exc:
+                _logger.warning("agy interaction delivery failed: %r", exc)
+                refused = (
+                    isinstance(exc, AntigravityRpcError)
+                    and _INPUT_NOT_REGISTERED in str(exc).lower()
+                )
+                if not refused:
+                    # The reply may have got lost after agy acted on the answer.
+                    return None, await read_step()
+        step = await read_step()
+        # Not taken and not known to wait: another call could answer something else.
+        settled = step is not _Step.WAITS and (not taken or step is not _Step.UNKNOWN)
+        if settled or time.monotonic() >= give_up:
+            return taken, step
+        await asyncio.sleep(_ANSWER_TAKEN_POLL_S)
+
+
+def _without_rule(pending: PendingInteraction) -> PendingInteraction:
+    """*pending* as agy asks it when it suggests no rule to remember."""
+    spec = {key: value for key, value in pending["spec"].items() if key != SUGGESTED_RULE}
+    return {**pending, "spec": spec}
 
 
 async def bridge_interaction(
@@ -361,36 +304,21 @@ async def bridge_interaction(
     request_elicitation: RequestElicitation,
     deliver: Deliver = _deliver_via_rpc,
     report_undelivered: ReportUndelivered | None = None,
-    max_retries: int = _DEFAULT_MAX_RETRIES,
-) -> None:
+    remembers_rules: bool = False,
+) -> bool:
     """
     Surface an agy WAITING interaction, await the verdict, and deliver it.
 
-    Runs the tight detect→elicit→deliver loop that absorbs agy's WAITING-timeout
-    gotcha (see the module docstring / design §2.1). Each iteration:
-
-    1. Publishes the elicitation under the deterministic id for ``current``'s
-       ``(cascade_id, trajectory_id, step_index)`` and long-poll-awaits a verdict.
-    2. If the verdict is ``None`` (the human timed out or cancelled), **returns
-       without delivering** — agy's own WAITING timeout handles the dangling step;
-       forcing a deny here is out of scope.
-    3. Re-reads the WAITING step, preferring the captured ids. A retry at new
-       ids may reuse the answer only when its kind and spec are unchanged;
-       a changed prompt requires a new elicitation. If no WAITING step remains,
-       returns without delivering.
-    4. On the overloaded ``"input not registered"`` error (the targeted step
-       timed out before delivery), re-reads for a NEW higher-index WAITING step;
-       if found, re-surfaces the elicitation against it (next iteration). Any
-       other :class:`AntigravityRpcError` is logged and ends the loop (no infinite
-       retry on a genuine shape error).
-
-    The loop is bounded by ``max_retries`` so a pathological timeout-retry storm
-    terminates.
+    A ``None`` verdict (the human timed out or cancelled, or the hook was rejected) is not
+    delivered: agy's own WAITING timeout reclaims the step. Any other verdict goes to the
+    step it was given for while that still asks the same, and to nothing else. It arrived
+    when agy took the call and the step is over; in every other case
+    *report_undelivered* is called once.
 
     :param cascade_id: agy cascade id (equal to the conversation id).
     :param pending: The :class:`PendingInteraction` detected by the read driver.
     :param port: Validated agy connect-RPC port.
-    :param get_steps: Re-reads the freshest trajectory steps (production wraps
+    :param get_steps: Re-reads the trajectory steps (production wraps
         :func:`omnigent.harnesses.antigravity_native.rpc.get_trajectory_steps`).
     :param request_elicitation: Publishes the elicitation under a deterministic
         id and long-poll-awaits the verdict; ``None`` on timeout/cancel.
@@ -398,151 +326,55 @@ async def bridge_interaction(
         :func:`_deliver_via_rpc`, which offloads the blocking
         :func:`omnigent.harnesses.antigravity_native.rpc.handle_user_interaction` to a
         worker thread.
-    :param report_undelivered: Tells the person that their answer did not reach agy. Not
-        called for a missing verdict, nor when agy took the answer over RPC.
-    :param max_retries: Upper bound on detect→deliver iterations.
-    :returns: None. Never raises on the expected timeout/cancel/RPC-error paths —
-        all are logged and end the loop so the long-lived caller stays alive.
+    :param report_undelivered: Tells the person that their answer did not reach agy.
+    :param remembers_rules: Whether this agy is known to remember a rule sent over RPC.
+        Without it the card offers to allow once only.
+    :returns: Whether the step may still wait, so that it must be asked again.
     """
+    shown = pending if remembers_rules else _without_rule(pending)
+    eid = agy_elicitation_id(cascade_id, pending)
+    result = await request_elicitation(eid, to_elicitation_params(dict(shown)))
+    if result is None:
+        _logger.info(
+            "agy elicitation %s returned no verdict (human timeout/cancel, or "
+            "hook rejection — see reader warnings); not delivering "
+            "(cascade=%s, kind=%s, step=%d)",
+            eid,
+            cascade_id,
+            pending["kind"],
+            pending["step_index"],
+        )
+        return False
 
-    async def _undelivered(
-        interaction: PendingInteraction, waits: bool | None, *, sent: bool = False
-    ) -> None:
-        if report_undelivered is not None:
-            await report_undelivered(_undelivered_message(interaction, waits=waits, sent=sent))
+    async def _send() -> None:
+        await deliver(
+            port,
+            cascade_id,
+            trajectory_id=pending["trajectory_id"],
+            step_index=pending["step_index"],
+            payload=to_interaction_payload(shown["kind"], result, shown["spec"]),
+        )
 
-    current: PendingInteraction = pending
-    for attempt in range(max_retries):
-        eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])
-        params = to_elicitation_params(dict(current))
+    async def _step() -> _Step:
+        return await _read_step(get_steps, pending)
 
-        result = await request_elicitation(eid, params)
-        if result is None:
-            # No verdict. Usually a human timeout/cancel (agy's own WAITING
-            # timeout reclaims the step; forcing a deny is a separate policy), but
-            # ``request_elicitation`` also returns ``None`` on a hook rejection
-            # (a 4xx logged distinctly by the reader's elicitation poster), so the
-            # cause is not exclusively timeout/cancel. Don't deliver either way.
-            _logger.info(
-                "agy elicitation %s returned no verdict (human timeout/cancel, or "
-                "hook rejection — see reader warnings); not delivering "
-                "(cascade=%s, kind=%s, step=%d)",
-                eid,
-                cascade_id,
-                current["kind"],
-                current["step_index"],
-            )
-            return
-
-        # Prefer the surfaced step. A timed-out step may have a newer retry,
-        # but being the same kind alone does not make it the same prompt.
-        try:
-            steps = await get_steps()
-        except Exception as exc:
-            _logger.warning("agy steps unreadable; elicitation %s not delivered: %r", eid, exc)
-            await _undelivered(current, None)
-            return
-        fresh = _waiting_step_at(
-            steps, trajectory_id=current["trajectory_id"], step_index=current["step_index"]
-        ) or _freshest_waiting(steps, kind=current["kind"])
-        if fresh is None:
-            _logger.warning(
-                "agy elicitation %s resolved but no WAITING step remains to "
-                "deliver to (cascade=%s, kind=%s); the interaction likely timed "
-                "out server-side",
-                eid,
-                cascade_id,
-                current["kind"],
-            )
-            await _undelivered(current, False)
-            return
-
-        if fresh["kind"] != current["kind"] or fresh["spec"] != current["spec"]:
-            if (fresh["trajectory_id"], fresh["step_index"]) == (
-                current["trajectory_id"],
-                current["step_index"],
-            ):
-                # Reusing this id could replay the old cached verdict.
-                _logger.warning(
-                    "agy interaction changed under elicitation %s; not delivering", eid
-                )
-                await _undelivered(current, False)
-                return
-            _logger.info(
-                "agy interaction changed after elicitation %s; requesting fresh consent "
-                "(cascade=%s, step=%d)",
-                eid,
-                cascade_id,
-                fresh["step_index"],
-            )
-            current = fresh
-            continue
-
-        payload = to_interaction_payload(fresh["kind"], result, fresh["spec"])
-        try:
-            await deliver(
-                port,
-                cascade_id,
-                trajectory_id=fresh["trajectory_id"],
-                step_index=fresh["step_index"],
-                payload=payload,
-            )
-            waits = await _still_waiting_after_answer(get_steps, fresh)
-            if waits is not False:
-                _logger.warning(
-                    "agy took the answer over RPC but its step has not ended "
-                    "(cascade=%s, kind=%s, step=%d, waits=%s)",
-                    cascade_id,
-                    fresh["kind"],
-                    fresh["step_index"],
-                    waits,
-                )
-                await _undelivered(fresh, waits, sent=True)
-            return
-        except AntigravityRpcError as exc:
-            if _INPUT_NOT_REGISTERED not in str(exc).lower():
-                # A genuine shape/transport error — not the timed-out-step race.
-                # Log and stop; retrying would not help and could loop forever.
-                _logger.warning(
-                    "agy interaction delivery failed (cascade=%s, step=%d): %s",
-                    cascade_id,
-                    fresh["step_index"],
-                    exc,
-                )
-                # The reply may have got lost after agy acted on the answer.
-                waits = await _step_still_waiting(get_steps, fresh)
-                await _undelivered(fresh, waits, sent=True)
-                return
-            # The targeted step timed out (status ERROR) before delivery. agy
-            # auto-retries with a fresh WAITING step at a HIGHER index; find it
-            # and re-surface the elicitation against that step next iteration.
-            retry = _freshest_waiting(
-                await get_steps(),
-                kind=current["kind"],
-                after_index=fresh["step_index"],
-            )
-            if retry is None:
-                _logger.info(
-                    "agy step %d timed out before delivery and no newer WAITING "
-                    "step appeared (cascade=%s); giving up",
-                    fresh["step_index"],
-                    cascade_id,
-                )
-                await _undelivered(fresh, False)
-                return
-            _logger.info(
-                "agy step %d timed out before delivery; re-surfacing against "
-                "retry step %d (cascade=%s, attempt=%d)",
-                fresh["step_index"],
-                retry["step_index"],
-                cascade_id,
-                attempt + 1,
-            )
-            current = retry
+    taken: bool | None = False
+    step = await _step()
+    if step is _Step.WAITS:
+        taken, step = await _send_answer(_send, _step)
+    if taken and step is _Step.OVER:
+        return False
     _logger.warning(
-        "agy interaction bridge exhausted %d delivery attempts (cascade=%s); "
-        "giving up on the timeout-retry chain",
-        max_retries,
+        "answer to agy elicitation %s not known to have arrived (cascade=%s, kind=%s, step=%d, "
+        "taken=%s, now=%s)",
+        eid,
         cascade_id,
+        pending["kind"],
+        pending["step_index"],
+        taken,
+        step.value,
     )
-    await _undelivered(current, await _step_still_waiting(get_steps, current))
+    if report_undelivered is not None:
+        message = _undelivered_message(pending, step, sent=taken is not False)
+        await report_undelivered(eid, message)
+    return step is not _Step.OVER

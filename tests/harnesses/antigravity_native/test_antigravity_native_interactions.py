@@ -1,31 +1,9 @@
-"""Tests for the agy interaction bridge (detect → elicit → deliver loop).
+"""Tests for the agy interaction bridge (detect → elicit → deliver).
 
 These exercise :func:`omnigent.harnesses.antigravity_native.interactions.bridge_interaction`
-with fakes for its three injectable seams (``get_steps``,
-``request_elicitation``, ``deliver``) so the timeout/re-read logic is unit-tested
-WITHOUT a live agy server.
-
-The load-bearing behaviour under test is the agy WAITING-interaction timeout
-gotcha (design §2.1, memory ``agy-rpc-interaction-bridge``): a WAITING step times
-out server-side and agy re-issues a FRESH WAITING step at a HIGHER ``stepIndex``.
-So the bridge must:
-
-* re-read the freshest WAITING step at delivery time (never trust the captured
-  detection-time ids), and
-* on the overloaded ``HTTP 500 "input not registered for step N"`` (a step that
-  timed out before delivery), re-read for a new higher-index WAITING step and
-  re-surface the elicitation against it.
-
-Scenarios (from the plan's Step-1):
-- (a) happy path: question → result selects "2" → one ``deliver`` with the
-  freshest step's ids and ``askQuestion.responses[0].selectedOptionIds == ["2"]``.
-- (b) timeout/re-read: first ``deliver`` raises ``"input not registered"`` and a
-  NEW higher-index WAITING step is now present → second ``deliver`` targets the
-  NEW ``step_index``.
-- (c) permission accept → ``deliver`` called with ``{"permission": {"allow": True}}``.
-- (d) staleness-before-first-delivery: captured ``step_index=N`` but the freshest
-  WAITING at delivery time is ``N+1`` → delivery targets ``N+1``.
-- (e) elicitation returns ``None`` (timeout/cancel) → no ``deliver``, no crash.
+with fakes for its three injectable seams (``get_steps``, ``request_elicitation``,
+``deliver``), WITHOUT a live agy server. What happens to an answer that does not arrive, and
+which card follows, is tested through the reader in ``test_antigravity_native_answer_target``.
 """
 
 from __future__ import annotations
@@ -36,7 +14,6 @@ import pytest
 
 from omnigent.harnesses.antigravity_native import interactions
 from omnigent.harnesses.antigravity_native.interactions import (
-    _freshest_waiting,
     agy_elicitation_id,
     bridge_interaction,
 )
@@ -286,121 +263,11 @@ async def test_happy_path_delivers_selected_option_to_fresh_step() -> None:
     assert ask["responses"][0]["selectedOptionIds"] == ["2"]
     # The elicitation was published under the deterministic id for these ids.
     assert len(elicit_calls) == 1
-    assert elicit_calls[0][0] == agy_elicitation_id(_CASCADE, _TRAJ, 3)
-
-
-@pytest.mark.asyncio
-async def test_changed_fallback_question_requires_a_new_answer() -> None:
-    """Do not reuse an answer when the question's option meanings change."""
-    pending = _pending_question(step_index=3)
-    fallback = _question_step(
-        step_index=4,
-        options=[{"id": "1", "text": "Second"}, {"id": "2", "text": "Third"}],
-    )
-    request, elicit_calls = _elicitation_returner(
-        ElicitationResult(action="accept", content={"0": "Second"}),
-        ElicitationResult(action="accept", content={"0": "Second"}),
-    )
-    deliver = _DeliverRecorder()
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([fallback]),
-        request_elicitation=request,
-        deliver=deliver,
-    )
-
-    assert [call[0] for call in elicit_calls] == [
-        agy_elicitation_id(_CASCADE, _TRAJ, 3),
-        agy_elicitation_id(_CASCADE, _TRAJ, 4),
-    ]
-    assert len(deliver.calls) == 1
-    assert deliver.calls[0]["step_index"] == 4
-    assert deliver.calls[0]["payload"]["askQuestion"]["responses"][0]["selectedOptionIds"] == ["1"]
+    assert elicit_calls[0][0] == agy_elicitation_id(_CASCADE, pending)
 
 
 # ---------------------------------------------------------------------------
-# (b) timeout / re-read path
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_input_not_registered_reads_new_step_and_redelivers() -> None:
-    """First delivery 500s ('input not registered'); re-deliver targets N+1."""
-    pending = _pending_question(step_index=3)
-    stale = _question_step(step_index=3)
-    retry = _question_step(step_index=4)
-    # request_elicitation is called once per surfaced step (original + retry).
-    request, elicit_calls = _elicitation_returner(
-        ElicitationResult(action="accept", content={"0": "Second"}),
-        ElicitationResult(action="accept", content={"0": "Second"}),
-    )
-    deliver = _DeliverRecorder(
-        errors=[AntigravityRpcError("input not registered for step 3"), None]
-    )
-    # First get_steps (before first delivery) still shows the stale step;
-    # after the 500, get_steps shows the NEW higher-index WAITING step.
-    get_steps = _steps_returner([stale], [retry], [retry])
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=get_steps,
-        request_elicitation=request,
-        deliver=deliver,
-    )
-
-    assert len(deliver.calls) == 2
-    assert deliver.calls[0]["step_index"] == 3
-    assert deliver.calls[1]["step_index"] == 4
-    # A fresh elicitation was surfaced for the retry step (new deterministic id).
-    assert len(elicit_calls) == 2
-    assert elicit_calls[0][0] == agy_elicitation_id(_CASCADE, _TRAJ, 3)
-    assert elicit_calls[1][0] == agy_elicitation_id(_CASCADE, _TRAJ, 4)
-
-
-@pytest.mark.asyncio
-async def test_input_not_registered_match_is_case_insensitive() -> None:
-    """A mixed-case 'Input Not Registered' is the retryable race, not a fatal error.
-
-    Regression for Fix G: the race discriminator is matched case-INSENSITIVELY
-    against agy's raw 500 body. A capitalized variant ('Input Not Registered for
-    step 3') must still be treated as the timed-out-step race (re-read for a NEW
-    higher-index WAITING step and re-deliver), NOT misclassified as fatal — which
-    would silently drop the human's verdict.
-    """
-    pending = _pending_question(step_index=3)
-    stale = _question_step(step_index=3)
-    retry = _question_step(step_index=4)
-    request, _ = _elicitation_returner(
-        ElicitationResult(action="accept", content={"0": "Second"}),
-        ElicitationResult(action="accept", content={"0": "Second"}),
-    )
-    # Mixed-case message (note the capitalization) — must still match the race.
-    deliver = _DeliverRecorder(
-        errors=[AntigravityRpcError("Input Not Registered for step 3"), None]
-    )
-    get_steps = _steps_returner([stale], [retry], [retry])
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=get_steps,
-        request_elicitation=request,
-        deliver=deliver,
-    )
-
-    # Treated as the retryable race: a second delivery was attempted at N+1.
-    assert len(deliver.calls) == 2
-    assert deliver.calls[1]["step_index"] == 4
-
-
-# ---------------------------------------------------------------------------
-# (c) permission accept
+# (b) permission accept
 # ---------------------------------------------------------------------------
 
 
@@ -447,61 +314,6 @@ async def test_permission_reject_delivers_allow_false() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persist", [None, "session", "always"])
-@pytest.mark.parametrize("changed", ["command", "pattern", "no_persist"])
-async def test_changed_permission_requires_fresh_consent(
-    persist: str | None, changed: str
-) -> None:
-    """An old approval must never authorize a changed prompt, even once."""
-    pending = _pending_permission(step_index=2, persist_pattern="ls")
-    fallback = _permission_step(
-        step_index=3,
-        persist_pattern=None
-        if changed == "no_persist"
-        else "rm"
-        if changed == "pattern"
-        else "ls",
-    )
-    if changed == "command":
-        fallback["requestedInteraction"]["permission"]["resource"]["target"] = "ls /private"
-    result = ElicitationResult.model_validate(
-        {"action": "accept", **({"_meta": {"persist": persist}} if persist else {})}
-    )
-    deliver = _DeliverRecorder()
-    elicit_calls: list[str] = []
-
-    async def request(eid: str, params: ElicitationRequestParams) -> ElicitationResult:
-        elicit_calls.append(eid)
-        # Nothing may consume the old approval before the new answer.
-        assert deliver.calls == []
-        if len(elicit_calls) == 1:
-            return result
-        assert params.model_extra is not None
-        assert (
-            params.model_extra["command"]
-            == fallback["requestedInteraction"]["permission"]["resource"]["target"]
-        )
-        return ElicitationResult(action="decline")
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([fallback]),
-        request_elicitation=request,
-        deliver=deliver,
-    )
-
-    assert elicit_calls == [
-        agy_elicitation_id(_CASCADE, _TRAJ, 2),
-        agy_elicitation_id(_CASCADE, _TRAJ, 3),
-    ]
-    assert len(deliver.calls) == 1
-    assert deliver.calls[0]["step_index"] == 3
-    assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
-
-
-@pytest.mark.asyncio
 async def test_changed_prompt_reusing_step_ids_does_not_deliver() -> None:
     """A changed prompt cannot inherit the verdict cached under the same ids."""
     pending = _pending_permission(step_index=2, persist_pattern="ls")
@@ -522,69 +334,9 @@ async def test_changed_prompt_reusing_step_ids_does_not_deliver() -> None:
     assert deliver.calls == []
 
 
-@pytest.mark.asyncio
-async def test_fallback_gate_with_matching_pattern_still_persists() -> None:
-    """agy's own same-gate timeout-retry still honors the persist choice.
-
-    The surfaced gate timed out and agy re-asked the SAME command with the SAME
-    persist pattern at a new index, so a persist accept must still carry the rule
-    rather than being needlessly downgraded.
-    """
-    pending = _pending_permission(step_index=2, persist_pattern="ls")
-    fallback = _permission_step(step_index=3, persist_pattern="ls")
-    result = ElicitationResult.model_validate(
-        {"action": "accept", "_meta": {"persist": "session"}}
-    )
-    request, _ = _elicitation_returner(result)
-    deliver = _DeliverRecorder()
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([fallback]),
-        request_elicitation=request,
-        deliver=deliver,
-    )
-
-    assert [(call["step_index"], call["payload"]) for call in deliver.calls] == [
-        (
-            3,
-            {
-                "permission": {
-                    "allow": True,
-                    "scope": "PERMISSION_SCOPE_CONVERSATION",
-                    "persistGrants": {"allow": ["command(ls)"]},
-                }
-            },
-        )
-    ]
-
-
 # ---------------------------------------------------------------------------
-# (d) staleness before first delivery
+# (c) only the answered step
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_freshest_waiting_overrides_stale_captured_index() -> None:
-    """Captured index N but freshest WAITING is N+1 → delivery targets N+1."""
-    pending = _pending_question(step_index=5)  # captured at detection time
-    fresher = _question_step(step_index=6)  # agy retried before the human answered
-    request, _ = _elicitation_returner(ElicitationResult(action="accept", content={"0": "First"}))
-    deliver = _DeliverRecorder()
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_steps_returner([fresher]),
-        request_elicitation=request,
-        deliver=deliver,
-    )
-
-    assert len(deliver.calls) == 1
-    assert deliver.calls[0]["step_index"] == 6  # NOT the stale 5
 
 
 @pytest.mark.asyncio
@@ -592,12 +344,8 @@ async def test_delivery_pins_to_captured_step_over_distinct_higher_gate() -> Non
     """Captured step STILL WAITING + a DISTINCT higher-index same-kind WAITING gate
     in the snapshot → deliver to the CAPTURED step, never the higher one.
 
-    Guards the mis-delivery the #1472 review flagged: ``_freshest_waiting`` alone
-    picks the highest index, so verdict-A could land on gate-B if agy ever exposes
-    two same-kind gates at once. The pin (``_waiting_step_at``) keeps the verdict on
-    the gate it was surfaced for. The complementary timeout-retry case — captured
-    gone, deliver to the fresher index — is covered by
-    ``test_freshest_waiting_overrides_stale_captured_index``.
+    Guards the mis-delivery the #1472 review flagged: verdict-A must not land on gate-B
+    if agy ever exposes two same-kind gates at once.
     """
     pending = _pending_question(step_index=5)  # the gate we surfaced
     captured = _question_step(step_index=5)  # still WAITING at verdict time
@@ -619,7 +367,7 @@ async def test_delivery_pins_to_captured_step_over_distinct_higher_gate() -> Non
 
 
 # ---------------------------------------------------------------------------
-# (e) elicitation returns None (timeout / cancel)
+# (d) elicitation returns None (timeout / cancel)
 # ---------------------------------------------------------------------------
 
 
@@ -644,7 +392,7 @@ async def test_elicitation_none_does_not_deliver() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Bounded retry + non-retryable error guards
+# Nothing to deliver to + errors that are not a refusal
 # ---------------------------------------------------------------------------
 
 
@@ -668,41 +416,6 @@ async def test_no_fresh_waiting_step_skips_delivery() -> None:
     assert deliver.calls == []
 
 
-# ---------------------------------------------------------------------------
-# _freshest_waiting: strict same-kind selection (Fix E)
-# ---------------------------------------------------------------------------
-
-
-def test_freshest_waiting_returns_none_for_only_different_kind() -> None:
-    """A snapshot with ONLY a different-kind WAITING step yields ``None``.
-
-    Regression for Fix E: the cross-kind ``any_kind`` fallback was dropped. agy
-    keys delivery on ``trajectoryId``+``stepIndex`` with no kind check, so
-    pairing an ask_question payload with a WAITING permission step would
-    mis-deliver. With no same-kind WAITING step present, the function must return
-    ``None`` (the caller then stops cleanly) rather than the other kind.
-    """
-    steps = [_permission_step(step_index=5)]
-    assert _freshest_waiting(steps, kind="ask_question") is None
-
-
-def test_freshest_waiting_returns_highest_same_kind() -> None:
-    """Among same-kind WAITING steps the highest ``step_index`` is returned.
-
-    Confirms the strict-same-kind change did not regress the freshest-wins
-    selection, and that a higher-index DIFFERENT-kind step does not shadow it.
-    """
-    steps = [
-        _question_step(step_index=2),
-        _permission_step(step_index=9),  # higher index, wrong kind → ignored
-        _question_step(step_index=4),
-    ]
-    fresh = _freshest_waiting(steps, kind="ask_question")
-    assert fresh is not None
-    assert fresh["kind"] == "ask_question"
-    assert fresh["step_index"] == 4
-
-
 @pytest.mark.asyncio
 async def test_other_rpc_error_does_not_loop() -> None:
     """A non-'input not registered' RPC error stops the loop after one attempt."""
@@ -723,48 +436,23 @@ async def test_other_rpc_error_does_not_loop() -> None:
     assert len(deliver.calls) == 1  # tried once, did not retry on an unrelated error
 
 
-@pytest.mark.asyncio
-async def test_retry_storm_is_bounded_by_max_retries() -> None:
-    """Every delivery 500s with a fresh retry step → loop stops at max_retries."""
-    pending = _pending_question(step_index=0)
-
-    # get_steps always returns a fresh higher-index WAITING step; deliver always
-    # raises 'input not registered'. Without a bound this would spin forever.
-    counter = {"n": 0}
-
-    async def _get_steps() -> list[dict[str, Any]]:
-        counter["n"] += 1
-        return [_question_step(step_index=counter["n"])]
-
-    request, _ = _elicitation_returner(ElicitationResult(action="accept", content={"0": "Second"}))
-    deliver = _DeliverRecorder(
-        errors=[AntigravityRpcError("input not registered for step N")] * 50
-    )
-
-    await bridge_interaction(
-        _CASCADE,
-        pending,
-        port=52548,
-        get_steps=_get_steps,
-        request_elicitation=request,
-        deliver=deliver,
-        max_retries=3,
-    )
-
-    # Exactly max_retries delivery attempts, then it gives up.
-    assert len(deliver.calls) == 3
-
-
 # ---------------------------------------------------------------------------
 # Deterministic id
 # ---------------------------------------------------------------------------
 
 
-def test_elicitation_id_is_deterministic_and_index_sensitive() -> None:
-    """Same ids → same elicitation id; a different step_index → a different id."""
-    a = agy_elicitation_id(_CASCADE, _TRAJ, 3)
-    b = agy_elicitation_id(_CASCADE, _TRAJ, 3)
-    c = agy_elicitation_id(_CASCADE, _TRAJ, 4)
-    assert a == b
-    assert a != c
-    assert a.startswith("elicit_agy_")
+def test_elicitation_id_names_the_step_its_request_and_its_repeat() -> None:
+    """The server replays the verdict it has for an id, so nothing else may share one."""
+    pending = _pending_permission(step_index=3)
+    others = [
+        _pending_permission(step_index=4),
+        _pending_permission(step_index=3, persist_pattern="ls"),
+        _pending_question(step_index=3),
+        PendingInteraction(**{**pending, "attempt": 1}),
+        PendingInteraction(**{**pending, "attempt": 2}),
+    ]
+    eid = agy_elicitation_id(_CASCADE, pending)
+    assert eid.startswith("elicit_agy_")
+    assert eid == agy_elicitation_id(_CASCADE, _pending_permission(step_index=3))
+    assert eid == agy_elicitation_id(_CASCADE, PendingInteraction(**{**pending, "attempt": 0}))
+    assert len({eid, *(agy_elicitation_id(_CASCADE, other) for other in others)}) == 6

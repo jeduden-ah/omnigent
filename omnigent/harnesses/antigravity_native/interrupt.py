@@ -32,13 +32,12 @@ from omnigent.harnesses.antigravity_native.reader import (
     _running_root_cascade_id,
     _running_sub_agent_ids,
     _typed_root_cascade,
+    pane_agy_pid,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
-    _agy_pid_in_pane_subtree,
     _answering_rpc_ports,
     _flag_value,
     _list_agy_pids,
-    _pane_pid,
     _pid_rpc_ports,
     cancel_cascade_invocation,
     get_all_cascade_trajectories,
@@ -97,9 +96,7 @@ def _pane_agy_rpc_port(bridge_dir: Path, *, deadline: float) -> int | None:
     :func:`resolve_language_server_port` asks every agy on the host, which can take most
     of a stop's time; it stays the fallback for a port not attributable to the pane.
     """
-    pane = read_tmux_info(bridge_dir)
-    pane_pid = _pane_pid(Path(pane["socket_path"]), pane["tmux_target"]) if pane else None
-    agy_pid = _agy_pid_in_pane_subtree(pane_pid) if pane_pid else None
+    agy_pid = pane_agy_pid(bridge_dir)
     if agy_pid is None:
         return None
     ports = _pid_rpc_ports(agy_pid)

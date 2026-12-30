@@ -3677,8 +3677,12 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
     # The shared ``run_reader_with_bridge`` helper's ``_get_steps`` closure binds
     # ``get_trajectory_steps`` from the reader module's top-level import, so patch
     # it there (matching how the reader's own poll-loop tests patch it).
-    monkeypatch.setattr(reader_mod, "get_trajectory_steps", lambda _port, _cid: [waiting_step])
     delivered: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        reader_mod,
+        "get_trajectory_steps",
+        lambda _port, _cid: [] if delivered else [waiting_step],
+    )
 
     def _fake_deliver(
         port: int, cascade_id: str, *, trajectory_id: str, step_index: int, payload: Any
@@ -3749,9 +3753,7 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
         assert len(hook_posts) == 1
         path, body = hook_posts[0]
         assert path == f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
-        assert body["elicitation_id"] == agy_elicitation_id(
-            resume_id, pending["trajectory_id"], pending["step_index"]
-        )
+        assert body["elicitation_id"] == agy_elicitation_id(resume_id, pending)
         assert isinstance(body["params"], dict)
 
         # 2) On the ACCEPT verdict it delivered the answer to agy via the bridge.

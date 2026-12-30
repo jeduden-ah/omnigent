@@ -155,9 +155,10 @@ class _Web:
         self.notice_replies: list[int | Exception] = []  # the server's first answers to a notice
         self.notice_ids: list[object] = []
         self.agy_version: str | None = "1.6.1"
+        self.cards_answered = 1  # the person leaves the cards after these alone
 
     async def answer(self, request: _Request, result: dict[str, Any]) -> None:
-        """Answer the card for *request* the way the web does, and no later card."""
+        """Answer the card for *request*, and those after it, the way the web does."""
 
         def _server(sent: httpx.Request) -> httpx.Response:
             event = json.loads(sent.content)
@@ -190,7 +191,9 @@ class _Web:
             assert elicitation_id not in [eid for eid, _ in self.cards], "replays the old answer"
             assert len(self.cards) < 10, "the same cards come again and again"
             self.cards.append((elicitation_id, params.model_extra or {}))
-            return ElicitationResult.model_validate(result) if len(self.cards) == 1 else None
+            if len(self.cards) > self.cards_answered:
+                return None
+            return ElicitationResult.model_validate(result)
 
         async def _no_sleep(_seconds: float) -> None:
             pass
@@ -459,11 +462,16 @@ async def test_a_retry_step_that_shows_after_the_refusal_gets_its_own_card(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answered", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize(
+    "other",
+    [_command(3, "make clean"), _command(3, "make test", "make test")],
+    ids=["command", "only-the-rule"],
+)
 async def test_a_new_request_in_the_same_step_is_asked_on_its_own(
-    agy: _Agy, web: _Web, answered: bool
+    agy: _Agy, web: _Web, other: _Request, answered: bool
 ) -> None:
     """The step's number stays, so only its text tells that the answer was for something else."""
-    request, other = _command(3, "make test"), _command(3, "make clean")
+    request = _command(3, "make test")
     agy.waiting = [request] if answered else [other]
     agy.asks_next = other if answered else None
 
@@ -474,7 +482,9 @@ async def test_a_new_request_in_the_same_step_is_asked_on_its_own(
     [error] = web.errors
     assert ("may not have reached" if answered else "did not reach") in error["message"]
     assert "different request" in error["message"]
-    assert web.asked() == [(3, "make test"), (3, "make clean")]
+    asked = other.spec["permission"]
+    assert web.asked() == [(3, "make test"), (3, asked["resource"]["target"])]
+    assert web.cards[1][1]["always_allow_pattern"] == asked["suggestedPersistPattern"]
 
 
 @pytest.mark.asyncio
@@ -484,7 +494,7 @@ async def test_a_refused_answer_is_sent_again_while_agy_waits(
 ) -> None:
     request = _command(3, "make test")
     agy.waiting = [request]
-    agy.failures = [AntigravityRpcError("input not registered for step 3")] * refusals
+    agy.failures = [AntigravityRpcError("Input Not Registered for step 3")] * refusals
 
     await web.answer(request, _ANSWERS["session"])
 
@@ -599,3 +609,34 @@ async def test_a_rule_that_allows_more_than_its_text_is_not_offered(
     assert card.get("always_allow_pattern") == (pattern if offered else None)
     answer = _expected(name, pattern) if offered else {"allow": True}
     assert agy.took == [(3, {"permission": answer})]
+
+
+@pytest.mark.asyncio
+async def test_every_failed_answer_to_a_step_gets_its_own_notice_and_card(
+    agy: _Agy, web: _Web
+) -> None:
+    """A reused id would replay the old answer, and the server would drop the second notice."""
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    web.cards_answered = 3
+
+    await web.answer(request, _ANSWERS["approve"])
+
+    assert len({eid for eid, _ in web.cards}) == 4
+    assert len(web.errors) == 3
+    assert len(set(web.notice_ids)) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_reader_does_not_reuse_the_id_of_another_request(
+    agy: _Agy, web: _Web
+) -> None:
+    """The server replays the answer it has for an id, which was for the step's older request."""
+    for command in ("make test", "make clean"):
+        request = _command(3, command)
+        agy.waiting = [request]
+        await web.answer(request, _ANSWERS["approve"])
+        web.cards_answered += 1
+
+    assert len({eid for eid, _ in web.cards}) == 2

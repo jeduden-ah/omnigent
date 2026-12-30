@@ -237,8 +237,11 @@ def _namespace_pid(pid: int) -> int:
     return pid
 
 
-def _logged_rpc_ports(pid: int) -> list[int]:
-    """Read the RPC bind announcements from this process's private launch log."""
+_LOG_PREFIX = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
+
+
+def _launch_log_matches(pid: int, pattern: str) -> list[str]:
+    """The first group of each server line in this process's private launch log."""
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
@@ -257,25 +260,29 @@ def _logged_rpc_ports(pid: int) -> list[int]:
             if not stat.S_ISREG(info.st_mode) or info.st_mtime < process.create_time():
                 return []
             lines = log.read(4096).splitlines()
-        prefix = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
-        if not lines or not re.fullmatch(
-            prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
-        ):
+        started = rf"Starting language server process with pid {_namespace_pid(pid)}"
+        if not lines or not re.fullmatch(_LOG_PREFIX + started, lines[0]):
             return []
-        ports = []
-        for line in lines[1:]:
-            match = re.fullmatch(
-                prefix
-                + r"Language server listening on random port at (\d+) for (?:HTTPS \(gRPC\)|HTTP)",
-                line,
-            )
-            if match and 0 < int(match[1]) < 65536:
-                ports.append(int(match[1]))
+        found = [re.fullmatch(_LOG_PREFIX + pattern, line) for line in lines[1:]]
         if process.is_running():
-            return sorted(ports)
+            return [match[1] for match in found if match]
     except (OSError, psutil.Error):
         pass
     return []
+
+
+def _logged_rpc_ports(pid: int) -> list[int]:
+    """Read the RPC bind announcements from this process's private launch log."""
+    ports = _launch_log_matches(
+        pid, r"Language server listening on random port at (\d+) for (?:HTTPS \(gRPC\)|HTTP)"
+    )
+    return sorted(int(port) for port in ports if 0 < int(port) < 65536)
+
+
+def _logged_agy_version(pid: int) -> str | None:
+    """The version of the running agy, which an update of the installed one leaves as it is."""
+    versions = _launch_log_matches(pid, r"Language server version: (\d+(?:\.\d+)+)")
+    return versions[0] if versions else None
 
 
 def _pid_rpc_ports(pid: int) -> list[int]:

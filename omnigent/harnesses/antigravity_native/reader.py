@@ -90,8 +90,11 @@ from omnigent.harnesses.antigravity_native.bridge import (
 from omnigent.harnesses.antigravity_native.rpc import (
     AntigravityRpcError,
     ColdStartPortLog,
+    _agy_pid_in_pane_subtree,
     _candidate_agy_rpc_ports,
     _conversation_matches,
+    _logged_agy_version,
+    _pane_pid,
     get_all_cascade_trajectories,
     get_available_models,
     get_trajectory_steps,
@@ -193,6 +196,9 @@ _INTERACTION_RESCAN_POLL_BACKOFF_S = 0.2
 # :func:`post_session_event_with_retry`).
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
+# How long a notice about a lost answer is posted; without the server no card can show either.
+_NOTICE_ATTEMPTS = 20
+_NOTICE_RETRY_DELAY_S = 2.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 # Session-status edge values (mirror the transcript forwarder's vocabulary).
@@ -281,8 +287,8 @@ _EXTERNAL_ELICITATION_RESOLVED = "external_elicitation_resolved"
 # ``cascade_id`` + connect-RPC ``port`` the reader discovered and is using, so the
 # Task 8 interaction bridge it drives targets agy's live conversation WITHOUT
 # re-discovering them (re-discovery could bind a recycled/foreign port). Args:
-# ``(cascade_id, port, pending)``.
-OnPendingInteraction = Callable[[str, int, PendingInteraction], Awaitable[None]]
+# ``(cascade_id, port, pending)``. Returns whether the step must be asked again.
+OnPendingInteraction = Callable[[str, int, PendingInteraction], Awaitable[bool | None]]
 StopPredicate = Callable[[], bool]
 
 # Elicitation hook long-poll budget (shared by the runner + CLI reader wiring).
@@ -870,8 +876,37 @@ def _status_event(
     )
 
 
-def _undelivered_event(message: str) -> OutboundEvent:
-    """Build the chat's error for an answer that did not reach agy."""
+def pane_agy_pid(bridge_dir: Path) -> int | None:
+    """Return the pid of the agy in this session's own pane, or ``None``."""
+    pane = read_tmux_info(bridge_dir)
+    pane_pid = _pane_pid(Path(pane["socket_path"]), pane["tmux_target"]) if pane else None
+    return _agy_pid_in_pane_subtree(pane_pid) if pane_pid else None
+
+
+def pane_agy_version(bridge_dir: Path) -> str | None:
+    """Return the version of the agy that runs in this session's pane, or ``None``."""
+    agy_pid = pane_agy_pid(bridge_dir)
+    return _logged_agy_version(agy_pid) if agy_pid else None
+
+
+# The first agy on which a rule sent over RPC is known to act like agy's own menu rows.
+_REMEMBERS_RULES_SINCE = (1, 5, 25)
+
+
+def _remembers_rules(bridge_dir: Path) -> bool:
+    """Whether the agy in the pane is known to remember a rule sent over RPC."""
+    try:
+        version = pane_agy_version(bridge_dir)
+    except Exception as exc:
+        _logger.warning("version of the running agy unknown: %r", exc)
+        return False
+    return version is not None and (
+        tuple(int(part) for part in version.split(".")) >= _REMEMBERS_RULES_SINCE
+    )
+
+
+def _undelivered_event(elicitation_id: str, message: str) -> OutboundEvent:
+    """Build the chat's error for the answer to *elicitation_id* that did not reach agy."""
     return OutboundEvent(
         event_type="external_conversation_item",
         data={
@@ -882,6 +917,8 @@ def _undelivered_event(message: str) -> OutboundEvent:
                 "title": "Problem delivering your answer to agy",
                 "message": message,
             },
+            # The server keeps one item per id, so the notice can be posted until it has it.
+            "source_id": f"agy-answer:{elicitation_id}",
         },
         step_index=0,
     )
@@ -1757,6 +1794,7 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
+    :param asked_again: How often a step was asked again after an answer that did not arrive.
     :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
     :param active_turn_input_at: Its USER_INPUT step's ``createdAt`` for completion correlation.
     :param turn_completion_recorder: Callback that records a cleanly completed root turn.
@@ -1766,6 +1804,7 @@ class _ReaderState:
 
     seen: set[_StepKey]
     interacted: set[_StepKey]
+    asked_again: dict[_StepKey, int] = field(default_factory=dict)
     prefixes: dict[int, str] = field(default_factory=dict)
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
@@ -3005,12 +3044,10 @@ def _maybe_handle_interaction(
     freeze the whole stream/poll loop for that duration (no deltas, no tool-output,
     no status edges, and the idle HTTP stream could be severed).
 
-    SINGLE-IN-FLIGHT GUARD: at most one interaction task runs at a time. agy
-    re-issues a timed-out WAITING step at a HIGHER ``step_index``; the in-flight
-    ``bridge_interaction`` already owns those retries via its own freshest-WAITING
-    re-read, so spawning a second task for a retry step would surface a duplicate
-    elicitation and a competing delivery. Subsequent WAITING steps are skipped
-    while a task is active; its done-callback then clears the slot AND re-scans the
+    SINGLE-IN-FLIGHT GUARD: at most one interaction task runs at a time, so the chat
+    asks one thing at a time. Subsequent WAITING steps, also the one agy re-issues at a
+    HIGHER ``step_index`` after a timeout, are skipped while a task is active; its
+    done-callback then clears the slot AND re-scans the
     freshest steps (:func:`_resurface_pending_interaction`) so a genuinely-NEW gate
     deferred during that window — e.g. the next segment of a chained ``a && b``
     command, each gated separately — is surfaced even when no further stream frame
@@ -3035,10 +3072,10 @@ def _maybe_handle_interaction(
         return
     active = state.interaction_task
     if active is not None and not active.done():
-        # An interaction is already being handled off-loop; its bridge owns agy's
-        # WAITING-timeout retries, so don't double-fire on the retry step.
+        # An interaction is already being handled off-loop; the re-scan after it finds this.
         return
     state.interacted.add(key)
+    pending["attempt"] = state.asked_again.get(key, 0)
     # Record the deterministic elicitation id this WAITING step surfaces, so that
     # if the step later leaves WAITING out-of-band (answered in the agy TUI, or
     # agy timed it out) :func:`_maybe_withdraw_interaction` can WITHDRAW the parked
@@ -3047,12 +3084,13 @@ def _maybe_handle_interaction(
     # lightweight CLI process without eagerly pulling the server-route stack.
     from omnigent.harnesses.antigravity_native.interactions import agy_elicitation_id
 
-    state.surfaced_elicitations[key] = agy_elicitation_id(
-        cascade_id, pending["trajectory_id"], pending["step_index"]
-    )
+    state.surfaced_elicitations[key] = agy_elicitation_id(cascade_id, pending)
 
     async def _run_bridge() -> None:
-        await on_pending_interaction(cascade_id, state.port, pending)
+        if await on_pending_interaction(cascade_id, state.port, pending):
+            # The re-scan below shows the step again if it still waits.
+            state.asked_again[key] = pending["attempt"] + 1
+            state.interacted.discard(key)
 
     def _clear_rescan(done: asyncio.Task[None]) -> None:
         state.interaction_rescans.discard(done)
@@ -3456,7 +3494,7 @@ async def _post_agy_elicitation_request(
     Mirrors :func:`omnigent.harnesses.codex_native.forwarder._post_codex_elicitation_request`:
     the hook is a long-poll request/reply that blocks on a human, so a single
     failed POST must not abandon the prompt. The elicitation id is deterministic
-    per ``(cascade_id, trajectory_id, step_index)`` (built by
+    per step and request (built by
     :func:`omnigent.harnesses.antigravity_native.interactions.agy_elicitation_id`), so a
     re-POST of the same body re-parks the SAME elicitation server-side (keeping
     the approval card alive) and can collect a verdict that landed between
@@ -3959,7 +3997,7 @@ async def run_reader_with_bridge(
         timeout=httpx.Timeout(_READER_CLIENT_TIMEOUT_SECONDS),
     ) as client:
 
-        async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> None:
+        async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> bool:
             """Drive the interaction bridge for one WAITING interaction."""
 
             async def _request_elicitation(
@@ -3972,16 +4010,24 @@ async def run_reader_with_bridge(
             async def _get_steps() -> list[dict[str, object]]:
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
-            async def _report_undelivered(message: str) -> None:
-                await _post_event(client, current["session_id"], _undelivered_event(message))
+            async def _report_undelivered(eid: str, message: str) -> None:
+                for attempt in range(_NOTICE_ATTEMPTS):
+                    if attempt:
+                        await _sleep(_NOTICE_RETRY_DELAY_S)
+                    # A fresh event, since the session can rotate meanwhile.
+                    event = _undelivered_event(eid, message)
+                    if await _post_event(client, current["session_id"], event):
+                        return
+                _logger.error("no notice in the chat about the lost answer to %s", eid)
 
-            await bridge_interaction(
+            return await bridge_interaction(
                 cascade_id,
                 pending,
                 port=port,
                 get_steps=_get_steps,
                 request_elicitation=_request_elicitation,
                 report_undelivered=_report_undelivered,
+                remembers_rules=await asyncio.to_thread(_remembers_rules, bridge_dir),
             )
 
         # Cascades a prior rotation attempt failed to bind — the detector skips them

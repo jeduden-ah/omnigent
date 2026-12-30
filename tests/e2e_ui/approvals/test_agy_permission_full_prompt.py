@@ -55,11 +55,7 @@ def _park_agy_permission_elicitation(
     """Park a recorded permission prompt on the production long-poll hook."""
     pending = _load_pending_permission()
     params = to_elicitation_params(dict(pending))
-    elicitation_id = agy_elicitation_id(
-        f"cascade-e2e-{uuid.uuid4().hex[:8]}",
-        pending["trajectory_id"],
-        pending["step_index"],
-    )
+    elicitation_id = agy_elicitation_id(f"cascade-e2e-{uuid.uuid4().hex[:8]}", pending)
     body = {"elicitation_id": elicitation_id, "params": params.model_dump()}
     result_holder["elicitation_id"] = elicitation_id
 

@@ -51,7 +51,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import unquote, urlparse
 
 _logger = logging.getLogger(__name__)
@@ -165,12 +165,14 @@ class PendingInteraction(TypedDict):
     :param step_index: Step index from ``sourceTrajectoryStepInfo`` (0 when absent).
     :param spec: The raw ``requestedInteraction.askQuestion`` or
         ``requestedInteraction.permission`` block.
+    :param attempt: How often the step was asked again after an answer that did not arrive.
     """
 
     kind: Literal["ask_question", "permission"]
     trajectory_id: str
     step_index: int
     spec: dict[str, object]
+    attempt: NotRequired[int]
 
 
 def _trajectory_id(step: dict[str, object]) -> str | None:

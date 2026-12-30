@@ -260,6 +260,44 @@ async def test_an_answer_to_the_waiting_request_arrives_once(
     assert web.errors == []
 
 
+_LONG = "make test ARGS='--only the-slow-ones --twice --verbose'"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", range(1, 9))
+@pytest.mark.parametrize("digit_answers", [True, False], ids=["agy-1.6", "digit-needs-enter"])
+@pytest.mark.parametrize(
+    ("request_", "result"),
+    [pytest.param(_command(3, _LONG), _ANSWERS[name], id=name) for name in _ANSWERS]
+    + [
+        pytest.param(
+            _question(3, f"May I run {_LONG}?"),
+            {**_ACCEPT, "content": {"0": "Red"}},
+            id="question",
+        )
+    ],
+)
+async def test_a_menu_cut_by_a_narrower_pane_is_read_again(
+    agy: _Agy,
+    web: _Web,
+    request_: _Request,
+    result: dict[str, Any],
+    digit_answers: bool,
+    read: int,
+) -> None:
+    """Its text and its rows end at the new edge for a moment, then agy redraws them."""
+    agy.waiting = [request_]
+    agy.digit_answers = digit_answers
+    agy.gap_from_read = read
+    agy.frame = resize._cut_then_footer_only
+
+    await web.answer(result)
+
+    assert agy.waiting == []
+    assert len(agy.pressed) == (1 if digit_answers else 2)
+    assert web.errors == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reads", [0, 1, 2, 3])
 @pytest.mark.parametrize(("first", "second", "result"), _CASES)

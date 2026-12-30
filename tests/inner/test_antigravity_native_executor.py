@@ -3558,6 +3558,69 @@ def test_stop_right_after_a_quick_turn_succeeds_at_once(
         assert parent_stays_idle, "the runner would wake the idle parent"
 
 
+def test_a_stop_wakes_the_wait_for_a_turn_that_just_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between its reads of agy, a second apart, the wait would learn that only later."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+
+    def _inject(*_args: object, **_kwargs: object) -> None:
+        agy.summary = _summary("RUNNING", datetime.now(UTC).isoformat())
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    monkeypatch.setattr(
+        executor_mod,
+        "get_trajectory_steps",
+        lambda _port, _cascade_id: [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE")],
+    )
+    executor = _executor(tmp_path)
+
+    def _turn_is_seen() -> bool:
+        turn = executor._turn_interrupt
+        return turn is not None and turn.running_cascade_id is not None
+
+    async def _drive() -> tuple[InterruptOutcome, float]:
+        turn = asyncio.create_task(_run(executor, "quick question"))
+        await poll_until_async(_turn_is_seen, timeout_s=5)
+        agy.summary = agy.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
+        began = time.monotonic()
+        outcome = await executor.interrupt_session_outcome("main")
+        took = time.monotonic() - began
+        await asyncio.wait_for(turn, timeout=5)
+        return outcome, took
+
+    outcome, took = asyncio.run(_drive())
+    assert outcome is InterruptOutcome.ALREADY_FINISHED
+    assert took < 0.6
+
+
+@pytest.mark.parametrize("why", [None, "other-root-runs", "not-ours"])
+def test_only_an_idle_agy_of_this_session_is_done_with_the_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str | None
+) -> None:
+    """The message was recorded, but its turn may be in the other conversation."""
+    from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
+
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    typed_at = datetime.now(UTC)
+    agy.summary = _summary("IDLE", datetime.now(UTC).isoformat())
+    if why == "other-root-runs":
+        agy.other_root = _summary("RUNNING", (typed_at + timedelta(hours=1)).isoformat())
+
+    stopped = stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 0.5,
+        wait_for_running=True,
+        message_typed_at=typed_at,
+        should_cancel=lambda: why != "not-ours",
+    )
+
+    assert (stopped is not None) is (why is None)
+    assert agy.cancels == []
+
+
 @pytest.mark.parametrize("starts_after_s", [0.0, 0.3, 1.0])
 def test_stop_ends_a_message_that_agy_records_only_after_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, starts_after_s: float

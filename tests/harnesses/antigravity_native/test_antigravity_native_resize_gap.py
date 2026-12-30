@@ -518,7 +518,7 @@ def test_the_first_message_does_not_wait_for_a_terminal_that_started_a_while_ago
 ) -> None:
     """The resizes are counted from the start of the terminal, while agy itself starts."""
     bridge.count_resizes_from_launch(Path("/tmp/tmux.sock"), "main")
-    agy.clock.sleep(2.5)
+    agy.clock.now += 2.5
     began = agy.clock.now
 
     assert bridge._capture_pane("/tmp/tmux.sock", "main") is not None

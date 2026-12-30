@@ -513,6 +513,35 @@ def test_without_a_recent_resize_nothing_gets_slower(
     assert first_reads >= steady_reads
 
 
+def test_the_first_message_does_not_wait_for_a_terminal_that_started_a_while_ago(
+    agy: _ResizedAgy, tmp_path: Path
+) -> None:
+    """The resizes are counted from the start of the terminal, while agy itself starts."""
+    bridge.write_tmux_target(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    agy.clock.sleep(2.5)
+    began = agy.clock.now
+
+    assert bridge._capture_pane("/tmp/tmux.sock", "main") is not None
+
+    assert agy.reads == 1
+    assert agy.clock.now - began < 0.1
+
+
+def test_a_terminal_without_tmux_is_still_announced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The first read starts the count then, as for a terminal of an older Omnigent."""
+
+    def _fail(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    monkeypatch.setattr("subprocess.run", _fail)
+
+    bridge.write_tmux_target(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+
+    assert bridge.read_tmux_info(tmp_path) is not None
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
 def test_a_real_tmux_tells_a_recent_resize(tmp_path: Path) -> None:
     """The count sees a resize that goes back to the old size, and leaves the user's hook."""

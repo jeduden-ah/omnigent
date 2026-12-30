@@ -550,8 +550,7 @@ def test_a_real_tmux_tells_a_recent_resize(tmp_path: Path) -> None:
         while "hello" not in _tmux("capture-pane", "-p", "-t", "main"):
             time.sleep(0.01)
         assert _seconds_to_read() >= 0.6, "the first read starts the count"
-        # custom-lint: disable=sleep-then-assert -- the resize has to become two seconds old
-        time.sleep(2.0)
+        time.sleep(2.0)  # custom-lint: disable=sleep-then-assert -- the resize must get old
         assert _seconds_to_read() < 0.5
         for width in ("70", "80"):
             _tmux("resize-window", "-t", "main", "-x", width, "-y", "20")

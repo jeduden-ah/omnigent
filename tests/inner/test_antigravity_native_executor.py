@@ -3898,10 +3898,54 @@ def test_stop_does_not_take_an_input_recorded_late_for_the_message_after_it(
         _deliver_and_stop(_executor(tmp_path), monkeypatch, [("the message", _nothing, _nothing)])
     )
 
-    if not ends:
-        assert agy.cancels == []
-    time.sleep(1.0)  # custom-lint: disable=sleep-then-assert -- the message must stay ended
-    assert outcome is InterruptOutcome.FAILED or not agy.is_running()
+    assert agy.cancels == ([_CONVERSATION_ID] if ends else [])
+    assert outcome is (InterruptOutcome.INTERRUPTED if ends else InterruptOutcome.FAILED)
+    assert agy.is_running() is not ends
+
+
+def test_stop_does_not_take_the_quick_end_of_another_input_for_the_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+
+    def _quick_turn() -> None:
+        agy.summary = _summary("IDLE", _now())
+        agy.inputs[agy.summary["lastUserInputTime"]] = "typed just before"
+        agy.starts_at = time.monotonic() + 0.6
+
+    _Pressed(monkeypatch, lambda: threading.Timer(0.7, _quick_turn).start())
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(_executor(tmp_path), monkeypatch, [("the message", _nothing, _nothing)])
+    )
+
+    assert agy.cancels == [_CONVERSATION_ID]
+    assert outcome is InterruptOutcome.INTERRUPTED
+
+
+def test_stop_spares_what_was_typed_right_after_a_message_recorded_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy recorded both between two looks, and runs the second."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+
+    def _type() -> None:
+        agy.inputs[_now()] = agy.text
+        agy.text = "typed in the terminal"
+        agy.summary = _summary("RUNNING", _now())
+
+    _Pressed(monkeypatch, lambda: threading.Timer(0.3, _type).start())
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(_executor(tmp_path), monkeypatch, [("the message", _nothing, _nothing)])
+    )
+
+    assert agy.cancels == []
+    assert outcome is not InterruptOutcome.INTERRUPTED
 
 
 @pytest.mark.parametrize("steer", [False, True], ids=["turn", "steer"])

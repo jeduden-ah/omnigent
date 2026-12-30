@@ -943,6 +943,94 @@ async def test_a_lost_answer_is_not_replayed_when_it_cannot_be_noted(agy: _Agy, 
 
 
 @pytest.mark.asyncio
+async def test_a_restarted_reader_shows_the_same_card_after_another_requests_loss(
+    agy: _Agy, web: _Web
+) -> None:
+    """The person may have answered it meanwhile, and the server has that under its id."""
+    first, second = _command(3, "make test"), _command(3, "make clean")
+    agy.waiting = [first]
+    agy.asks_next = second
+
+    await web.answer(first, _ANSWERS["approve"])
+    await web.answer(second, _ANSWERS["approve"])
+
+    _, open_card, after_restart = [eid for eid, _ in web.cards]
+    assert after_restart == open_card
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_comes_back_after_another_does_not_get_its_old_answer(
+    agy: _Agy, web: _Web
+) -> None:
+    """One step asks A, B and A; A's answer was lost twice before a restart, B's once after."""
+    first, second = _command(3, "make test"), _command(3, "make clean")
+    agy.waiting = [first]
+    agy.ignores_answers = True
+    web.cards_answered = 2
+    await web.answer(first, _ANSWERS["always"])
+    open_card = web.cards.pop()
+
+    agy.waiting = [second]
+    agy.ignores_answers = False
+    agy.asks_next = first
+    web.cards_answered = 3
+    await web.answer(second, _ANSWERS["always"])
+
+    assert [command for _, command in web.asked()] == ["make test"] * 2 + [
+        "make clean",
+        "make test",
+    ]
+    assert web.cards[-1] == open_card
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["", "[]", '{"attempt": "1"}', None])
+async def test_a_lost_answer_is_not_replayed_when_its_note_cannot_be_read(
+    agy: _Agy, web: _Web, damage: str | None
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    await web.answer(request, _ANSWERS["always"])
+    [note] = (web.bridge_dir / bridge._ASKED_AGAIN_DIR).iterdir()
+    if damage is None:
+        note.unlink()
+        note.mkdir()
+    else:
+        note.write_text(damage)
+
+    await web.answer(request, _ANSWERS["always"])
+
+    assert len(web.cards) == 3
+    assert web.cards[2][0] != web.cards[0][0]
+
+
+@pytest.mark.asyncio
+async def test_a_note_of_a_lost_answer_that_fails_once_is_written_again(
+    agy: _Agy, web: _Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    write = bridge._write_private_json
+    failures = [OSError("disk full")]
+
+    def _write(path: Path, data: dict[str, object]) -> None:
+        if failures:
+            raise failures.pop()
+        write(path, data)
+
+    monkeypatch.setattr(bridge, "_write_private_json", _write)
+
+    await web.answer(request, _ANSWERS["always"])
+    await web.answer(request, _ANSWERS["always"])
+
+    assert not failures
+    _, open_card, after_restart = [eid for eid, _ in web.cards]
+    assert after_restart == open_card
+
+
+@pytest.mark.asyncio
 async def test_the_message_of_the_turn_does_not_end_the_search_for_the_step(
     agy: _Agy, web: _Web, monkeypatch: pytest.MonkeyPatch
 ) -> None:

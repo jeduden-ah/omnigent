@@ -28,6 +28,3 @@ that start with 'cat <<'E' > a
 
   ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
 esc to cancel                     ⚑ 1 needs you · alt+[ agents
-
-
-

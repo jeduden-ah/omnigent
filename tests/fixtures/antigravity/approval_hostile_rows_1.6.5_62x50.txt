@@ -26,8 +26,3 @@ E' (Persist to settings.json)
 
   ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
 esc to cancel                     ⚑ 1 needs you · alt+[ agents
-
-
-
-
-

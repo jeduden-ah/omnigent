@@ -2075,7 +2075,8 @@ _AGY_FOOTER_ROWS = 2
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
 # agy 1.6 draws its mode hint on the prompt row of a fresh composer that has no draft, e.g.
 # ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these exact
-# texts are the empty composer; any other text after the ``>`` is a draft.
+# texts, or one cut by a narrow pane (:func:`_agy_without_cut_mode_hint`), are the empty
+# composer; any other text after the ``>`` is a draft.
 _AGY_MODE_PLACEHOLDERS = frozenset(
     {
         "Plan mode: research & plan only (shift+tab to cycle)",
@@ -3768,12 +3769,34 @@ def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int
     ]
 
 
+def _agy_without_cut_mode_hint(box_rows: list[str], lines: list[str]) -> list[str]:
+    """
+    Return *box_rows* with a mode hint that agy cut to a narrow pane's width left out.
+
+    agy ends a hint that does not fit with ``...``, one column short of the pane's width.
+    """
+    # The widest row stands for the pane's width. Without the box's rules that is only a
+    # lower bound, so a short draft like ``> Auto mode:...`` may pass for a cut hint. So does
+    # a draft typed exactly like the cut hint, which looks the same in the pane's text.
+    row = next(iter(box_rows), "").rstrip()
+    if (
+        row.startswith("> ")
+        and row.endswith("...")
+        and any(hint.startswith(row[2:-3]) for hint in _AGY_MODE_PLACEHOLDERS)
+        and not any(other.strip() for other in box_rows[1:])
+        and max(len(line.rstrip()) for line in lines) <= len(row) + 1
+    ):
+        return [">"]
+    return box_rows
+
+
 def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
     """
     Return the rows of agy's input box that can hold a draft: its prompt row and below.
 
     In a framed box the rows start at the first prompt, paste-placeholder or scroll row,
     so status rows agy draws above the prompt, such as a queued message, are left out.
+    A mode hint cut by a narrow pane reads as an empty prompt row.
 
     :param pane: Pane text.
     :param pasted: First line of the message Omnigent pasted, see
@@ -3783,7 +3806,7 @@ def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
     lines = pane.splitlines()
     box = _agy_prompt_box(lines)
     if box is not None:
-        return "\n".join(lines[box[2] : box[1]])
+        return "\n".join(_agy_without_cut_mode_hint(lines[box[2] : box[1]], lines))
     prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
     if not prompt_rows:
         return None
@@ -3793,7 +3816,7 @@ def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
         if any(marker in line for marker in footer_markers):
             break
         rows.append(line)
-    return "\n".join(rows)
+    return "\n".join(_agy_without_cut_mode_hint(rows, lines))
 
 
 def _redact_wrapped_rows(rows: list[str]) -> list[str]:

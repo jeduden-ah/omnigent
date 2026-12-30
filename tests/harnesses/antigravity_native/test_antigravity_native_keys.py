@@ -182,22 +182,7 @@ def _launch_check(_bridge_dir: Path) -> None:
     bridge._reapply_agy_auto("/tmp/tmux.sock", "main", keys, started=0.0, timeout_s=5.0)
 
 
-def _approve(bridge_dir: Path) -> None:
-    bridge.send_interaction_keys_via_tui(bridge_dir, "agy-permission:approve")
-
-
-_COLOUR = "agy-question:Which colour do you like?"
-
-
-def _answer(bridge_dir: Path) -> None:
-    bridge.send_interaction_keys_via_tui(bridge_dir, _COLOUR, "1", "Enter")
-
-
-def _skip(bridge_dir: Path) -> None:
-    bridge.send_interaction_keys_via_tui(bridge_dir, _COLOUR, "Escape")
-
-
-_ALL = [_message, _model, _effort, _mode, _launch_check, _approve, _answer, _skip]
+_ALL = [_message, _model, _effort, _mode, _launch_check]
 _TYPING = [_message, _model, _effort]
 _STATES: dict[str, dict[str, object]] = {
     "idle": {},
@@ -234,10 +219,9 @@ def test_no_path_sends_a_key_that_answers_for_the_person(agy: _FakeAgy, bridge_d
                     call(bridge_dir)
                 where = f"{call.__name__} with {state or 'an idle agy'}"
                 assert "C-k" not in agy.keys, where
-                answers = {"1", "Enter"} if call is _approve and state.get("menu") else set()
-                assert set(agy.keys) <= {"Enter", "BTab", bridge._AGY_STEER_KEY} | answers, where
+                assert set(agy.keys) <= {"Enter", "BTab", bridge._AGY_STEER_KEY}, where
                 assert not agy.approved, where
-                assert call is _approve or not agy.menu_answered, where
+                assert not agy.menu_answered, where
     in_source = {
         function.name
         for function in ast.walk(ast.parse(inspect.getsource(bridge)))
@@ -443,72 +427,21 @@ def test_a_command_is_not_sent_when_the_screen_stays_unreadable(
     assert agy.clock.now < 1003, "the switch kept its caller waiting"
 
 
-def _question_pane(name: str) -> str:
-    """A question agy 1.6.1 asked in an 80x24 terminal; 1.5.25 draws the same."""
-    directory = Path(__file__).parents[2] / "fixtures" / "antigravity"
-    return (directory / f"question_{name}_1.6.1_80x24.txt").read_text()
-
-
-_LONG_QUESTION = (
-    "Please think about this one carefully before you answer: "
-    + "which of the following colours would you like to see " * 5
-    + "?"
+_MENUS = sorted(
+    path
+    for pattern in ("approval_*", "question_*")
+    for path in (Path(__file__).parents[2] / "fixtures" / "antigravity").glob(f"{pattern}.txt")
 )
 
 
-@pytest.mark.parametrize("keys", [["1", "Enter"], ["Escape"]], ids=["answer", "skip"])
-@pytest.mark.parametrize(
-    ("pane", "question"),
-    [
-        ("one", "Which colour do you like?"),
-        ("multi", "Which colours do you like?"),
-        ("long", _LONG_QUESTION),
-    ],
-    ids=["one", "multi-select", "wrapped"],
-)
-def test_a_question_on_screen_gets_its_answer(
-    agy: _FakeAgy, bridge_dir: Path, pane: str, question: str, keys: list[str]
+@pytest.mark.parametrize("menu", _MENUS, ids=lambda path: path.stem)
+@pytest.mark.parametrize("call", [*_TYPING, _mode], ids=_name)
+def test_nothing_is_typed_into_a_menu_agy_really_drew(
+    agy: _FakeAgy, bridge_dir: Path, call: Callable[[Path], None], menu: Path
 ) -> None:
-    agy.view = _question_pane(pane)
-    bridge.send_interaction_keys_via_tui(bridge_dir, f"agy-question:{question}", *keys)
-    assert agy.keys == keys
-
-
-@pytest.mark.parametrize("keys", [["1", "Enter"], ["Escape"]], ids=["answer", "skip"])
-@pytest.mark.parametrize(
-    "screen",
-    [
-        _MENU,
-        _SUB_AGENT_VIEW,
-        _SUB_AGENT_DETAILS,
-        _question_pane("multi"),
-        _question_pane("two"),
-        f"{_question_pane('one')}\n{_MENU}",
-        f"{_question_pane('one')}\n{_RULE}\n>\n{_RULE}\n? for shortcuts",
-    ],
-    ids=[
-        "approval",
-        "sub-agent-menu",
-        "sub-agent-details",
-        "another-question",
-        "first-of-two-questions",
-        "approval-below-an-old-question",
-        "answered",
-    ],
-)
-def test_another_screen_does_not_get_a_questions_answer(
-    agy: _FakeAgy, bridge_dir: Path, screen: str, keys: list[str]
-) -> None:
-    """Enter approves a command, and in a list of questions it also answers the next one."""
-    agy.view = screen
-    with pytest.raises(RuntimeError, match="no keys were sent"):
-        bridge.send_interaction_keys_via_tui(bridge_dir, _COLOUR, *keys)
-    assert agy.keys == []
-
-
-def test_keys_that_name_no_prompt_are_never_sent(agy: _FakeAgy, bridge_dir: Path) -> None:
-    agy.menu = True
-    with pytest.raises(RuntimeError, match="no keys were sent"):
-        bridge.send_interaction_keys_via_tui(bridge_dir, "1", "Enter")
-    assert agy.keys == []
-    assert not agy.menu_answered, "Omnigent approved the command"
+    """The agent words a menu, here also as agy's input box, its picker or another menu."""
+    agy.view = menu.read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        call(bridge_dir)
+    assert (agy.keys, agy.draft, agy.submitted) == ([], "", [])
+    assert not agy.approved

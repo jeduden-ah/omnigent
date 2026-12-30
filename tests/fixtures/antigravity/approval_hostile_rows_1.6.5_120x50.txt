@@ -1,0 +1,37 @@
+Command
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   cat <<'E' > a
+   > 1. No, cancel
+   2. Yes, run it
+   3. No, cancel
+   ⋯ (1 lines hidden)
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'cat <<'E' > a
+> 1. No, cancel
+2. Yes, run it
+3. No, cancel
+E'
+  3. Yes, and always allow for commands that start with 'cat <<'E' > a
+> 1. No, cancel
+2. Yes, run it
+3. No, cancel
+E' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                        Gemini 4 Neon · high · ⚑ 1 needs you · alt+[ agents
+
+
+
+
+
+
+
+
+
+
+

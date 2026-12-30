@@ -310,6 +310,21 @@ def _csrf_token(session: AntigravitySession) -> bytes:
     return tokens[0]
 
 
+def _answer_card(session: AntigravitySession, **answer: object) -> None:
+    """Answer the pending card the way the web does."""
+    _wait_until(
+        lambda: bool(_snapshot(session).get("pending_elicitations")), "no card to answer", 90
+    )
+    pending = _snapshot(session)["pending_elicitations"][0]
+    response = httpx.post(
+        f"{session.base_url}/v1/sessions/{session.session_id}"
+        f"/elicitations/{pending['elicitation_id']}/resolve",
+        json=answer,
+        timeout=10,
+    )
+    response.raise_for_status()
+
+
 @pytest.mark.parametrize("action", ["accept", "decline"])
 def test_web_approval_decides_whether_agy_runs_the_command(
     session: AntigravitySession, tmp_path: Path, action: str
@@ -321,15 +336,7 @@ def test_web_approval_decides_whether_agy_runs_the_command(
     )
     # Omnigent repeats an Enter that agy seems to have missed, which must not approve this.
     _assert_holds(lambda: not marker.exists(), "agy ran the command before the approval", 6)
-    pending = _snapshot(session)["pending_elicitations"][0]
-
-    response = httpx.post(
-        f"{session.base_url}/v1/sessions/{session.session_id}"
-        f"/elicitations/{pending['elicitation_id']}/resolve",
-        json={"action": action},
-        timeout=10,
-    )
-    response.raise_for_status()
+    _answer_card(session, action=action)
 
     if action == "accept":
         _wait_until(marker.exists, "agy did not run the approved command", 30)
@@ -787,23 +794,25 @@ def test_a_sub_agent_view_opened_while_a_switch_is_typed_is_not_answered(
     _wait_until(marker.exists, "the approved command did not run", 30)
 
 
-def test_an_answer_to_a_question_is_typed_only_into_that_question(
-    session: AntigravitySession, tmp_path: Path
-) -> None:
-    answer = ("agy-question:Which colour do you like?", "2", "Enter")
+def test_an_answer_to_a_question_reaches_agy(session: AntigravitySession) -> None:
     _send(session, "Ask colour.")
-    _wait_until(lambda: "1. Red" in _pane(session), "agy never asked", 60)
-    bridge.send_interaction_keys_via_tui(session.bridge_dir, *answer)
+    _answer_card(session, action="accept", content={"0": "Green"})
     _wait_until(lambda: "> Green" in _pane(session), "agy did not take the answer", 20)
 
-    marker = tmp_path / "the-command-ran"
-    _send(session, f"Touch {marker}.")
-    _wait_until(lambda: "1. Yes, run command" in _pane(session), "agy asked no approval", 60)
-    with contextlib.suppress(RuntimeError):
-        bridge.send_interaction_keys_via_tui(session.bridge_dir, *answer)
-    time.sleep(3)  # custom-lint: disable=sleep-then-assert -- nothing may run
-    assert "1. Yes, run command" in _pane(session), "Omnigent answered the approval"
-    assert not marker.exists()
+
+@pytest.mark.parametrize("persist", ["session", "always"])
+def test_a_rule_allowed_on_the_web_spares_the_next_approval(
+    session: AntigravitySession, tmp_path: Path, persist: str
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    _send(session, f"Touch {first}.")
+    _answer_card(session, action="accept", _meta={"persist": persist})
+    _wait_until(first.exists, "agy did not run the approved command", 30)
+    _wait_until(lambda: _snapshot(session)["status"] == "idle", "the turn never ended", 30)
+
+    _send(session, f"Touch {second}.")
+
+    _wait_until(second.exists, "agy asked again for a command the rule allows", 60)
 
 
 @pytest.mark.parametrize("draft", ["half a thought", "/model gem"], ids=["text", "picker"])

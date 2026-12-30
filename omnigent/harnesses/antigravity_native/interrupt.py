@@ -617,7 +617,7 @@ def _stop_with_lock(
                             min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic()))
                         )
                         continue
-                    if message.among(since[-1:]) and not message.among(since[:-1]):
+                    if not message.among(since[:-1]):  # so it is the last one
                         stop_time = datetime.now(UTC)
                         interrupted_at = stop_time.isoformat()
                 if (

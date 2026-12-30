@@ -594,7 +594,9 @@ class AntigravityNativeExecutor(Executor):
             # Only a turn older than the withheld message is this stop's to end.
             typed_at = turn.typed_at.isoformat() if turn.typed_at is not None else None
             return stop(interrupted_at=typed_at, idle_stop_confirmed=True)
+        stop = partial(stop, message_typed_at=turn.typed_at)
         if turn.running_cascade_id is None:
+            self._wait_for_agys_conversation(turn, deadline)
             stopped = stop(interrupted_at=turn.interrupted_at, idle_stop_confirmed=True)
             if stopped is None or stopped.exited:
                 return stopped
@@ -628,6 +630,14 @@ class AntigravityNativeExecutor(Executor):
             wait_for_running=turn.running_cascade_id is None,
             interrupted_at=turn.interrupted_at,
         )
+
+    def _wait_for_agys_conversation(self, turn: _TurnInterrupt, deadline: float) -> None:
+        """Wait until the reader recorded the conversation that a first message starts."""
+        while time.monotonic() < deadline and not turn.outcome.done():
+            state = read_bridge_state(self._bridge_dir)
+            if state is None or not is_placeholder_conversation_id(state.conversation_id):
+                return
+            time.sleep(_STOP_IDLE_READ_INTERVAL_S)
 
     async def run_turn(
         self,
@@ -985,7 +995,12 @@ class AntigravityNativeExecutor(Executor):
                     if status.running and not started:
                         # Still running earlier input; the message may wait behind it.
                         start_clock = now
-                    if self._send_lock.locked() or status.running:
+                    if (
+                        self._send_lock.locked()
+                        or status.running
+                        # A Stop must not take the end of one conversation for another's.
+                        or (interrupt.requested.is_set() and status.running_root_id is not None)
+                    ):
                         idle_reads = 0
                     else:
                         idle_reads = idle_reads + 1 if started and not steer_unseen else 0
@@ -1029,9 +1044,13 @@ class AntigravityNativeExecutor(Executor):
                     )
                 if now - turn_began >= budget_s:
                     return budget_spent()
-                await asyncio.sleep(
-                    max(0.0, min(_TURN_POLL_INTERVAL_S, deadline - time.monotonic()))
-                )
+                pause = max(0.0, min(_TURN_POLL_INTERVAL_S, deadline - time.monotonic()))
+                if interrupt.requested.is_set():
+                    await asyncio.sleep(min(pause, _STOP_IDLE_READ_INTERVAL_S))
+                else:
+                    # A Stop has little time to learn that the turn already ended.
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(interrupt.requested.wait(), pause)
         except _ReadOutlastedBudget:
             return budget_spent()
 

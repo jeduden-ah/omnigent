@@ -688,7 +688,9 @@ def _conversation_matches(
     return metadata.get("rootConversationId") == conversation_id
 
 
-def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+def get_trajectory_steps(
+    port: int, cascade_id: str, *, timeout_s: float = _RPC_CALL_TIMEOUT_S
+) -> list[dict[str, object]]:
     """
     Return the trajectory steps for ``cascade_id`` from the agy on ``port``.
 
@@ -698,6 +700,7 @@ def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
 
     :param port: Validated connect-RPC port, e.g. ``52548``.
     :param cascade_id: agy cascade id (equal to the conversation id) to query.
+    :param timeout_s: How long agy may take to answer.
     :returns: List of step dicts, each containing at least ``stepIndex`` and
         ``status`` (may be empty when no steps have been recorded yet).
     :raises httpx.HTTPError: On transport errors or non-2xx responses; the
@@ -709,7 +712,7 @@ def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
     """
     url = _rpc_url(port, _METHOD_GET_CASCADE_TRAJECTORY_STEPS)
     _assert_loopback_url(url)
-    with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
+    with _sync_client(timeout_s) as client:
         response = client.post(
             url,
             headers=_rpc_headers(port),

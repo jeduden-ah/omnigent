@@ -28,6 +28,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 )
 from omnigent.harnesses.antigravity_native.reader import (
     _cascade_is_idle,
+    _is_user_turn_step,
     _parse_activity_timestamp,
     _running_root_cascade_id,
     _running_sub_agent_ids,
@@ -41,6 +42,7 @@ from omnigent.harnesses.antigravity_native.rpc import (
     _pid_rpc_ports,
     cancel_cascade_invocation,
     get_all_cascade_trajectories,
+    get_trajectory_steps,
     resolve_language_server_port,
 )
 
@@ -168,6 +170,7 @@ def stop_running_agy_turn(
     interrupted_at: str | None = None,
     should_cancel: Callable[[], bool] | None = None,
     idle_stop_confirmed: bool = False,
+    message_typed_at: datetime | None = None,
     sub_agent_stops: SubAgentStops | None = None,
 ) -> AgyStop | None:
     """Return what was stopped, or None on failure.
@@ -185,6 +188,9 @@ def stop_running_agy_turn(
         successful read showing no RUNNING root cascade, and this session's own
         cascade explicitly IDLE, then confirms the stop without a cancel. A read
         missing that IDLE entry is retried until the deadline.
+    :param message_typed_at: When the submitted message that this stop is for was typed. agy
+        records a message only once it runs it, so an idle agy that recorded it is done with
+        it. It may also be recorded only after the stop, as the one input since then.
     :param sub_agent_stops: Notes of a Stop that makes several calls and settles them
         itself. By default this call is the whole Stop.
     """
@@ -204,6 +210,7 @@ def stop_running_agy_turn(
                 interrupted_at=interrupted_at,
                 should_cancel=should_cancel,
                 idle_stop_confirmed=idle_stop_confirmed,
+                message_typed_at=message_typed_at,
                 sub_agent_stops=sub_agent_stops,
             )
         finally:
@@ -242,6 +249,7 @@ def stop_running_agy_turn(
                 interrupted_at=interrupted_at,
                 should_cancel=should_cancel,
                 idle_stop_confirmed=idle_stop_confirmed,
+                message_typed_at=message_typed_at,
             )
     except (OSError, Timeout):
         return None
@@ -313,6 +321,41 @@ def _is_newer_input(summary: object, input_time: str | None) -> bool:
     return latest_at is not None and cancelled_at is not None and latest_at > cancelled_at
 
 
+def _ran_the_message(summaries: dict[str, object], typed_at: datetime) -> bool:
+    """Whether agy is idle and has recorded, and so has run, a message typed at *typed_at*."""
+    cascade_id = _typed_root_cascade(summaries)
+    if cascade_id is None or _running_root_cascade_id(summaries) is not None:
+        return False
+    summary = summaries[cascade_id]
+    recorded_at = (
+        _parse_activity_timestamp(summary.get("lastUserInputTime"))
+        if isinstance(summary, dict)
+        else None
+    )
+    return (
+        recorded_at is not None
+        and recorded_at >= typed_at
+        and _cascade_is_idle(summaries, cascade_id)
+    )
+
+
+def _is_the_message(port: int, cascade_id: str, typed_at: datetime, *, deadline: float) -> bool:
+    """Whether agy's latest input is the message typed at *typed_at*, and none typed later."""
+    try:
+        steps = get_trajectory_steps(
+            port, cascade_id, timeout_s=max(0.01, deadline - time.monotonic())
+        )
+    except (httpx.HTTPError, ValueError):
+        return False
+    inputs = [step.get("metadata") for step in steps if _is_user_turn_step(step)]
+    recorded = [
+        _parse_activity_timestamp(metadata.get("createdAt"))
+        for metadata in inputs
+        if isinstance(metadata, dict)
+    ]
+    return sum(at is None or at >= typed_at for at in recorded) == 1
+
+
 def _stop_with_lock(
     bridge_dir: Path,
     *,
@@ -328,6 +371,7 @@ def _stop_with_lock(
     interrupted_at: str,
     should_cancel: Callable[[], bool] | None,
     idle_stop_confirmed: bool,
+    message_typed_at: datetime | None,
 ) -> AgyStop | None:
     if port is None:
         port = _pane_agy_rpc_port(bridge_dir, deadline=deadline)
@@ -399,6 +443,15 @@ def _stop_with_lock(
                     continue
                 # An input that registered during the RPC may still run, so idle is not a stop.
                 if should_cancel is not None and not should_cancel():
+                    return None
+                root_over = True
+            if (
+                wait_for_running
+                and not cancel_sent
+                and message_typed_at is not None
+                and _ran_the_message(summaries, message_typed_at)
+            ):
+                if not still_owned():
                     return None
                 root_over = True
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
@@ -485,6 +538,17 @@ def _stop_with_lock(
                         return None
                     time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
                     continue
+                if (
+                    parsed_input is not None
+                    and parsed_input >= stop_time
+                    and message_typed_at is not None
+                    and target_cascade_id is not None
+                    and _is_the_message(
+                        port, target_cascade_id, message_typed_at, deadline=deadline
+                    )
+                ):
+                    stop_time = datetime.now(UTC)
+                    interrupted_at = stop_time.isoformat()
                 if (
                     parsed_input is None
                     or parsed_input >= stop_time

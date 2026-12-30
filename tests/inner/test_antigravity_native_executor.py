@@ -2133,7 +2133,7 @@ def test_interrupt_between_idle_reads_after_natural_completion(
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete if planner_status == "DONE" else ExecutorError)
     assert agy_status.step_reads == [_CONVERSATION_ID]
-    assert stop_reads == [True]
+    assert len(stop_reads) <= 1, "Stop may find the turn over before it asks agy itself"
     assert cancel_key == []
     assert read_confirmed_agy_interrupt(tmp_path) is None
 
@@ -2457,7 +2457,7 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     The stop lands before agy shows the turn running, so it waits on further reads.
     """
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("IDLE")]
+    agy_status.entries = [_summary("IDLE", _STALE_INPUT_AT)]
     agy_status.screens = [False, True]
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
     executor = _executor(tmp_path)
@@ -2474,9 +2474,9 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     assert stopped is True
     assert len(cancel_key) == 1
     assert isinstance(events[0], TurnCancelled)
-    # The only executor status read used the normal timeout. Stop wakes the wait and
-    # sends its own cancellation/status RPCs under the interrupt deadline.
-    assert agy_status.read_timeouts == [None]
+    # The turn's own reads keep the normal timeout. Stop sends its own cancellation and
+    # status RPCs under the interrupt deadline.
+    assert set(agy_status.read_timeouts) == {None}
     assert elapsed < executor_mod._INTERRUPT_CONFIRM_TIMEOUT_S
 
 
@@ -2548,22 +2548,18 @@ def test_interrupt_abandons_in_flight_status_read_and_ignores_its_late_result(
 
 
 @pytest.mark.parametrize("starts", [True, False], ids=["turn-appears", "bound-reached"])
-@pytest.mark.parametrize(
-    "input_at", [_STALE_INPUT_AT, _FRESH_INPUT_AT], ids=["old-input", "new-input"]
-)
 def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
     starts: bool,
-    input_at: str,
 ) -> None:
-    """An idle snapshot does not prove a delayed turn has finished."""
+    """Idle does not prove a delayed turn has finished while agy has not recorded it."""
     from omnigent.harnesses.antigravity_native import interrupt, rpc
 
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("IDLE", input_at)]
+    agy_status.entries = [_summary("IDLE", _STALE_INPUT_AT)]
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
     calls: list[str] = []
     reads = 0
@@ -2581,9 +2577,10 @@ def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
             if starts and reads > 1 and "CancelCascadeInvocation" not in calls
             else "IDLE"
         )
+        input_at = _FRESH_INPUT_AT if starts and reads > 1 else _STALE_INPUT_AT
         return httpx.Response(
             200,
-            json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status, _FRESH_INPUT_AT)}},
+            json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status, input_at)}},
         )
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
@@ -3242,6 +3239,7 @@ class _BusyAgy:
         self.start_delay_s = start_delay_s
         self.starts_at: float | None = None
         self.cancels: list[str] = []
+        self.inputs: list[object] = []
         monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(self._answer))
         monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
         monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
@@ -3259,6 +3257,11 @@ class _BusyAgy:
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
         self.is_running()
+        if self.summary["lastUserInputTime"] not in self.inputs:
+            self.inputs.append(self.summary["lastUserInputTime"])
+        if request.url.path.endswith("/GetCascadeTrajectorySteps"):
+            inputs = [_turn_step("USER_INPUT", metadata={"createdAt": at}) for at in self.inputs]
+            return httpx.Response(200, json={"steps": inputs})
         if request.url.path.endswith("/CancelCascadeInvocation"):
             cascade_id = json.loads(request.content)["cascadeId"]
             self.cancels.append(cascade_id)
@@ -3502,6 +3505,7 @@ async def _stop_after_submit(
         raise executor_mod.AgyDeliveryStoppedAfterSubmitError("stopped after the submit")
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: True)
     monkeypatch.setattr(
         executor_mod,
         "get_trajectory_steps",
@@ -3844,6 +3848,7 @@ def test_stop_does_not_complete_a_turn_whose_steer_starts_meanwhile(
     async def _drive() -> tuple[InterruptOutcome, ExecutorEvent]:
         turn = asyncio.create_task(_run(executor, "long task"))
         await poll_until_async(_turn_is_seen, timeout_s=5)
+        executor._deliveries += 1
         executor._last_delivery_typed_at = datetime.now(UTC)
         agy.summary = agy.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
         outcome = await executor.interrupt_session_outcome("main")

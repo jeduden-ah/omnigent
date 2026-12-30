@@ -368,6 +368,28 @@ def test_a_switch_that_reached_default_is_never_reported_as_refused(
     assert wrong == []
 
 
+def test_a_refused_switch_names_no_mode_it_could_not_read(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path
+) -> None:
+    """The server stores that mode, and the last press may have changed it."""
+    wrong = {}
+    pressed = 0
+    for read in range(1, 12):
+        agy = _start(monkeypatch)
+        keys._set(agy, mode=1, stalled_reads=range(read, 5000))
+        try:
+            bridge.inject_permission_mode(
+                bridge_dir, mode="default", timeout_s=5.0, deadline=agy.clock.now + 15.0
+            )
+        except RuntimeError as exc:
+            pressed += len(agy.pressed_at)
+            named = getattr(exc, "settled_mode", None)
+            if named not in (None, ["default", "accept-edits", "plan", "auto"][agy.mode]):
+                wrong[read] = (named, agy.mode)
+    assert pressed, "the screen was never lost after a press"
+    assert wrong == {}
+
+
 @pytest.mark.parametrize("stalled", range(1, 5))
 @pytest.mark.parametrize("send", [keys._model, keys._effort, keys._mode], ids=keys._name)
 def test_a_switch_is_not_applied_after_the_server_gave_up(

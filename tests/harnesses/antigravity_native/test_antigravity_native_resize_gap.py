@@ -143,6 +143,10 @@ def bridge_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _reject(bridge_dir: Path) -> None:
+    bridge.send_interaction_keys_via_tui(bridge_dir, "agy-permission:reject")
+
+
 def _to_default(bridge_dir: Path) -> None:
     assert bridge.inject_permission_mode(bridge_dir, mode="default", timeout_s=5.0) == "default"
 
@@ -162,6 +166,7 @@ def _to_default(bridge_dir: Path) -> None:
         pytest.param(keys._mode, {}, id="mode"),
         pytest.param(_to_default, {"mode": 1}, id="mode-to-default"),
         pytest.param(keys._approve, {"menu": True}, id="approval"),
+        pytest.param(_reject, {"menu": True}, id="reject"),
         pytest.param(keys._answer, {"asks": _QUESTION}, id="answer"),
         pytest.param(keys._skip, {"asks": _QUESTION}, id="skip"),
     ],
@@ -241,10 +246,11 @@ def test_a_switch_on_a_screen_that_stays_stale_is_refused(
     assert 1.0 <= agy.clock.now - started <= 6.0
 
 
-@pytest.mark.parametrize("send", [keys._approve, keys._answer], ids=keys._name)
+@pytest.mark.parametrize("send", [keys._approve, _reject, keys._answer], ids=keys._name)
 def test_an_answer_whose_menu_never_comes_back_is_refused(
     agy: _ResizedAgy, bridge_dir: Path, send: Callable[[Path], None]
 ) -> None:
+    """A reject too: agy may still be waiting for it behind a screen that shows nothing."""
     keys._set(agy, running=True, gap_from_read=1, gap_s=1e9)
     started = agy.clock.now
 

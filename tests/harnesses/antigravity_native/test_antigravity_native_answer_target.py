@@ -912,20 +912,63 @@ async def test_a_restarted_reader_does_not_reuse_the_id_of_another_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [1, 2])
 async def test_a_restarted_reader_does_not_replay_an_answer_that_was_lost(
-    agy: _Agy, web: _Web
+    agy: _Agy, web: _Web, lost: int
 ) -> None:
     """The person is being asked again, so the server's copy of the first answer is void."""
     request = _command(3, "make test")
     agy.waiting = [request]
     agy.ignores_answers = True
+    web.cards_answered = lost
 
     await web.answer(request, _ANSWERS["always"])
     await web.answer(request, _ANSWERS["always"])
 
-    first, again, after_restart = [eid for eid, _ in web.cards]
-    assert first != again
-    assert after_restart == again
+    *before, open_card, after_restart = [eid for eid, _ in web.cards]
+    assert len({*before, open_card}) == lost + 1
+    assert after_restart == open_card
+
+
+@pytest.mark.asyncio
+async def test_a_lost_answer_is_not_replayed_when_it_cannot_be_noted(agy: _Agy, web: _Web) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    (web.bridge_dir / bridge._ASKED_AGAIN_DIR).write_text("in the way")
+
+    await web.answer(request, _ANSWERS["always"])
+
+    assert len({eid for eid, _ in web.cards}) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_message_of_the_turn_does_not_end_the_search_for_the_step(
+    agy: _Agy, web: _Web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without an index both have the same key, made from the turn's id."""
+    request = _command(0, "make test")
+    step = request.step()
+    step["metadata"] = {
+        "sourceTrajectoryStepInfo": {"trajectoryId": "traj-1"},
+        "executionId": "turn-1",
+    }
+    monkeypatch.setattr(request, "step", lambda: step)
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    message = {**step, "type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "DONE"}
+    del message["requestedInteraction"]
+    post = reader._post_undelivered
+
+    def _lost(*args: Any) -> Any:
+        agy.odd_reads = [[message]] * 6
+        return post(*args)
+
+    monkeypatch.setattr(reader, "_post_undelivered", _lost)
+
+    await asyncio.wait_for(web.answer(request, _ANSWERS["approve"]), 10)
+
+    assert web.asked() == [(0, "make test"), (0, "make test")]
 
 
 @pytest.mark.asyncio

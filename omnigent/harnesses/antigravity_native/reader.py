@@ -78,6 +78,8 @@ from omnigent.harnesses.antigravity_native.bridge import (
     agy_conversation_db,
     clear_sub_agent_stop,
     is_placeholder_conversation_id,
+    note_asked_again,
+    read_asked_again,
     read_bridge_state,
     read_confirmed_agy_interrupt,
     read_pending_agy_interrupt,
@@ -117,6 +119,7 @@ from omnigent.harnesses.antigravity_native.steps import (
     _tool_call_id,
     _trajectory_id,
     _user_message_event,
+    is_waiting,
     map_step_to_events,
     output_reasoning_delta_event,
     output_text_delta_event,
@@ -1846,6 +1849,7 @@ class _ReaderState:
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
     :param asked_again: How often a step was asked again after an answer that did not arrive.
+    :param to_ask_again: Steps whose answer did not arrive and that have no new card yet.
     :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
     :param active_turn_input_at: Its USER_INPUT step's ``createdAt`` for completion correlation.
     :param turn_completion_recorder: Callback that records a cleanly completed root turn.
@@ -1856,6 +1860,7 @@ class _ReaderState:
     seen: set[_StepKey]
     interacted: set[_StepKey]
     asked_again: dict[_StepKey, int] = field(default_factory=dict)
+    to_ask_again: set[_StepKey] = field(default_factory=set)
     prefixes: dict[int, str] = field(default_factory=dict)
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
@@ -3126,8 +3131,7 @@ def _maybe_handle_interaction(
         # An interaction is already being handled off-loop; the re-scan after it finds this.
         return
     state.interacted.add(key)
-    attempt = state.asked_again.get(key, 0)
-    request: PendingInteraction = {**pending, "attempt": attempt}
+    state.to_ask_again.discard(key)
     # Record the deterministic elicitation id this WAITING step surfaces, so that
     # if the step later leaves WAITING out-of-band (answered in the agy TUI, or
     # agy timed it out) :func:`_maybe_withdraw_interaction` can WITHDRAW the parked
@@ -3136,16 +3140,18 @@ def _maybe_handle_interaction(
     # lightweight CLI process without eagerly pulling the server-route stack.
     from omnigent.harnesses.antigravity_native.interactions import agy_elicitation_id
 
+    attempt = state.asked_again.get(key, 0)
+    if not attempt and state.bridge_dir is not None:
+        attempt = read_asked_again(state.bridge_dir, agy_elicitation_id(cascade_id, pending))
+    request: PendingInteraction = {**pending, "attempt": attempt}
     state.surfaced_elicitations[key] = agy_elicitation_id(cascade_id, request)
-
-    ask_again: list[_StepKey] = []
 
     async def _run_bridge() -> None:
         if await on_pending_interaction(cascade_id, state.port, request):
             # The re-scan below shows the step again if it still waits.
             state.asked_again[key] = attempt + 1
             state.interacted.discard(key)
-            ask_again.append(key)
+            state.to_ask_again.add(key)
 
     def _clear_rescan(done: asyncio.Task[None]) -> None:
         state.interaction_rescans.discard(done)
@@ -3181,7 +3187,6 @@ def _maybe_handle_interaction(
                 cascade_id=cascade_id,
                 state=state,
                 on_pending_interaction=on_pending_interaction,
-                until_read=bool(ask_again),
             ),
             name="antigravity-interaction-rescan",
         )
@@ -3198,7 +3203,6 @@ async def _resurface_pending_interaction(
     cascade_id: str,
     state: _ReaderState,
     on_pending_interaction: OnPendingInteraction,
-    until_read: bool = False,
 ) -> None:
     """
     Re-surface a WAITING interaction the single-in-flight guard deferred.
@@ -3212,22 +3216,22 @@ async def _resurface_pending_interaction(
     The snapshot read is retried up to :data:`_INTERACTION_RESCAN_POLL_ATTEMPTS` times
     because this is the sole backstop on the healthy-stream path (agy emits no frame
     while parked on the deferred gate; the poll loop is only the failure fallback).
+    While ``state.to_ask_again`` names a step it goes on, until that step has its card or is
+    over; the reader's teardown ends it. A card for another step ends it too, since the
+    re-scan after that card looks again.
 
     :param cascade_id: agy cascade id (equal to the conversation id).
     :param state: Per-run reader state.
     :param on_pending_interaction: Async callback for a distinct interaction.
-    :param until_read: Go on until a read succeeds, since a step must be asked again. The
-        reader's teardown ends it.
     """
     attempt = -1
     while True:
         attempt += 1
+        spent = attempt >= _INTERACTION_RESCAN_POLL_ATTEMPTS - 1
         try:
             steps = await asyncio.to_thread(get_trajectory_steps, state.port, cascade_id)
-            break
         except (httpx.HTTPError, ValueError) as exc:
-            spent = attempt >= _INTERACTION_RESCAN_POLL_ATTEMPTS - 1
-            last = spent and not until_read
+            last = spent and not state.to_ask_again
             _logger.log(
                 logging.DEBUG if attempt >= _INTERACTION_RESCAN_POLL_ATTEMPTS else logging.WARNING,
                 "agy interaction re-scan poll failed (cascade=%s, port=%s, attempt=%d/%d)%s: %r",
@@ -3242,16 +3246,22 @@ async def _resurface_pending_interaction(
             )
             if last:
                 return
-            await _sleep(
-                _INTERACTION_ASK_AGAIN_BACKOFF_S if spent else _INTERACTION_RESCAN_POLL_BACKOFF_S
-            )
-    for step in steps:
-        _maybe_handle_interaction(
-            step,
-            key=_step_key(step),
-            cascade_id=cascade_id,
-            state=state,
-            on_pending_interaction=on_pending_interaction,
+        else:
+            for step in steps:
+                key = _step_key(step)
+                if step.get("status") and not is_waiting(step) and not _is_user_turn_step(step):
+                    state.to_ask_again.discard(key)
+                _maybe_handle_interaction(
+                    step,
+                    key=key,
+                    cascade_id=cascade_id,
+                    state=state,
+                    on_pending_interaction=on_pending_interaction,
+                )
+            if not state.to_ask_again or state.interaction_task is not None:
+                return
+        await _sleep(
+            _INTERACTION_ASK_AGAIN_BACKOFF_S if spent else _INTERACTION_RESCAN_POLL_BACKOFF_S
         )
 
 
@@ -4042,7 +4052,10 @@ async def run_reader_with_bridge(
     # Lazy import: the interaction bridge pulls server-route handlers; keeping it
     # out of module import keeps the reader importable from the lightweight CLI
     # process without eagerly loading the server stack.
-    from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
+    from omnigent.harnesses.antigravity_native.interactions import (
+        agy_elicitation_id,
+        bridge_interaction,
+    )
 
     # Mutable current session id: rotation advances it, and the elicitation hook
     # closure below reads it through this holder so a post-rotation interaction
@@ -4076,6 +4089,10 @@ async def run_reader_with_bridge(
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
             async def _report_undelivered(eid: str, message: str) -> None:
+                # Not in a thread: a stopping reader must not leave before it is noted.
+                first: PendingInteraction = {**pending, "attempt": 0}
+                again = pending.get("attempt", 0) + 1
+                note_asked_again(bridge_dir, agy_elicitation_id(cascade_id, first), again)
                 notice = asyncio.create_task(_post_undelivered(client, current, eid, message))
                 notices.add(notice)
                 notice.add_done_callback(notices.discard)

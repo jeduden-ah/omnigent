@@ -167,10 +167,12 @@ def _suggested_persist_pattern(spec: object) -> str | None:
     prompt does not have.
 
     The agent words the pattern, and the card calls it the start of a command. As measured
-    on agy 1.5.25, 1.6.1 and 1.6.5 that holds for all but two, for which this returns
+    on agy 1.5.25, 1.6.1 and 1.6.6 that holds for all but two, for which this returns
     ``None``: after ``regex:`` agy reads a regular expression (``regex:mkdir`` allows every
-    ``mkdir``), and a lone ``*`` allows everything (1.6 drops it without a word). A ``*`` within
-    other text, ``)``, quotes, ``?`` and ``[]`` are plain text to agy, so nothing is escaped.
+    ``mkdir``), and a lone ``*`` allows everything. Blanks and stars alone (``* *``) allowed
+    nothing more, but say nothing either, so they are not offered. A ``*`` before, within or
+    after other text (``git *``), ``)``, quotes, ``?`` and ``[]`` are plain text to agy, so
+    nothing is escaped.
     That was measured for commands only. In a rule for another action a ``*`` is a wildcard
     (``mcp(github/*)``), so those can be allowed once only.
 
@@ -189,8 +191,8 @@ def _suggested_persist_pattern(spec: object) -> str | None:
     if not isinstance(pattern, str) or not pattern:
         return None
     text = pattern.strip().lower()
-    if text == "*" or text.startswith("regex:"):
-        _logger.warning("agy suggests a rule that allows more than its text; not offered")
+    if not text.replace("*", "").strip() or text.startswith("regex:"):
+        _logger.warning("agy suggests a rule that may allow more than its text; not offered")
         return None
     return pattern
 

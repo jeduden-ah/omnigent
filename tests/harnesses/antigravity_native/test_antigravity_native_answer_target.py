@@ -648,6 +648,7 @@ async def test_no_failure_loses_an_answer_silently(
 async def test_a_notice_is_posted_until_the_server_has_it(agy: _Agy, web: _Web) -> None:
     """The server knows a repeated notice by its id, so a lost reply is no reason to stop."""
     web.notice_replies = [httpx.ReadError("reply lost"), *([503] * 7), httpx.ReadTimeout("slow")]
+    agy.over = [_command(3, "make test")]
 
     await web.answer(_command(3, "make test"), _ANSWERS["approve"])
 
@@ -660,6 +661,7 @@ async def test_a_notice_is_posted_until_the_server_has_it(agy: _Agy, web: _Web) 
 @pytest.mark.asyncio
 async def test_a_notice_nobody_takes_is_given_up(agy: _Agy, web: _Web) -> None:
     web.notice_replies = [503] * 100_000
+    agy.over = [_command(3, "make test")]
 
     await asyncio.wait_for(web.answer(_command(3, "make test"), _ANSWERS["approve"]), 20)
 
@@ -673,6 +675,7 @@ async def test_a_notice_the_server_refuses_is_not_sent_again(
     agy: _Agy, web: _Web, status: int
 ) -> None:
     web.notice_replies = [status] * 1000
+    agy.over = [_command(3, "make test")]
 
     await web.answer(_command(3, "make test"), _ANSWERS["approve"])
 
@@ -727,8 +730,11 @@ async def test_a_reader_that_stops_still_tells_of_the_loss(
 
 @pytest.mark.asyncio
 async def test_a_step_agy_does_not_show_is_not_called_over(agy: _Agy, web: _Web) -> None:
-    """An answer without the step says nothing about it."""
-    await web.answer(_command(3, "make test"), _ANSWERS["approve"])
+    """A read without the step says nothing about it, so the search goes on till the end."""
+    web.stop_when = lambda: bool(web.errors)
+
+    with pytest.raises(asyncio.CancelledError):
+        await web.answer(_command(3, "make test"), _ANSWERS["approve"])
 
     assert agy.took == []
     [error] = web.errors

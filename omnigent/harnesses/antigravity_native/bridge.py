@@ -49,6 +49,7 @@ _INTERRUPT_CONFIRMATION_FILE = "interrupt_confirmation.json"
 _INTERRUPT_PENDING_FILE = "interrupt_pending.json"
 # One file per sub-agent that a Stop of its parent cancels; two processes write here.
 _SUB_AGENT_STOPS_DIR = "sub_agent_stops"
+_ASKED_AGAIN_DIR = "asked_again"
 SUB_AGENT_STOP_CONFIRMED = "confirmed"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
@@ -1859,6 +1860,33 @@ def read_sub_agent_stop(bridge_dir: Path, cascade_id: str) -> str | None:
         return None
     state = data.get("state") if data is not None else None
     return state if isinstance(state, str) and state else None
+
+
+def note_asked_again(bridge_dir: Path, first_card_id: str, attempt: int) -> None:
+    """
+    Note that the answer to a card was lost, for a reader that starts anew.
+
+    The server keeps the answer it has for a card's id, so the next card needs another id.
+
+    :param first_card_id: Elicitation id of the request's first card.
+    :param attempt: How often the request has now been asked again.
+    """
+    path = bridge_dir / _ASKED_AGAIN_DIR / f"{first_card_id}.json"
+    try:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        _write_private_json(path, {"attempt": attempt})
+    except OSError:
+        _logger.warning("Could not note a lost answer to agy in %s", bridge_dir, exc_info=True)
+
+
+def read_asked_again(bridge_dir: Path, first_card_id: str) -> int:
+    """Return how often a request was asked again, by this reader or one before it."""
+    try:
+        data = _read_owned_json_object(bridge_dir / _ASKED_AGAIN_DIR / f"{first_card_id}.json")
+    except OSError:
+        return 0
+    attempt = data.get("attempt") if data is not None else None
+    return attempt if isinstance(attempt, int) else 0
 
 
 def read_confirmed_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str] | None:

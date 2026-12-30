@@ -277,8 +277,16 @@ def _merge_is_multi_select(
 
 
 def is_step(step: dict[str, object], trajectory_id: str, step_index: int) -> bool:
-    """Whether *step* is the one with these ids; agy leaves out the index 0."""
-    return _trajectory_id(step) == trajectory_id and (_step_index(step) or 0) == step_index
+    """
+    Whether *step* is the one with these ids.
+
+    agy leaves out the index 0. A person's message never has one, so it is no match.
+    """
+    return (
+        step.get("type") != _TYPE_USER_INPUT
+        and _trajectory_id(step) == trajectory_id
+        and (_step_index(step) or 0) == step_index
+    )
 
 
 def is_waiting(step: dict[str, object]) -> bool:

@@ -130,6 +130,19 @@ def _status_row_wrapped(screen: str, _into: float) -> str:
     return "\n".join([*rows, footer[:-5], footer[-5:]])
 
 
+def _torn(screen: str, _into: float) -> str:
+    """The old screen in a narrower pane, its rules wrapped and agy's spinner over the ``>``.
+
+    Captured from agy 1.6.1 and 1.6.5 during a turn. The last sent message is then the only
+    prompt row between two rules.
+    """
+    rows = []
+    for row in screen.splitlines():
+        rows += [row, row[:12]] if row == keys._RULE else [row.replace("> ", "⢿ ", 1)]
+    sent = f"{keys._RULE}\n> an earlier message\n\n  Working on it\n⡿ Generating..."
+    return "\n".join([sent, *rows])
+
+
 @pytest.fixture
 def agy(monkeypatch: pytest.MonkeyPatch) -> _ResizedAgy:
     return _start(monkeypatch)
@@ -202,6 +215,21 @@ def test_a_gap_at_any_read_changes_nothing_that_is_sent(
             if agy.sent() != undisturbed.sent():
                 wrong[read] = f"sent {agy.sent()}"
     assert not wrong, f"of {undisturbed.reads} reads"
+
+
+def test_a_draft_hidden_by_a_torn_screen_is_still_sent(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path
+) -> None:
+    """A draft that a half-drawn screen does not show has not left agy's box."""
+    undisturbed = _start(monkeypatch)
+    undisturbed.running = True
+    keys._message(bridge_dir)
+
+    for read in range(1, undisturbed.reads + 1):
+        agy = _start(monkeypatch)
+        keys._set(agy, running=True, gap_from_read=read, frame=_torn)
+        keys._message(bridge_dir)
+        assert agy.sent() == undisturbed.sent(), f"torn at read {read}"
 
 
 @pytest.mark.parametrize("read_s", [0.005, 0.02, 0.05])

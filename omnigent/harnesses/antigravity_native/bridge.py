@@ -3774,21 +3774,28 @@ def _agy_is_cut_mode_hint(box_rows: list[str], rules: tuple[str, str], footer: l
     Return whether a framed box holds only a mode hint that agy cut to a narrow pane.
 
     agy ends a hint that does not fit with ``...``, exactly one column short of the
-    pane's width, which the box's *rules* show. Less of it than its mode name could be
-    any short draft.
+    pane's width, which the box's *rules* show. An idle agy draws its *footer* hint only
+    beside an empty box, so the hint's mode name is enough, e.g. ``> Auto mode:...``.
+    During a turn the footer proves nothing, so the hint's next word must show too.
     """
-    # A draft typed exactly like the cut hint looks the same, but agy draws no idle footer
-    # while its box holds a draft. It draws none during a turn either, so the hint blocks then.
+    # Known gap: a draft typed exactly like the cut hint during a turn looks the same.
+    if any(_AGY_IDLE_MARKER in row for row in footer):
+        words_needed = 2
+    elif any(_AGY_ACTIVE_MARKER in row for row in footer):
+        words_needed = 3
+    else:
+        return False
     row = box_rows[0].rstrip()
     kept = row[2:-3]
     return (
         row.startswith("> ")
         and row.endswith("...")
-        and "mode:" in kept
-        and any(hint.startswith(kept) for hint in _AGY_MODE_PLACEHOLDERS)
+        and any(
+            hint.startswith(kept) and kept.startswith(" ".join(hint.split()[:words_needed]))
+            for hint in _AGY_MODE_PLACEHOLDERS
+        )
         and not any(other.strip() for other in box_rows[1:])
         and all(len(rule.rstrip()) == len(row) + 1 for rule in rules)
-        and any(_AGY_IDLE_MARKER in footer_row for footer_row in footer)
     )
 
 

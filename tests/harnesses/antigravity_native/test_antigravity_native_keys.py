@@ -473,3 +473,21 @@ def test_the_first_submit_key_dates_the_delivery(
     assert len(pressed_at) == ignored_enters + 1
     assert budget.submitted_at is not None
     assert began < budget.submitted_at <= pressed_at[0]
+
+
+@pytest.mark.parametrize(
+    ("sent", "recorded"),
+    [
+        ("one\r\ntwo\rthree\n", "one\ntwo\nthree"),
+        ("a\tb\n\tcode", "a    b\n    code"),
+        ("  end  \n  in  \n", "end  \n  in"),
+        ("bell\x07 \x1b[31mred\x7f nel\x85 vt\x0b", "bell [31mred nel vt"),
+        ("äöü e\u0301 😀 \u200b\ufeff\u2028\xa0x", "äöü e\u0301 😀 \u200b\ufeff\u2028\xa0x"),
+        ("[Attached: /tmp/a.png]\nlook", "[Attached: /tmp/a.png]\nlook"),
+    ],
+    ids=["line-ends", "tabs", "blanks", "controls", "unicode", "attachment"],
+)
+def test_the_text_agy_records_for_a_message(sent: str, recorded: str) -> None:
+    """As three versions of agy recorded it."""
+    assert bridge.recorded_text(sent) == recorded
+    assert bridge.recorded_text(recorded) == recorded

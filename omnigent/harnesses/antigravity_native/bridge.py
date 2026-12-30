@@ -2774,8 +2774,8 @@ class AgyFenceWaitBudget:
     """
     Share a bound across lock waits without charging readiness or typing.
 
-    :param submitted_at: Set just before the delivery's first submit key. agy records the
-        message no earlier. A later key only repeats one that agy may already have taken.
+    :param submitted_at: Set with the delivery's first submit key; agy records the message no
+        earlier. A later key only repeats one that agy may already have taken.
     """
 
     remaining_s: float
@@ -2800,12 +2800,12 @@ def _fenced_type_into_agy(
     stop: threading.Event | None,
     fence_budget: AgyFenceWaitBudget | None,
     submitted: bool = False,
-    draft: bool = False,
+    unsent_at: datetime | None = None,
 ) -> bool:
     """
     Recheck Stop and send one key without a concurrent cancellation RPC.
 
-    :param draft: Whether the key is the first that submits a draft.
+    :param unsent_at: For the first key that submits a draft: when agy did not have it yet.
     :returns: ``False`` when another holder had the lock: it was waited for, but nothing was
         typed, since the screen the key was meant for is old. Judge the screen again, then retry.
     """
@@ -2815,7 +2815,7 @@ def _fenced_type_into_agy(
     def failure() -> RuntimeError:
         if submitted:
             return AgyDeliveryStoppedAfterSubmitError("agy cancellation is still pending")
-        if draft:
+        if unsent_at is not None:
             return AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         return AgyMessageNotSentError("agy cancellation is still pending")
 
@@ -2838,8 +2838,8 @@ def _fenced_type_into_agy(
             raise failure()
         _raise_if_stopped(stop, submitted=submitted)
         if not waited:
-            if draft and budget.submitted_at is None:
-                budget.submitted_at = datetime.now(UTC)
+            if unsent_at is not None and budget.submitted_at is None:
+                budget.submitted_at = unsent_at
             _type_into_agy(bridge_dir, socket_path, *args)
         return not waited
     finally:
@@ -2937,6 +2937,18 @@ def _paste_payload_bytes(text: str) -> bytes:
             continue
         body.extend(ch.encode("utf-8"))
     return bytes(body)
+
+
+def recorded_text(content: str) -> str:
+    """
+    Return the text of the input that agy records for a pasted message.
+
+    Measured on agy 1.5.25, 1.6.1 and 1.6.6 with some 30 kinds of text, up to 1,500 lines:
+    agy turns a tab into four blanks and drops DEL and the C1 controls. The rest is
+    :func:`_paste_payload_bytes`'s doing.
+    """
+    text = _paste_payload_bytes(content).decode().replace("\r", "\n").replace("\t", " " * 4)
+    return re.sub(r"[\x7f-\x9f]", "", text).strip()
 
 
 def _submit_needles(content: str) -> list[str]:
@@ -3516,6 +3528,7 @@ def _type_first_submit_key(
     tmux_target: str,
     key: str,
     *,
+    unsent_at: datetime,
     stop: threading.Event | None,
     fence_budget: AgyFenceWaitBudget | None = None,
 ) -> bool:
@@ -3526,6 +3539,7 @@ def _type_first_submit_key(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param key: The submit key, ``"Enter"`` or :data:`_AGY_STEER_KEY`.
+    :param unsent_at: When agy did not have the message yet.
     :param stop: Set when the turn is interrupted, or ``None``.
     :returns: See :func:`_fenced_type_into_agy`.
     :raises AgyMessageNotSentError: When the trust-menu note cannot be dropped first.
@@ -3545,7 +3559,7 @@ def _type_first_submit_key(
         key,
         stop=stop,
         fence_budget=fence_budget,
-        draft=True,
+        unsent_at=unsent_at,
     )
 
 
@@ -3603,6 +3617,7 @@ def _submit_and_verify(
     draft_seen: bool = False,
     extra_needles: tuple[str, ...] = (),
     pasted: str = "",
+    pasted_at: datetime | None = None,
     stop: threading.Event | None = None,
     fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
@@ -3636,6 +3651,7 @@ def _submit_and_verify(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param pasted: First line of the pasted message, see :func:`_agy_prompt_row_at`.
+    :param pasted_at: Just before the paste.
     :param stop: Set when the turn is interrupted; checked before each submit key.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before the first submit key.
@@ -3672,6 +3688,7 @@ def _submit_and_verify(
     while True:
         with _before_submit():
             require_alive(submitted=False)
+            looked_at = datetime.now(UTC)
             # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
             pane = _pane_after_paste(
                 bridge_dir,
@@ -3708,6 +3725,8 @@ def _submit_and_verify(
             socket_path,
             tmux_target,
             _AGY_STEER_KEY if running else "Enter",
+            # agy may have taken a paste that never showed as a turn of its own.
+            unsent_at=looked_at if shown else (pasted_at or looked_at),
             stop=stop,
             fence_budget=fence_budget,
         ):
@@ -3800,6 +3819,7 @@ class _PastedDraft:
     extra_needles: tuple[str, ...]
     # The message's first line, which agy's prompt row shows, e.g. ``1. run the tests``.
     pasted: str
+    pasted_at: datetime
 
 
 def _paste_and_submit(
@@ -3856,6 +3876,7 @@ def _paste_and_submit(
             draft_seen=draft.draft_seen,
             extra_needles=draft.extra_needles,
             pasted=draft.pasted,
+            pasted_at=draft.pasted_at,
             stop=stop,
             fence_budget=fence_budget,
         )
@@ -4114,6 +4135,7 @@ def _paste_draft(
         _raise_if_stopped(stop)
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
         _raise_if_stopped(stop)
+        pasted_at = datetime.now(UTC)
         while not _fenced_type_into_agy(
             bridge_dir,
             socket_path,
@@ -4128,6 +4150,7 @@ def _paste_draft(
             fence_budget=fence_budget,
         ):
             baseline_region = _empty_box()
+            pasted_at = datetime.now(UTC)
     finally:
         if paste_path is not None:
             with contextlib.suppress(OSError):
@@ -4181,7 +4204,7 @@ def _paste_draft(
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
     time.sleep(_PASTE_SETTLE_S)
-    return _PastedDraft(needle, baseline_region, draft_seen, extra_needles, pasted)
+    return _PastedDraft(needle, baseline_region, draft_seen, extra_needles, pasted, pasted_at)
 
 
 def inject_user_message_via_tui(

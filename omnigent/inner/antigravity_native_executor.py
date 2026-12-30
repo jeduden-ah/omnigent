@@ -96,6 +96,7 @@ from omnigent.harnesses.antigravity_native.interrupt import (
     SubAgentStops,
     SubmittedMessage,
     agy_has_exited,
+    inputs_since,
     stop_running_agy_turn,
 )
 from omnigent.harnesses.antigravity_native.reader import (
@@ -334,6 +335,7 @@ class AntigravityNativeExecutor(Executor):
         self._deliveries = 0
         self._last_delivery_typed_at: datetime | None = None
         self._last_delivery_conversation_id = ""
+        self._last_delivery_text = ""
         self._last_delivery_began = 0.0
         # Set by interrupt_session, so a stopped turn stops waiting on agy.
         self._turn_interrupt: _TurnInterrupt | None = None
@@ -600,9 +602,7 @@ class AntigravityNativeExecutor(Executor):
         latest = self._last_delivery_typed_at
         if latest is not None and turn.typed_at is not None and latest >= turn.typed_at:
             # agy never records its own commands, so after one alone there is nothing to await.
-            stop = partial(
-                stop, message=SubmittedMessage(latest, self._last_delivery_conversation_id)
-            )
+            stop = partial(stop, message=self._last_message(latest))
             if turn.running_cascade_id is None:
                 self._wait_for_agys_conversation(turn, deadline)
         if turn.running_cascade_id is None:
@@ -1040,6 +1040,14 @@ class AntigravityNativeExecutor(Executor):
                             # The outcome may predate a steer delivered during the read.
                             idle_reads = 0
                             outcome_unread_since = None
+                        elif (
+                            steps is not None
+                            and interrupt.requested.is_set()
+                            and not agy_command
+                            and self._only_others_typed(steps, typed_at)
+                        ):
+                            # The message may still start.
+                            idle_reads = 0
                         elif steps is not None:
                             if _turn_cancelled(steps):
                                 return TurnCancelled()
@@ -1242,28 +1250,52 @@ class AntigravityNativeExecutor(Executor):
                 return await self._type_into_agy(
                     text, stop=stop, fence_budget=fence_budget
                 ), self._deliveries
-            previous = (self._deliveries, self._last_delivery_typed_at, self._last_delivery_began)
+            previous = self._last_delivery()
             self._deliveries += 1
             self._last_delivery_typed_at = datetime.now(UTC)
             self._last_delivery_began = time.monotonic()
+            self._last_delivery_text = text
             try:
                 failure = await self._type_into_agy(text, stop=stop, fence_budget=fence_budget)
             except AgyDeliveryStoppedError:
-                self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
-                    previous
-                )
+                self._restore_last_delivery(previous)
                 raise
             finally:
                 if fence_budget.submitted_at is not None:
                     self._last_delivery_typed_at = fence_budget.submitted_at
             if failure is not None and failure.undelivered:
                 # agy cannot have recorded it, so the input agy may have still identifies the turn.
-                self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
-                    previous
-                )
+                self._restore_last_delivery(previous)
             return failure, self._deliveries
         finally:
             self._send_lock.release()
+
+    def _last_message(self, submitted_at: datetime) -> SubmittedMessage:
+        return SubmittedMessage(
+            submitted_at, self._last_delivery_conversation_id, self._last_delivery_text
+        )
+
+    def _only_others_typed(self, steps: list[dict[str, object]], typed_at: datetime) -> bool:
+        """Whether agy recorded input since the latest message, but not that message."""
+        message = self._last_message(self._last_delivery_typed_at or typed_at)
+        inputs = inputs_since(steps, message.submitted_at)
+        return any(inputs) and not message.among(inputs)
+
+    def _last_delivery(self) -> tuple[int, datetime | None, float, str]:
+        return (
+            self._deliveries,
+            self._last_delivery_typed_at,
+            self._last_delivery_began,
+            self._last_delivery_text,
+        )
+
+    def _restore_last_delivery(self, previous: tuple[int, datetime | None, float, str]) -> None:
+        (
+            self._deliveries,
+            self._last_delivery_typed_at,
+            self._last_delivery_began,
+            self._last_delivery_text,
+        ) = previous
 
     async def _type_into_agy(
         self, text: str, *, stop: threading.Event, fence_budget: AgyFenceWaitBudget

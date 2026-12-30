@@ -25,6 +25,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_tmux_info,
     record_confirmed_agy_interrupt,
     record_pending_agy_interrupt,
+    recorded_text,
 )
 from omnigent.harnesses.antigravity_native.reader import (
     _cascade_is_idle,
@@ -46,6 +47,7 @@ from omnigent.harnesses.antigravity_native.rpc import (
     get_trajectory_steps,
     resolve_language_server_port,
 )
+from omnigent.harnesses.antigravity_native.steps import _user_input_text
 
 _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
 _CASCADE_RUN_STATUS_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
@@ -129,12 +131,18 @@ class SubmittedMessage:
     """
     A message typed into agy.
 
-    :param submitted_at: Just before its submit key; agy records it no earlier.
+    :param submitted_at: Before its submit key; agy records it no earlier.
     :param conversation_id: The session's conversation when it was typed.
+    :param text: What was typed.
     """
 
     submitted_at: datetime
     conversation_id: str
+    text: str
+
+    def among(self, inputs: list[str]) -> bool:
+        """Whether agy recorded the message as one of *inputs*, as :func:`inputs_since` reads."""
+        return recorded_text(self.text) in inputs
 
     def cascade_id(self, summaries: dict[str, object]) -> str | None:
         """
@@ -354,7 +362,7 @@ def _is_newer_input(summary: object, input_time: str | None) -> bool:
 
 
 def _input_of_finished_message(
-    summaries: dict[str, object], message: SubmittedMessage
+    port: int, summaries: dict[str, object], message: SubmittedMessage, *, deadline: float
 ) -> tuple[str, str] | None:
     """Return the cascade and recorded input of *message* once agy is idle after running it."""
     cascade_id = message.cascade_id(summaries)
@@ -368,28 +376,41 @@ def _input_of_finished_message(
         or recorded_at is None
         or recorded_at < message.submitted_at
         or not _cascade_is_idle(summaries, cascade_id)
+        or not message.among(_read_inputs_since(port, cascade_id, message, deadline=deadline))
     ):
         return None
     return cascade_id, recorded
 
 
-def _is_the_message(
-    port: int, cascade_id: str, submitted_at: datetime, *, deadline: float
-) -> bool:
-    """Whether agy's latest input is the message submitted then, and none typed later."""
+def _read_inputs_since(
+    port: int, cascade_id: str, message: SubmittedMessage, *, deadline: float
+) -> list[str]:
+    """Read :func:`inputs_since` from agy; empty when it cannot be read."""
     try:
         steps = get_trajectory_steps(
             port, cascade_id, timeout_s=max(0.01, deadline - time.monotonic())
         )
     except (httpx.HTTPError, ValueError):
-        return False
-    inputs = [step.get("metadata") for step in steps if _is_user_turn_step(step)]
-    recorded = [
-        _parse_activity_timestamp(metadata.get("createdAt"))
-        for metadata in inputs
-        if isinstance(metadata, dict)
-    ]
-    return sum(at is None or at >= submitted_at for at in recorded) == 1
+        return []
+    return inputs_since(steps, message.submitted_at)
+
+
+def inputs_since(steps: list[dict[str, object]], submitted_at: datetime) -> list[str]:
+    """
+    Return the text of each input that agy recorded since a message was submitted.
+
+    None need be that message: a person types in the terminal too, and agy can answer a
+    message with a notice instead of recording it. Only the text tells.
+    """
+    since: list[str] = []
+    for step in steps:
+        metadata = step.get("metadata")
+        if not _is_user_turn_step(step) or not isinstance(metadata, dict):
+            continue
+        at = _parse_activity_timestamp(metadata.get("createdAt"))
+        if at is None or at >= submitted_at:
+            since.append(recorded_text(_user_input_text(step.get("userInput"))))
+    return since
 
 
 def _stop_with_lock(
@@ -487,7 +508,12 @@ def _stop_with_lock(
                 wait_for_running
                 and not cancel_sent
                 and message is not None
-                and (finished := _input_of_finished_message(summaries, message)) is not None
+                and (
+                    finished := _input_of_finished_message(
+                        port, summaries, message, deadline=deadline
+                    )
+                )
+                is not None
             ):
                 target_cascade_id, finished_input = finished
                 if not still_owned():
@@ -583,12 +609,17 @@ def _stop_with_lock(
                     and message is not None
                     and target_cascade_id is not None
                     and target_cascade_id == message.cascade_id(summaries)
-                    and _is_the_message(
-                        port, target_cascade_id, message.submitted_at, deadline=deadline
-                    )
                 ):
-                    stop_time = datetime.now(UTC)
-                    interrupted_at = stop_time.isoformat()
+                    since = _read_inputs_since(port, target_cascade_id, message, deadline=deadline)
+                    if not message.among(since):
+                        # Not this Stop's to end. The message may still start after it.
+                        time.sleep(
+                            min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic()))
+                        )
+                        continue
+                    if message.among(since[-1:]) and not message.among(since[:-1]):
+                        stop_time = datetime.now(UTC)
+                        interrupted_at = stop_time.isoformat()
                 if (
                     parsed_input is None
                     or parsed_input >= stop_time

@@ -3629,7 +3629,7 @@ def test_only_an_idle_agy_of_this_session_is_done_with_the_message(
         tmp_path,
         deadline=time.monotonic() + 0.5,
         wait_for_running=True,
-        message=SubmittedMessage(typed_at, _CONVERSATION_ID),
+        message=SubmittedMessage(typed_at, _CONVERSATION_ID, agy.text),
         should_cancel=lambda: why != "not-ours",
     )
 
@@ -3832,6 +3832,40 @@ def test_stop_spares_a_prompt_typed_after_a_message_agy_never_recorded(
 
     assert agy.cancels == []
     assert outcome is InterruptOutcome.FAILED, "the message may still start"
+
+
+def test_stop_after_a_steer_that_was_never_sent_looks_for_the_message_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy never got the steer, so its text must not stand for the message agy has."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    executor = _executor(tmp_path)
+
+    def _refuse() -> None:
+        agy.text = "the message"
+        raise AgyMessageNotSentError("agy's input box is gone")
+
+    async def _drive() -> InterruptOutcome:
+        typed = threading.Event()
+
+        def _inject(*_args: object, content: str, **_kwargs: object) -> None:
+            typed.set()
+            if content == "the steer":
+                _refuse()
+
+        monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+        turn = asyncio.create_task(_run(executor, "the message"))
+        assert await asyncio.to_thread(typed.wait, 10)
+        assert not await executor.enqueue_session_message("main", "the steer")
+        _Pressed(monkeypatch, lambda: setattr(agy, "starts_at", time.monotonic() + 0.8))
+        outcome = await executor.interrupt_session_outcome("main")
+        await asyncio.wait_for(turn, timeout=5)
+        return outcome
+
+    assert asyncio.run(_drive()) is InterruptOutcome.INTERRUPTED
+    assert agy.cancels == [_CONVERSATION_ID]
 
 
 @pytest.mark.parametrize("ends", [False, True], ids=["earlier-one-runs-on", "earlier-one-ends"])
@@ -5318,7 +5352,12 @@ def test_cancel_cannot_land_between_stop_check_and_submit_key(
     def submit() -> None:
         try:
             bridge._type_first_submit_key(
-                tmp_path, "socket", "main", "Enter", stop=threading.Event()
+                tmp_path,
+                "socket",
+                "main",
+                "Enter",
+                unsent_at=datetime.now(UTC),
+                stop=threading.Event(),
             )
         except Exception as exc:
             errors.append(exc)
@@ -5418,7 +5457,7 @@ def test_exhausted_key_fence_preserves_delivery_classification(
                 "Enter",
                 stop=threading.Event(),
                 fence_budget=bridge.AgyFenceWaitBudget(0.05),
-                draft=stage == "draft",
+                unsent_at=datetime.now(UTC) if stage == "draft" else None,
                 submitted=stage == "submitted",
             )
     assert type(raised.value) is error
@@ -5496,7 +5535,9 @@ def test_stop_requested_while_waiting_for_key_fence_types_nothing(
 
     def submit() -> None:
         try:
-            bridge._type_first_submit_key(tmp_path, "socket", "main", "Enter", stop=stop)
+            bridge._type_first_submit_key(
+                tmp_path, "socket", "main", "Enter", unsent_at=datetime.now(UTC), stop=stop
+            )
         except Exception as exc:
             errors.append(exc)
 

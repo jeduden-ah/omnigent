@@ -318,6 +318,30 @@ async def test_an_answer_to_the_waiting_request_arrives_once(
     assert web.errors == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "second", "result"), _CASES)
+async def test_a_menu_that_shows_late_still_gets_its_answer(
+    agy: _Agy,
+    web: _Web,
+    monkeypatch: pytest.MonkeyPatch,
+    first: _Request,
+    second: _Request,
+    result: dict[str, Any],
+) -> None:
+    """The step waits, and for a second only the input box is on screen."""
+    del second
+    agy.waiting = [first]
+    shows_at = agy.clock.now + 1.0
+    shown = agy.shown
+    monkeypatch.setattr(agy, "shown", lambda: shown() if agy.clock.now >= shows_at else [])
+
+    await web.answer(result)
+
+    assert agy.waiting == []
+    assert len(agy.pressed) == 1
+    assert web.errors == []
+
+
 _LONG = "make test ARGS='--only the-slow-ones --twice --verbose'"
 
 

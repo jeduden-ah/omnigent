@@ -5755,39 +5755,36 @@ def test_cut_hint_fixture_matches_what_agy_drew() -> None:
     assert _cut_to_pane(accept_edits, 50) == "> Accept-edits mode: file edits auto-approved ..."
 
 
-@_FRAMED
 @_CUT_HINTS
 def test_a_mode_hint_cut_by_a_narrow_pane_is_an_empty_box(
-    tmp_path: Path, _fast_tmux_timeouts: None, hint_row: str, width: int, framed: bool
+    tmp_path: Path, _fast_tmux_timeouts: None, hint_row: str, width: int
 ) -> None:
-    pane = _agy_box_pane([_cut_to_pane(hint_row, width)], width, framed=framed)
+    pane = _agy_box_pane([_cut_to_pane(hint_row, width)], width)
 
     assert not _mod._agy_box_holds_draft(pane)
     assert _mod._pane_with_empty_input_box(tmp_path, _AGY_SOCKET, "main", pane) == pane
 
 
-@_FRAMED
 @_CUT_HINTS
-def test_a_cut_mode_hint_is_not_a_rendered_paste(hint_row: str, width: int, framed: bool) -> None:
-    pane = _agy_box_pane([_cut_to_pane(hint_row, width)], width, framed=framed)
-    baseline = _mod._agy_input_region(_agy_box_pane([">"], width, framed=framed))
+def test_a_cut_mode_hint_is_not_a_rendered_paste(hint_row: str, width: int) -> None:
+    pane = _agy_box_pane([_cut_to_pane(hint_row, width)], width)
+    baseline = _mod._agy_input_region(_agy_box_pane([">"], width))
 
     assert not _mod._draft_in_input_region(pane, "", baseline)
     # A message that happens to repeat the hint's words has not rendered either.
     assert not _mod._draft_in_input_region(pane, hint_row[2:12], baseline)
 
 
-@_FRAMED
 def test_a_message_is_delivered_to_a_box_with_a_cut_mode_hint(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, framed: bool
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
 ) -> None:
     """The pane as it was when chat messages were refused, 65 columns wide."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    empty = _agy_box_pane([_CUT_AUTO_HINT_ROW], 65, framed=framed)
+    empty = _agy_box_pane([_CUT_AUTO_HINT_ROW], 65)
     agy_pane.screen = empty
     agy_pane.reactions = {
-        "paste-buffer": _agy_box_pane(["> Reply with exactly WORKING"], 65, framed=framed),
+        "paste-buffer": _agy_box_pane(["> Reply with exactly WORKING"], 65),
         # The box is empty again, so agy draws the hint again.
         "Enter": empty.replace("? for shortcuts", "esc to cancel  "),
     }
@@ -5833,6 +5830,39 @@ def test_a_draft_that_resembles_a_cut_mode_hint_still_blocks_delivery(
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = _agy_box_pane(rows, width, framed=framed)
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        # The pane may be 80 columns wide: nothing on screen says so.
+        pytest.param("> Auto mode:...\n? for shortcuts", id="short-draft"),
+        *(
+            pytest.param(
+                _agy_box_pane([_cut_to_pane(f"> {hint}", width)], width, framed=False),
+                id=f"{hint.split(' ')[0]}-{width}-no-rules",
+            )
+            for hint in _AGY_MODE_PLACEHOLDER_ROWS
+            for width in (len(f"> {hint}"), 40, 24)
+        ),
+        # agy leaves exactly one column free.
+        pytest.param(_agy_box_pane([_CUT_AUTO_HINT_ROW], 64), id="as-wide-as-the-rules"),
+        pytest.param(_agy_box_pane([_CUT_AUTO_HINT_ROW], 66), id="two-columns-short"),
+        pytest.param(_agy_box_pane([_CUT_AUTO_HINT_ROW], 68), id="four-columns-short"),
+    ],
+)
+def test_a_cut_mode_hint_needs_rules_one_column_wider(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, pane: str
+) -> None:
+    """Only the box's rules show the pane's width; without them a cut hint may be a draft."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = pane
 
     with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)

@@ -61,7 +61,12 @@ from omnigent.harnesses.antigravity_native.rpc import (
     AntigravityRpcError,
     handle_user_interaction,
 )
-from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
+from omnigent.harnesses.antigravity_native.steps import (
+    PendingInteraction,
+    is_step,
+    is_waiting,
+    pending_interaction,
+)
 from omnigent.server.routes._antigravity_elicitation import (
     SUGGESTED_RULE,
     to_elicitation_params,
@@ -119,10 +124,11 @@ class Deliver(Protocol):
 
 
 # Tells the person in the chat that their answer did not arrive: elicitation id, message.
+# Must not wait for the server: the next card and a stopping reader wait for it.
 ReportUndelivered = Callable[[str, str], Awaitable[None]]
 
 # How long agy may take to end the step it was answered, and how long a refused answer is
-# sent again; 1.6.1 and 1.6.5 took under 0.1 s.
+# sent again or a step that cannot be read is read again; 1.6.1 and 1.6.5 took under 0.1 s.
 _ANSWER_TAKEN_WAIT_S = 3.0
 _ANSWER_TAKEN_POLL_S = 0.1
 
@@ -193,23 +199,22 @@ class _Step(enum.Enum):
 
 
 async def _read_step(get_steps: GetSteps, interaction: PendingInteraction) -> _Step:
-    """Read what agy does with the step of *interaction*; any failure is ``UNKNOWN``."""
+    """Read what agy does with the step of *interaction*; ``UNKNOWN`` unless agy shows it."""
     try:
         for step in await get_steps():
+            if not is_step(step, interaction["trajectory_id"], interaction["step_index"]):
+                continue
+            if not is_waiting(step):
+                # A step without a status says nothing.
+                return _Step.OVER if step.get("status") else _Step.UNKNOWN
             waiting = pending_interaction(step)
-            if waiting is not None and (waiting["trajectory_id"], waiting["step_index"]) == (
-                interaction["trajectory_id"],
-                interaction["step_index"],
-            ):
-                same = (waiting["kind"], waiting["spec"]) == (
-                    interaction["kind"],
-                    interaction["spec"],
-                )
-                return _Step.WAITS if same else _Step.ASKS_OTHER
+            if waiting is None:
+                return _Step.UNKNOWN
+            same = (waiting["kind"], waiting["spec"]) == (interaction["kind"], interaction["spec"])
+            return _Step.WAITS if same else _Step.ASKS_OTHER
     except Exception as exc:
         _logger.warning("agy step %d state unreadable: %r", interaction["step_index"], exc)
-        return _Step.UNKNOWN
-    return _Step.OVER
+    return _Step.UNKNOWN
 
 
 def _requested_text(interaction: PendingInteraction) -> str:
@@ -237,23 +242,26 @@ _WHAT_NOW = {
 }
 
 
-def _undelivered_message(interaction: PendingInteraction, step: _Step, *, sent: bool) -> str:
+def _undelivered_message(
+    interaction: PendingInteraction, step: _Step, *, taken: bool | None
+) -> str:
     """
     What the chat says about an answer that is not known to have reached agy.
 
     :param step: What agy does with the answered step now.
-    :param sent: Whether agy may have received the answer.
+    :param taken: Whether agy took the answer, ``None`` when that is unknown.
     """
     asked = " ".join(_requested_text(interaction).split()) or "a permission"
     if len(asked) > _QUOTED_REQUEST_CHARS:
         asked = f"{asked[:_QUOTED_REQUEST_CHARS]}…"
     over = (
-        "look in the Terminal for what it did."
-        if sent
-        else "it was answered elsewhere or timed out. If agy asks again, so does Omnigent."
+        "it was answered elsewhere or timed out. If agy asks again, so does Omnigent."
+        if taken is False
+        else "look in the Terminal for what it did."
     )
     state = _WHAT_NOW.get(step, f"agy no longer waits for it: {over}")
-    outcome = "may not have reached" if sent and step is not _Step.WAITS else "did not reach"
+    lost = taken is False or (taken and step is _Step.WAITS)
+    outcome = "did not reach" if lost else "may not have reached"
     return f"Your answer to this request {outcome} agy: {asked}\n\n{state}"
 
 
@@ -261,14 +269,20 @@ async def _send_answer(
     send: Callable[[], Awaitable[None]], read_step: Callable[[], Awaitable[_Step]]
 ) -> tuple[bool | None, _Step]:
     """
-    Send one answer, again while agy refuses it but still waits, and see what agy does.
+    Send one answer once agy is seen to wait for it, and see what agy does with the step.
+
+    An answer agy refused is sent again while agy still waits. After a lost reply it is not,
+    since agy may have acted on it.
 
     :returns: Whether agy took the call, ``None`` when that is unknown, and its step then.
     """
     give_up = time.monotonic() + _ANSWER_TAKEN_WAIT_S
     taken: bool | None = False
     while True:
-        if not taken:
+        step = await read_step()
+        if step in (_Step.OVER, _Step.ASKS_OTHER):
+            return taken, step
+        if step is _Step.WAITS and taken is False:
             try:
                 await send()
                 taken = True
@@ -278,13 +292,11 @@ async def _send_answer(
                     isinstance(exc, AntigravityRpcError)
                     and _INPUT_NOT_REGISTERED in str(exc).lower()
                 )
-                if not refused:
-                    # The reply may have got lost after agy acted on the answer.
-                    return None, await read_step()
-        step = await read_step()
-        # Not taken and not known to wait: another call could answer something else.
-        settled = step is not _Step.WAITS and (not taken or step is not _Step.UNKNOWN)
-        if settled or time.monotonic() >= give_up:
+                taken = False if refused else None
+            if taken is not False:
+                give_up = time.monotonic() + _ANSWER_TAKEN_WAIT_S
+                continue
+        if time.monotonic() >= give_up:
             return taken, step
         await asyncio.sleep(_ANSWER_TAKEN_POLL_S)
 
@@ -358,10 +370,14 @@ async def bridge_interaction(
     async def _step() -> _Step:
         return await _read_step(get_steps, pending)
 
-    taken: bool | None = False
-    step = await _step()
-    if step is _Step.WAITS:
+    try:
         taken, step = await _send_answer(_send, _step)
+    except asyncio.CancelledError:
+        # The reader stops, so nobody will learn what agy did.
+        if report_undelivered is not None:
+            message = _undelivered_message(pending, _Step.UNKNOWN, taken=None)
+            await report_undelivered(eid, message)
+        raise
     if taken and step is _Step.OVER:
         return False
     _logger.warning(
@@ -375,6 +391,6 @@ async def bridge_interaction(
         step.value,
     )
     if report_undelivered is not None:
-        message = _undelivered_message(pending, step, sent=taken is not False)
+        message = _undelivered_message(pending, step, taken=taken)
         await report_undelivered(eid, message)
     return step is not _Step.OVER

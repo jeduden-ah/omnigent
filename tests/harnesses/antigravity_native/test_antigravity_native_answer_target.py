@@ -164,6 +164,7 @@ class _Web:
         self.cards: list[tuple[str, dict[str, Any]]] = []  # what was asked, in order
         self.notice_replies: list[int | Exception] = []  # the server's first answers to a notice
         self.notice_ids: list[object] = []
+        self.no_notice_before = 0  # cards that must show before the server takes a notice
         self.outage_after_notice = 0  # step reads that fail then
         self.log: list[str] = []  # cards and notices in the order they came
         self.stop_when: Callable[[], bool] = lambda: False  # the reader is stopped then
@@ -178,6 +179,8 @@ class _Web:
             assert event["data"]["item_type"] == "error"
             self.notice_ids.append(event["data"].get("source_id"))
             reply = self.notice_replies.pop(0) if self.notice_replies else 200
+            if len(self.cards) < self.no_notice_before:
+                reply = 503
             if isinstance(reply, Exception):
                 raise reply
             if reply == 200:
@@ -618,7 +621,7 @@ async def test_a_notice_does_not_hold_up_the_next_card(agy: _Agy, web: _Web) -> 
     request, other = _command(3, "make test"), _command(4, "make clean")
     agy.over = [request]
     agy.waiting = [other]
-    web.notice_replies = [503] * 20
+    web.no_notice_before = 2
 
     await web.answer(request, _ANSWERS["approve"])
 

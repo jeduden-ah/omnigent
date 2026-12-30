@@ -57,12 +57,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -188,6 +189,8 @@ _INTERACTION_DRAIN_PASSES = 4
 # forever. Retry a bounded number of times before giving up.
 _INTERACTION_RESCAN_POLL_ATTEMPTS = 3
 _INTERACTION_RESCAN_POLL_BACKOFF_S = 0.2
+# The pause after those attempts while a card that was answered in vain must come back.
+_INTERACTION_ASK_AGAIN_BACKOFF_S = 2.0
 
 # POST retry policy, kept identical to the transcript forwarder's so mirrored
 # items are delivered with the same transient-retry semantics. Conversation
@@ -197,8 +200,10 @@ _INTERACTION_RESCAN_POLL_BACKOFF_S = 0.2
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
 # How long a notice about a lost answer is posted; without the server no card can show either.
-_NOTICE_ATTEMPTS = 20
+_NOTICE_WAIT_S = 60.0
 _NOTICE_RETRY_DELAY_S = 2.0
+# How long a stopping reader still waits for the notices that are under way.
+_NOTICE_STOP_WAIT_S = 2.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 # Session-status edge values (mirror the transcript forwarder's vocabulary).
@@ -905,8 +910,8 @@ def _remembers_rules(bridge_dir: Path) -> bool:
     )
 
 
-def _undelivered_event(elicitation_id: str, message: str) -> OutboundEvent:
-    """Build the chat's error for the answer to *elicitation_id* that did not reach agy."""
+def _undelivered_event(source_id: str, message: str) -> OutboundEvent:
+    """Build the chat's error for an answer that did not reach agy."""
     return OutboundEvent(
         event_type="external_conversation_item",
         data={
@@ -918,10 +923,55 @@ def _undelivered_event(elicitation_id: str, message: str) -> OutboundEvent:
                 "message": message,
             },
             # The server keeps one item per id, so the notice can be posted until it has it.
-            "source_id": f"agy-answer:{elicitation_id}",
+            "source_id": source_id,
         },
         step_index=0,
     )
+
+
+@contextlib.asynccontextmanager
+async def _notice_tasks() -> AsyncIterator[set[asyncio.Task[None]]]:
+    """Hold the notices under way, which get a moment to arrive when the reader stops."""
+    tasks: set[asyncio.Task[None]] = set()
+    try:
+        yield tasks
+    finally:
+        try:
+            if tasks:
+                await asyncio.wait(tasks, timeout=_NOTICE_STOP_WAIT_S)
+        finally:
+            for task in tasks:
+                task.cancel()
+
+
+async def _post_undelivered(
+    client: httpx.AsyncClient, session: dict[str, str], elicitation_id: str, message: str
+) -> None:
+    """
+    Post the notice about one lost answer until the server has it, refuses it or time is up.
+
+    :param session: Holds the current ``session_id``, since the session can rotate meanwhile.
+    """
+    # Unique per loss: a restarted reader can lose the answer to the same card again.
+    source_id = f"agy-answer:{elicitation_id}:{uuid.uuid4().hex[:8]}"
+    event = _undelivered_event(source_id, message)
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(_NOTICE_WAIT_S):
+            while True:
+                try:
+                    response = await client.post(
+                        f"/v1/sessions/{url_component(session['session_id'])}/events",
+                        json={"type": event.event_type, "data": event.data},
+                    )
+                    if response.is_success:
+                        return
+                    if response.status_code not in _POST_RETRY_STATUS_CODES:
+                        _logger.warning("notice refused: HTTP %s", response.status_code)
+                        break
+                except Exception as exc:
+                    _logger.warning("notice not posted; retrying: %r", exc)
+                await _sleep(_NOTICE_RETRY_DELAY_S)
+    _logger.error("no notice in the chat about the lost answer to %s", elicitation_id)
 
 
 async def _post_event(
@@ -3087,11 +3137,14 @@ def _maybe_handle_interaction(
 
     state.surfaced_elicitations[key] = agy_elicitation_id(cascade_id, request)
 
+    ask_again: list[_StepKey] = []
+
     async def _run_bridge() -> None:
         if await on_pending_interaction(cascade_id, state.port, request):
             # The re-scan below shows the step again if it still waits.
             state.asked_again[key] = attempt + 1
             state.interacted.discard(key)
+            ask_again.append(key)
 
     def _clear_rescan(done: asyncio.Task[None]) -> None:
         state.interaction_rescans.discard(done)
@@ -3127,6 +3180,7 @@ def _maybe_handle_interaction(
                 cascade_id=cascade_id,
                 state=state,
                 on_pending_interaction=on_pending_interaction,
+                until_read=bool(ask_again),
             ),
             name="antigravity-interaction-rescan",
         )
@@ -3143,6 +3197,7 @@ async def _resurface_pending_interaction(
     cascade_id: str,
     state: _ReaderState,
     on_pending_interaction: OnPendingInteraction,
+    until_read: bool = False,
 ) -> None:
     """
     Re-surface a WAITING interaction the single-in-flight guard deferred.
@@ -3160,15 +3215,18 @@ async def _resurface_pending_interaction(
     :param cascade_id: agy cascade id (equal to the conversation id).
     :param state: Per-run reader state.
     :param on_pending_interaction: Async callback for a distinct interaction.
+    :param until_read: Go on until a read succeeds, since a step must be asked again. The
+        reader's teardown ends it.
     """
-    steps: list[dict[str, object]] | None = None
-    for attempt in range(_INTERACTION_RESCAN_POLL_ATTEMPTS):
+    for attempt in itertools.count():
         try:
             steps = await asyncio.to_thread(get_trajectory_steps, state.port, cascade_id)
             break
         except (httpx.HTTPError, ValueError) as exc:
-            last = attempt == _INTERACTION_RESCAN_POLL_ATTEMPTS - 1
-            _logger.warning(
+            spent = attempt >= _INTERACTION_RESCAN_POLL_ATTEMPTS - 1
+            last = spent and not until_read
+            _logger.log(
+                logging.DEBUG if attempt >= _INTERACTION_RESCAN_POLL_ATTEMPTS else logging.WARNING,
                 "agy interaction re-scan poll failed (cascade=%s, port=%s, attempt=%d/%d)%s: %r",
                 cascade_id,
                 state.port,
@@ -3181,9 +3239,9 @@ async def _resurface_pending_interaction(
             )
             if last:
                 return
-            await _sleep(_INTERACTION_RESCAN_POLL_BACKOFF_S)
-    if steps is None:  # pragma: no cover - the loop returns on the last failure
-        return
+            await _sleep(
+                _INTERACTION_ASK_AGAIN_BACKOFF_S if spent else _INTERACTION_RESCAN_POLL_BACKOFF_S
+            )
     for step in steps:
         _maybe_handle_interaction(
             step,
@@ -3991,12 +4049,15 @@ async def run_reader_with_bridge(
 
     from omnigent.cli_auth import open_server_client
 
-    async with open_server_client(
-        base_url,
-        headers=headers,
-        auth=auth,
-        timeout=httpx.Timeout(_READER_CLIENT_TIMEOUT_SECONDS),
-    ) as client:
+    async with (
+        open_server_client(
+            base_url,
+            headers=headers,
+            auth=auth,
+            timeout=httpx.Timeout(_READER_CLIENT_TIMEOUT_SECONDS),
+        ) as client,
+        _notice_tasks() as notices,
+    ):
 
         async def _on_pending(cascade_id: str, port: int, pending: PendingInteraction) -> bool:
             """Drive the interaction bridge for one WAITING interaction."""
@@ -4012,14 +4073,9 @@ async def run_reader_with_bridge(
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
             async def _report_undelivered(eid: str, message: str) -> None:
-                for attempt in range(_NOTICE_ATTEMPTS):
-                    if attempt:
-                        await _sleep(_NOTICE_RETRY_DELAY_S)
-                    # A fresh event, since the session can rotate meanwhile.
-                    event = _undelivered_event(eid, message)
-                    if await _post_event(client, current["session_id"], event):
-                        return
-                _logger.error("no notice in the chat about the lost answer to %s", eid)
+                notice = asyncio.create_task(_post_undelivered(client, current, eid, message))
+                notices.add(notice)
+                notice.add_done_callback(notices.discard)
 
             return await bridge_interaction(
                 cascade_id,

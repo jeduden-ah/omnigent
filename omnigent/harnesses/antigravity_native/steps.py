@@ -222,10 +222,10 @@ def _merge_is_multi_select(
     """
     Return a fresh copy of ``ask_block`` with ``is_multi_select`` injected.
 
-    ``requestedInteraction.askQuestion`` does not carry ``is_multi_select``; it
-    lives in ``metadata.toolCall.argumentsJson`` (a JSON-encoded string of the
-    original tool-call arguments).  This helper parses that string and merges
-    the flag into each ``questions[i]`` by index, defaulting to ``False`` when
+    agy 1.5.25 to 1.6.6 set ``isMultiSelect`` on the question itself, which counts first: a
+    read may lack the tool call, and the same question must look the same in every read.
+    Otherwise the flag comes from ``metadata.toolCall.argumentsJson`` (a JSON-encoded
+    string of the original tool-call arguments), by index, defaulting to ``False`` when
     the string is absent, malformed, or missing a particular entry.
 
     The original ``ask_block`` and ``step`` dicts are never mutated.
@@ -263,8 +263,8 @@ def _merge_is_multi_select(
         if not isinstance(q, dict):
             merged_questions.append(q)
             continue
-        is_multi_select = False
-        if i < len(args_questions):
+        is_multi_select = q.get("isMultiSelect") is True
+        if not is_multi_select and i < len(args_questions):
             aq_entry = args_questions[i]
             if isinstance(aq_entry, dict):
                 flag = aq_entry.get("is_multi_select")
@@ -274,6 +274,16 @@ def _merge_is_multi_select(
         merged_questions.append(new_q)
 
     return {**ask_block, "questions": merged_questions}
+
+
+def is_step(step: dict[str, object], trajectory_id: str, step_index: int) -> bool:
+    """Whether *step* is the one with these ids; agy leaves out the index 0."""
+    return _trajectory_id(step) == trajectory_id and (_step_index(step) or 0) == step_index
+
+
+def is_waiting(step: dict[str, object]) -> bool:
+    """Whether agy waits for a person in *step*."""
+    return step.get("status") == _STATUS_WAITING
 
 
 def pending_interaction(step: dict[str, object]) -> PendingInteraction | None:

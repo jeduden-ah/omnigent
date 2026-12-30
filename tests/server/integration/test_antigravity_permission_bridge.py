@@ -44,7 +44,8 @@ async def test_permission_consent_through_reader_and_server(
     delivered: list[dict[str, object]] = []
 
     async def get_steps() -> list[dict[str, object]]:
-        return [] if delivered else [retry]
+        now = "CORTEX_STEP_STATUS_DONE" if delivered else retry["status"]
+        return [{**step, "status": "CORTEX_STEP_STATUS_ERROR"}, {**retry, "status": now}]
 
     async def request(eid: str, params: ElicitationRequestParams) -> ElicitationResult | None:
         return await _request_agy_elicitation(

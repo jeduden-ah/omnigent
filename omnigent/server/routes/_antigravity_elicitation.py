@@ -171,6 +171,8 @@ def _suggested_persist_pattern(spec: object) -> str | None:
     ``None``: after ``regex:`` agy reads a regular expression (``regex:mkdir`` allows every
     ``mkdir``), and a lone ``*`` allows everything (1.6 drops it without a word). A ``*`` within
     other text, ``)``, quotes, ``?`` and ``[]`` are plain text to agy, so nothing is escaped.
+    That was measured for commands only. In a rule for another action a ``*`` is a wildcard
+    (``mcp(github/*)``), so those can be allowed once only.
 
     :param spec: The ``requestedInteraction.permission`` block.
     :returns: The advertised persist pattern, or ``None`` when no always-allow choice may be
@@ -179,6 +181,9 @@ def _suggested_persist_pattern(spec: object) -> str | None:
     if not isinstance(spec, dict):
         return None
     if spec.get("persistSuggestionType") != _PERSIST_SUGGESTED:
+        return None
+    resource = spec.get("resource")
+    if not isinstance(resource, dict) or resource.get("action") != "command":
         return None
     pattern = spec.get(SUGGESTED_RULE)
     if not isinstance(pattern, str) or not pattern:

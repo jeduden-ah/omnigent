@@ -1872,21 +1872,27 @@ def note_asked_again(bridge_dir: Path, first_card_id: str, attempt: int) -> None
     :param attempt: How often the request has now been asked again.
     """
     path = bridge_dir / _ASKED_AGAIN_DIR / f"{first_card_id}.json"
-    try:
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        _write_private_json(path, {"attempt": attempt})
-    except OSError:
-        _logger.warning("Could not note a lost answer to agy in %s", bridge_dir, exc_info=True)
+    for _ in range(2):
+        try:
+            _write_private_json(path, {"attempt": attempt})
+            return
+        except OSError:
+            _logger.warning("Could not note a lost answer to agy in %s", bridge_dir, exc_info=True)
 
 
 def read_asked_again(bridge_dir: Path, first_card_id: str) -> int:
-    """Return how often a request was asked again, by this reader or one before it."""
+    """
+    Return how often a request was asked again, by this reader or one before it.
+
+    A note that cannot be read gives a random number: the count is lost, and a card id used
+    before would bring back its old answer.
+    """
     try:
         data = _read_owned_json_object(bridge_dir / _ASKED_AGAIN_DIR / f"{first_card_id}.json")
-    except OSError:
+    except FileNotFoundError:
         return 0
     attempt = data.get("attempt") if data is not None else None
-    return attempt if isinstance(attempt, int) else 0
+    return attempt if isinstance(attempt, int) else secrets.randbits(62) + 1
 
 
 def read_confirmed_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str] | None:

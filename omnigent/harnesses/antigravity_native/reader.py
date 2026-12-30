@@ -1848,7 +1848,8 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
-    :param asked_again: How often a step was asked again after an answer that did not arrive.
+    :param asked_again: How often a request, by the id of its first card, was asked again
+        after an answer that did not arrive.
     :param to_ask_again: Steps whose answer did not arrive and that have no new card yet.
     :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
     :param active_turn_input_at: Its USER_INPUT step's ``createdAt`` for completion correlation.
@@ -1859,7 +1860,7 @@ class _ReaderState:
 
     seen: set[_StepKey]
     interacted: set[_StepKey]
-    asked_again: dict[_StepKey, int] = field(default_factory=dict)
+    asked_again: dict[str, int] = field(default_factory=dict)
     to_ask_again: set[_StepKey] = field(default_factory=set)
     prefixes: dict[int, str] = field(default_factory=dict)
     delta_chunks: dict[int, int] = field(default_factory=dict)
@@ -3140,16 +3141,17 @@ def _maybe_handle_interaction(
     # lightweight CLI process without eagerly pulling the server-route stack.
     from omnigent.harnesses.antigravity_native.interactions import agy_elicitation_id
 
-    attempt = state.asked_again.get(key, 0)
-    if not attempt and state.bridge_dir is not None:
-        attempt = read_asked_again(state.bridge_dir, agy_elicitation_id(cascade_id, pending))
+    first_card_id = agy_elicitation_id(cascade_id, pending)
+    attempt = state.asked_again.get(first_card_id, 0)
+    if state.bridge_dir is not None:
+        attempt = max(attempt, read_asked_again(state.bridge_dir, first_card_id))
     request: PendingInteraction = {**pending, "attempt": attempt}
     state.surfaced_elicitations[key] = agy_elicitation_id(cascade_id, request)
 
     async def _run_bridge() -> None:
         if await on_pending_interaction(cascade_id, state.port, request):
             # The re-scan below shows the step again if it still waits.
-            state.asked_again[key] = attempt + 1
+            state.asked_again[first_card_id] = attempt + 1
             state.interacted.discard(key)
             state.to_ask_again.add(key)
 

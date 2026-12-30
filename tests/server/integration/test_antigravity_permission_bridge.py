@@ -25,7 +25,11 @@ from tests.server.helpers import create_test_session, start_session_stream_colle
 async def test_permission_consent_through_reader_and_server(
     client: httpx.AsyncClient, persist: str, scope: str, changed_command: bool
 ) -> None:
-    """Only an unchanged retry may use the answer returned over the hook transport."""
+    """An answer from the web UI reaches agy only for the step whose card was answered.
+
+    agy asks again in a new step, so the first answer goes nowhere and that step's own card
+    decides, also when the command is the same.
+    """
     session = await create_test_session(client, "agy-consent-bridge")
     session_id = session["id"]
     step = json.loads(
@@ -33,8 +37,6 @@ async def test_permission_consent_through_reader_and_server(
             Path(__file__).parents[2] / "fixtures/antigravity/steps/run_command_waiting.json"
         ).read_text()
     )
-    pending = pending_interaction(step)
-    assert pending is not None
     retry = copy.deepcopy(step)
     retry["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] += 1
     if changed_command:
@@ -42,7 +44,7 @@ async def test_permission_consent_through_reader_and_server(
     delivered: list[dict[str, object]] = []
 
     async def get_steps() -> list[dict[str, object]]:
-        return [retry]
+        return [] if delivered else [retry]
 
     async def request(eid: str, params: ElicitationRequestParams) -> ElicitationResult | None:
         return await _request_agy_elicitation(
@@ -68,39 +70,42 @@ async def test_permission_consent_through_reader_and_server(
                 if event["type"] == "response.elicitation_request":
                     return event
 
-    task = asyncio.create_task(
-        bridge_interaction(
-            "test-cascade",
-            pending,
-            port=1,
-            get_steps=get_steps,
-            request_elicitation=request,
-            deliver=deliver,
+    async def answer_card(step_asking: dict[str, object], command: str) -> tuple[str, bool]:
+        """Bridge one step, accept its card for good; return the card's id and the result."""
+        interaction = pending_interaction(step_asking)
+        assert interaction is not None
+        task = asyncio.create_task(
+            bridge_interaction(
+                "test-cascade",
+                interaction,
+                port=1,
+                get_steps=get_steps,
+                request_elicitation=request,
+                deliver=deliver,
+                remembers_rules=True,
+            )
         )
-    )
-    try:
-        first = await next_prompt()
-        assert first["params"]["command"] == "pwd"
-        assert first["params"]["always_allow_pattern"] == "pwd"
-        response = await client.post(
-            f"/v1/sessions/{session_id}/elicitations/{first['elicitation_id']}/resolve",
-            json={"action": "accept", "_meta": {"persist": persist}},
-        )
-        assert response.status_code == 202, response.text
-        if changed_command:
-            second = await next_prompt()
-            assert second["elicitation_id"] != first["elicitation_id"]
-            assert second["params"]["command"] == "pwd -P"
-            assert delivered == []
+        try:
+            prompt = await next_prompt()
+            assert prompt["params"]["command"] == command
+            assert prompt["params"]["always_allow_pattern"] == "pwd"
             response = await client.post(
-                f"/v1/sessions/{session_id}/elicitations/{second['elicitation_id']}/resolve",
-                json={"action": "decline"},
+                f"/v1/sessions/{session_id}/elicitations/{prompt['elicitation_id']}/resolve",
+                json={"action": "accept", "_meta": {"persist": persist}},
             )
             assert response.status_code == 202, response.text
-        await asyncio.wait_for(task, timeout=5)
+            return prompt["elicitation_id"], await asyncio.wait_for(task, timeout=5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        first, _ = await answer_card(step, "pwd")
+        assert delivered == []
+        second, ask_again = await answer_card(retry, "pwd -P" if changed_command else "pwd")
+        assert second != first
+        assert not ask_again
         allowed = {"allow": True, "scope": scope, "persistGrants": {"allow": ["command(pwd)"]}}
-        assert delivered == [{"permission": {"allow": False} if changed_command else allowed}]
+        assert delivered == [{"permission": allowed}]
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
         await collector.stop()

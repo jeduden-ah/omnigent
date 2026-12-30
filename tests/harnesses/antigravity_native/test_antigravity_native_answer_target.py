@@ -832,3 +832,41 @@ async def test_a_restarted_reader_does_not_reuse_the_id_of_another_request(
         web.cards_answered += 1
 
     assert len({eid for eid, _ in web.cards}) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "seen"),
+    [
+        ({"status": "CORTEX_STEP_STATUS_DONE"}, interactions._Step.OVER),
+        ({"status": None}, interactions._Step.UNKNOWN),
+        ({"requestedInteraction": {"somethingNew": {}}}, interactions._Step.UNKNOWN),
+        ({}, interactions._Step.WAITS),
+    ],
+    ids=["done", "no-status", "unknown-request", "waits"],
+)
+@pytest.mark.parametrize("index", [0, 3])
+async def test_a_step_is_over_only_when_agy_says_so(
+    index: int, change: dict[str, Any], seen: interactions._Step
+) -> None:
+    """agy leaves the index 0 out."""
+    step = _command(index, "make test").step()
+    if not index:
+        del step["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"]
+    pending = interactions.pending_interaction(step)
+    assert pending is not None
+
+    async def _steps() -> list[dict[str, Any]]:
+        return [_command(7, "make test").step(), {**step, **change}]
+
+    assert await interactions._read_step(_steps, pending) is seen
+
+
+@pytest.mark.asyncio
+async def test_a_notice_ends_when_its_time_is_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reader, "_NOTICE_WAIT_S", 0.05)
+    monkeypatch.setattr(reader, "_NOTICE_RETRY_DELAY_S", 0.001)
+    busy = httpx.MockTransport(lambda _sent: httpx.Response(503))
+    async with httpx.AsyncClient(base_url="http://test", transport=busy) as client:
+        notice = reader._post_undelivered(client, {"session_id": "conv_1"}, "elicit_1", "lost")
+        await asyncio.wait_for(notice, 5)

@@ -3239,7 +3239,15 @@ class _BusyAgy:
         self.start_delay_s = start_delay_s
         self.starts_at: float | None = None
         self.cancels: list[str] = []
-        self.inputs: list[object] = []
+        self.inputs: dict[object, str] = {}  # what agy recorded, by its time
+        self.text = ""  # what it records next, by default the message delivered last
+        type_into_agy = AntigravityNativeExecutor._type_into_agy
+
+        async def _deliver(executor: AntigravityNativeExecutor, text: str, **kwargs: Any) -> Any:
+            self.text = text
+            return await type_into_agy(executor, text, **kwargs)
+
+        monkeypatch.setattr(AntigravityNativeExecutor, "_type_into_agy", _deliver)
         monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(self._answer))
         monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
         monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
@@ -3257,13 +3265,15 @@ class _BusyAgy:
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
         self.is_running()
-        if self.summary["lastUserInputTime"] not in self.inputs:
-            self.inputs.append(self.summary["lastUserInputTime"])
+        self.inputs.setdefault(self.summary["lastUserInputTime"], self.text)
         if request.url.path.endswith("/GetCascadeTrajectorySteps"):
             seen = self.inputs
             if self.other_root and json.loads(request.content)["cascadeId"] == _OTHER_ROOT_ID:
-                seen = [self.other_root["lastUserInputTime"]]
-            inputs = [_turn_step("USER_INPUT", metadata={"createdAt": at}) for at in seen]
+                seen = {self.other_root["lastUserInputTime"]: self.text}
+            inputs = [
+                _turn_step("USER_INPUT", metadata={"createdAt": at}, userInput={"userResponse": t})
+                for at, t in seen.items()
+            ]
             return httpx.Response(200, json={"steps": inputs})
         if request.url.path.endswith("/CancelCascadeInvocation"):
             cascade_id = json.loads(request.content)["cascadeId"]
@@ -3799,6 +3809,130 @@ def test_stop_ends_a_steer_that_agy_records_only_after_it(
 
     assert outcome is InterruptOutcome.INTERRUPTED
     assert agy.cancels == [_CONVERSATION_ID]
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "IDLE"])
+def test_stop_spares_a_prompt_typed_after_a_message_agy_never_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """agy may answer a message with a notice instead, so not every input is that message."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+
+    def _type() -> None:
+        agy.text = "typed in the terminal"
+        agy.summary = _summary(status, _now())
+
+    _Pressed(monkeypatch, lambda: threading.Timer(0.3, _type).start())
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(_executor(tmp_path), monkeypatch, [("the message", _nothing, _nothing)])
+    )
+
+    assert agy.cancels == []
+    assert outcome is InterruptOutcome.FAILED, "the message may still start"
+
+
+@pytest.mark.parametrize("ends", [False, True], ids=["earlier-one-runs-on", "earlier-one-ends"])
+def test_stop_does_not_take_an_input_recorded_late_for_the_message_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: bool
+) -> None:
+    """agy starts the message once the earlier input's turn is over."""
+    _seed_state(tmp_path)
+    agy = _BusyAgy(monkeypatch, queued=True)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+
+    def _record_the_earlier_one() -> None:
+        message, agy.text = agy.text, "typed just before"
+        agy.summary = _summary("RUNNING", _now())
+        agy.inputs[agy.summary["lastUserInputTime"]] = agy.text
+        agy.text = message
+
+    def _end_it() -> None:
+        agy.summary = agy.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
+        agy.queued, agy.starts_at = False, time.monotonic() + 0.3
+
+    def _when_pressed() -> None:
+        threading.Timer(0.2, _record_the_earlier_one).start()
+        if ends:
+            threading.Timer(0.6, _end_it).start()
+
+    _Pressed(monkeypatch, _when_pressed)
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(_executor(tmp_path), monkeypatch, [("the message", _nothing, _nothing)])
+    )
+
+    if not ends:
+        assert agy.cancels == []
+    time.sleep(1.0)  # custom-lint: disable=sleep-then-assert -- the message must stay ended
+    assert outcome is InterruptOutcome.FAILED or not agy.is_running()
+
+
+@pytest.mark.parametrize("steer", [False, True], ids=["turn", "steer"])
+@pytest.mark.parametrize("looks", [0, 3], ids=["never-shown", "until-the-key"])
+def test_a_message_agy_takes_without_a_submit_key_still_counts_as_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steer: bool, looks: int
+) -> None:
+    """agy may take the paste itself as a turn. The key then comes after agy's recorded time."""
+    from omnigent.harnesses.antigravity_native import bridge
+    from tests.harnesses.antigravity_native import test_antigravity_native_keys as keys
+
+    _seed_state(tmp_path)
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", _STALE_INPUT_AT)
+    text = "the steer" if steer else "the message"
+
+    class _TakesThePaste(keys._FakeAgy):
+        shown = 0
+
+        def _take(self) -> None:
+            self.submitted.append(self.draft)
+            self.draft, self.running = "", True
+            agy.summary = _summary("RUNNING", _now())
+            time.sleep(0.002)  # custom-lint: disable=blocking-sleep -- agy's clock moves on
+
+        def run(self, argv: list[str], **kwargs: object) -> SimpleNamespace:
+            done = super().run(argv, **kwargs)
+            if self.draft == text:
+                self.shown += argv[3] == "capture-pane"
+                if self.shown == looks:
+                    self._take()
+            return done
+
+        def press(self, key: str) -> None:
+            super().press(key)
+            if self.submitted and self.submitted[-1] != text:
+                agy.summary = _summary("RUNNING", _now())
+            elif self.submitted:
+                agy.summary = agy.summary | {"status": "CASCADE_RUN_STATUS_IDLE"}
+                self.running = False
+
+    pane = _TakesThePaste()
+    pane.clock = keys._Clock()
+    monkeypatch.setattr("subprocess.run", pane.run)
+    monkeypatch.setattr(bridge, "time", pane.clock)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.02)
+    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.6)
+    monkeypatch.setattr(
+        executor_mod,
+        "get_trajectory_steps",
+        lambda _port, _cascade_id: [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE")],
+    )
+    executor = _executor(tmp_path)
+
+    async def _drive() -> list[ExecutorEvent]:
+        turn = asyncio.create_task(_run(executor, "a longer turn" if steer else text))
+        if steer:
+            await poll_until_async(lambda: agy.is_running(), timeout_s=5)
+            assert await executor.enqueue_session_message("main", text)
+        return await asyncio.wait_for(turn, timeout=10)
+
+    [event] = asyncio.run(_drive())
+
+    assert isinstance(event, TurnComplete), event
 
 
 def test_stop_ends_the_turn_that_agy_resumes_for_a_sub_agent(

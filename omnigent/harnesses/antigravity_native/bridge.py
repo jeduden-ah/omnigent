@@ -3769,21 +3769,26 @@ def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int
     ]
 
 
-def _agy_is_cut_mode_hint(box_rows: list[str], rules: tuple[str, str]) -> bool:
+def _agy_is_cut_mode_hint(box_rows: list[str], rules: tuple[str, str], footer: list[str]) -> bool:
     """
     Return whether a framed box holds only a mode hint that agy cut to a narrow pane.
 
     agy ends a hint that does not fit with ``...``, exactly one column short of the
-    pane's width, which the box's *rules* show.
+    pane's width, which the box's *rules* show. Less of it than its mode name could be
+    any short draft.
     """
-    # A draft typed exactly like the cut hint looks the same in the pane's text.
+    # A draft typed exactly like the cut hint looks the same, but agy draws no idle footer
+    # while its box holds a draft. It draws none during a turn either, so the hint blocks then.
     row = box_rows[0].rstrip()
+    kept = row[2:-3]
     return (
         row.startswith("> ")
         and row.endswith("...")
-        and any(hint.startswith(row[2:-3]) for hint in _AGY_MODE_PLACEHOLDERS)
+        and "mode:" in kept
+        and any(hint.startswith(kept) for hint in _AGY_MODE_PLACEHOLDERS)
         and not any(other.strip() for other in box_rows[1:])
         and all(len(rule.rstrip()) == len(row) + 1 for rule in rules)
+        and any(_AGY_IDLE_MARKER in footer_row for footer_row in footer)
     )
 
 
@@ -3803,8 +3808,10 @@ def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
     lines = pane.splitlines()
     box = _agy_prompt_box(lines)
     if box is not None:
-        box_rows = lines[box[2] : box[1]]
-        if _agy_is_cut_mode_hint(box_rows, (lines[box[0]], lines[box[1]])):
+        top, bottom, prompt = box
+        box_rows = lines[prompt:bottom]
+        footer = _agy_footer_rows(lines, (top, bottom))
+        if _agy_is_cut_mode_hint(box_rows, (lines[top], lines[bottom]), footer):
             return ">"
         return "\n".join(box_rows)
     prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)

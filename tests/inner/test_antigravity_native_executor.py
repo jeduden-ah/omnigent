@@ -3844,7 +3844,12 @@ def test_stop_spares_what_the_person_types_while_it_waits(
 
     _Pressed(monkeypatch, lambda: threading.Timer(0.3, _type).start())
 
-    asyncio.run(_deliver_and_stop(_executor(tmp_path), monkeypatch, [(text, _nothing, _nothing)]))
+    executor = _executor(tmp_path)
+    # The turn before, whose message is not the one that Stop waits for after a command.
+    executor._last_delivery_typed_at = datetime.now(UTC)
+    executor._last_delivery_conversation_id = _CONVERSATION_ID
+
+    asyncio.run(_deliver_and_stop(executor, monkeypatch, [(text, _nothing, _nothing)]))
 
     assert agy.cancels == []
 
@@ -3871,6 +3876,7 @@ def test_stop_succeeds_when_agy_dies_during_the_first_message(
     )
 
     assert outcome is InterruptOutcome.INTERRUPTED
+    assert time.monotonic() - dies_at[0] < 1.0, "it waited for the conversation of a dead agy"
 
 
 @pytest.mark.parametrize("other_typed", ["before", "unknown", "after"])

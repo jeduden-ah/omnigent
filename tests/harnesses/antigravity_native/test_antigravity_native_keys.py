@@ -448,31 +448,40 @@ def test_nothing_is_typed_into_a_menu_agy_really_drew(
     assert not agy.approved
 
 
-@pytest.mark.parametrize("ignored_enters", [0, 2])
+@pytest.mark.parametrize(("ignored_enters", "rejected_turns"), [(0, 0), (2, 0), (0, 1)])
 def test_the_first_submit_key_dates_the_delivery(
     agy: _FakeAgy,
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     ignored_enters: int,
+    rejected_turns: int,
 ) -> None:
     """A later Enter only repeats one that agy may already have taken and recorded."""
     agy.ignored_enters = ignored_enters
+    agy.rejected_turns = rejected_turns
+    pasted_at: list[datetime] = []
     pressed_at: list[datetime] = []
-    press = agy.press
+    press, run = agy.press, agy.run
+
+    def _run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if argv[3] == "paste-buffer":
+            pasted_at.append(datetime.now(UTC))
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
 
     def _press(key: str) -> None:
         pressed_at.append(datetime.now(UTC))
         press(key)
 
     monkeypatch.setattr(agy, "press", _press)
-    began = datetime.now(UTC)
     budget = bridge.AgyFenceWaitBudget(5.0)
 
     bridge.inject_user_message_via_tui(bridge_dir, content="fix the tests", fence_budget=budget)
 
-    assert len(pressed_at) == ignored_enters + 1
+    assert len(pressed_at) == ignored_enters + rejected_turns + 1
     assert budget.submitted_at is not None
-    assert began < budget.submitted_at <= pressed_at[0]
+    assert pasted_at[0] < budget.submitted_at <= pressed_at[0]
 
 
 @pytest.mark.parametrize(

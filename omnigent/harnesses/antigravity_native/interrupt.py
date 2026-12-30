@@ -130,7 +130,7 @@ class SubmittedMessage:
     A message typed into agy.
 
     :param submitted_at: Just before its submit key; agy records it no earlier.
-    :param conversation_id: The conversation it was typed into, or a placeholder.
+    :param conversation_id: The session's conversation when it was typed.
     """
 
     submitted_at: datetime
@@ -140,10 +140,9 @@ class SubmittedMessage:
         """
         Return the cascade that runs the message, or ``None`` when that is not certain.
 
-        A first message starts agy's conversation, so then agy has exactly one with input.
+        agy runs a first message in a conversation of its own, not in the one that Omnigent
+        made at launch, which never gets input. Then agy must have exactly one with input.
         """
-        if not is_placeholder_conversation_id(self.conversation_id):
-            return self.conversation_id
         typed = [
             cascade_id
             for cascade_id, summary in summaries.items()
@@ -151,6 +150,8 @@ class SubmittedMessage:
             and _is_root_cascade(cascade_id, summary)
             and summary.get("lastUserInputTime")
         ]
+        if self.conversation_id in typed:
+            return self.conversation_id
         return typed[0] if len(typed) == 1 else None
 
 

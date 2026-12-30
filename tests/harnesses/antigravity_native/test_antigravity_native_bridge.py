@@ -5927,7 +5927,7 @@ def test_a_follow_up_during_a_turn_is_delivered_past_a_cut_mode_hint(
             id="turn-running-mode-name-only",
         ),
         pytest.param(
-            _during_a_turn(_agy_box_pane(["> Auto mode: edit..."], 20)),
+            _during_a_turn(_agy_box_pane(["> Auto mode: edit..."], 21)),
             id="turn-running-cut-inside-the-first-word",
         ),
         # agy draws no hint while a message is queued.

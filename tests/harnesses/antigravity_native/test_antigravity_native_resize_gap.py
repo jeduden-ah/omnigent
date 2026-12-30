@@ -20,7 +20,7 @@ _GAP_S = 0.19
 _REDRAW_EVERY_S = 0.25
 _CUT_AT = 45
 _QUESTION = (
-    "Question 1/1: Which colour do you like?\n\n> 1. Red\n  2. Green\n\n"
+    f"{keys._RULE}\nQuestion 1/1: Which colour do you like?\n\n> 1. Red\n  2. Green\n\n"
     "  ↑/↓ Navigate · enter Select · esc Skip\nesc to cancel      Gemini 3.1 Pro · low"
 )
 _TRUST = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n"
@@ -124,6 +124,12 @@ def _cut_then_footer_only(screen: str, into: float) -> str:
     return _footer_only(screen, into)
 
 
+def _status_row_wrapped(screen: str, _into: float) -> str:
+    """The whole old screen in a narrower pane, its status row wrapped onto a second one."""
+    *rows, footer = screen.splitlines()
+    return "\n".join([*rows, footer[:-5], footer[-5:]])
+
+
 @pytest.fixture
 def agy(monkeypatch: pytest.MonkeyPatch) -> _ResizedAgy:
     return _start(monkeypatch)
@@ -153,7 +159,7 @@ def _to_default(bridge_dir: Path) -> None:
 
 @pytest.mark.parametrize(
     "frame",
-    [_footer_only, _end_of_a_wrapped_footer, _blank, _cut_then_footer_only],
+    [_footer_only, _end_of_a_wrapped_footer, _blank, _cut_then_footer_only, _status_row_wrapped],
     ids=keys._name,
 )
 @pytest.mark.parametrize(

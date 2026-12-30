@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +95,7 @@ class _Agy(resize._ResizedAgy):
     def __init__(self) -> None:
         super().__init__()
         self.waiting: list[_Request] = []
+        self.over: list[_Request] = []  # agy keeps the steps it is done with
         self.on_screen: _Request | None = None
         self.took: list[tuple[int, dict[str, Any]]] = []
         self.step_lag = 0  # step reads that still name an answered request, as in agy 1.6
@@ -102,24 +104,32 @@ class _Agy(resize._ResizedAgy):
         self.failures: list[Exception] = []  # raised by the next calls, which agy never acts on
         self.asks_next: _Request | None = None  # takes the answered request's place
         self.step_reads_left = 1000
+        self.reads_fail_first = 0
         self._answered: int | None = None
 
     def screen(self) -> str:
         return self.on_screen.pane if self.on_screen else super().screen()
 
     def steps(self, _port: int, _cascade_id: str) -> list[dict[str, Any]]:
+        if self.reads_fail_first > 0:
+            self.reads_fail_first -= 1
+            raise httpx.ConnectError("agy does not answer yet")
         self.step_reads_left -= 1
         if self.step_reads_left < 0:
             raise httpx.ConnectError("agy does not answer")
         if self._answered is not None:
             self.step_lag -= 1
             if self.step_lag < 0:
+                self.over += [r for r in self.waiting if r.index == self._answered]
                 self.waiting = [r for r in self.waiting if r.index != self._answered]
                 if self.asks_next is not None:
                     self.waiting.append(self.asks_next)
                     self.asks_next = None
                 self._answered = None
-        return [request.step() for request in self.waiting]
+        waiting = [request.step() for request in self.waiting]
+        asked = {request.index for request in self.waiting}
+        done = [r.step() for r in self.over if r.index not in asked]
+        return [{**step, "status": "CORTEX_STEP_STATUS_DONE"} for step in done] + waiting
 
     def answer(
         self,
@@ -154,6 +164,9 @@ class _Web:
         self.cards: list[tuple[str, dict[str, Any]]] = []  # what was asked, in order
         self.notice_replies: list[int | Exception] = []  # the server's first answers to a notice
         self.notice_ids: list[object] = []
+        self.outage_after_notice = 0  # step reads that fail then
+        self.log: list[str] = []  # cards and notices in the order they came
+        self.stop_when: Callable[[], bool] = lambda: False  # the reader is stopped then
         self.agy_version: str | None = "1.6.1"
         self.cards_answered = 1  # the person leaves the cards after these alone
 
@@ -169,6 +182,9 @@ class _Web:
                 raise reply
             if reply == 200:
                 self.errors.append(event["data"]["item_data"])
+                self.log.append("notice")
+                self.agy.step_reads_left = 1000  # an outage ends when the person knows of it
+                self.agy.reads_fail_first = self.outage_after_notice
             return httpx.Response(reply, json={})
 
         async def _supervise(*_args: object, **kwargs: Any) -> None:
@@ -182,8 +198,12 @@ class _Web:
                 on_pending_interaction=kwargs["on_pending_interaction"],
             )
             while tasks := [t for t in (state.interaction_task, *state.interaction_rescans) if t]:
-                await asyncio.gather(*tasks)
-                await asyncio.sleep(0)
+                await asyncio.wait(tasks, timeout=0.001)
+                if self.stop_when():
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.wait(tasks)
+                    raise asyncio.CancelledError
 
         async def _verdict(
             *_args: object, elicitation_id: str, params: ElicitationRequestParams
@@ -191,18 +211,20 @@ class _Web:
             assert elicitation_id not in [eid for eid, _ in self.cards], "replays the old answer"
             assert len(self.cards) < 10, "the same cards come again and again"
             self.cards.append((elicitation_id, params.model_extra or {}))
+            self.log.append("card")
             if len(self.cards) > self.cards_answered:
                 return None
             return ElicitationResult.model_validate(result)
 
         async def _no_sleep(_seconds: float) -> None:
-            pass
+            await asyncio.sleep(0)
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(reader, "supervise_reader", _supervise)
             patch.setattr(reader, "_request_agy_elicitation", _verdict)
             patch.setattr(reader, "get_trajectory_steps", self.agy.steps)
             patch.setattr(reader, "_sleep", _no_sleep)
+            patch.setattr(reader, "_NOTICE_WAIT_S", 0.5, raising=False)
             patch.setattr(reader, "pane_agy_version", lambda _dir: self.agy_version, raising=False)
             patch.setattr(interactions, "handle_user_interaction", self.agy.answer)
             patch.setattr(interactions, "_ANSWER_TAKEN_WAIT_S", 0.05)
@@ -372,7 +394,7 @@ async def test_an_answer_agy_does_not_act_on_is_reported(agy: _Agy, web: _Web, n
     ("rpc_error", "acted", "outcome"),
     [
         ("read timed out", True, "may not have reached"),
-        ("read timed out", False, "did not reach"),
+        ("read timed out", False, "may not have reached"),
         ("input not registered for step 3", True, "did not reach"),
     ],
     ids=["lost-reply", "still-waits", "step-was-over"],
@@ -411,13 +433,33 @@ async def test_unreadable_steps_are_reported_as_unknown(
     [error] = web.errors
     assert ("may not have reached" if reads else "did not reach") in error["message"]
     assert "could not check" in error["message"]
+    # Asked again as soon as agy can be read, if it still waits.
+    assert web.asked() == [(3, "make test")] * (1 if reads else 2)
+
+
+@pytest.mark.asyncio
+async def test_a_step_to_ask_again_is_looked_for_until_agy_can_be_read(
+    agy: _Agy, web: _Web
+) -> None:
+    """agy sends no event while it waits, so nothing else would bring the card back."""
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.ignores_answers = True
+    web.outage_after_notice = 20
+
+    await web.answer(request, _ANSWERS["approve"])
+
+    assert web.asked() == [(3, "make test"), (3, "make test")]
 
 
 @pytest.mark.asyncio
 async def test_an_answer_that_comes_after_its_request_ended_is_reported(
     agy: _Agy, web: _Web
 ) -> None:
-    await web.answer(_command(3, "make test"), _ANSWERS["approve"])
+    request = _command(3, "make test")
+    agy.over = [request]
+
+    await web.answer(request, _ANSWERS["approve"])
 
     assert agy.took == []
     [error] = web.errors
@@ -431,6 +473,7 @@ async def test_an_answer_never_goes_to_a_later_step_with_the_same_text(
 ) -> None:
     """agy ends a request nobody answered in time and asks again: that is a new question."""
     request, retry = _command(3, "make test"), _command(4, "make test")
+    agy.over = [request]
     agy.waiting = [retry]
 
     await web.answer(request, _ANSWERS[name])
@@ -532,6 +575,7 @@ async def test_no_failure_loses_an_answer_silently(
 
     [error] = web.errors
     assert ("could not check" if reads == 1 else "asks again") in error["message"]
+    assert web.asked() == [(3, "make test"), (3, "make test")]
 
 
 @pytest.mark.asyncio
@@ -549,12 +593,157 @@ async def test_a_notice_is_posted_until_the_server_has_it(agy: _Agy, web: _Web) 
 
 @pytest.mark.asyncio
 async def test_a_notice_nobody_takes_is_given_up(agy: _Agy, web: _Web) -> None:
-    web.notice_replies = [503] * 1000
+    web.notice_replies = [503] * 100_000
+
+    await asyncio.wait_for(web.answer(_command(3, "make test"), _ANSWERS["approve"]), 20)
+
+    assert web.errors == []
+    assert len(web.notice_ids) > 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 403, 404, 422])
+async def test_a_notice_the_server_refuses_is_not_sent_again(
+    agy: _Agy, web: _Web, status: int
+) -> None:
+    web.notice_replies = [status] * 1000
 
     await web.answer(_command(3, "make test"), _ANSWERS["approve"])
 
+    assert len(web.notice_ids) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_notice_does_not_hold_up_the_next_card(agy: _Agy, web: _Web) -> None:
+    request, other = _command(3, "make test"), _command(4, "make clean")
+    agy.over = [request]
+    agy.waiting = [other]
+    web.notice_replies = [503] * 20
+
+    await web.answer(request, _ANSWERS["approve"])
+
+    assert web.log == ["card", "card", "notice"]
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_reader_tells_of_a_loss_again(agy: _Agy, web: _Web) -> None:
+    """The server drops a second notice with the same id."""
+    request = _command(3, "make test")
+    agy.over = [request]
+    for _ in range(2):
+        await web.answer(request, _ANSWERS["approve"])
+        web.cards.clear()
+
+    assert len(set(web.notice_ids)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [False, True], ids=["notice-under-way", "answer-under-way"])
+async def test_a_reader_that_stops_still_tells_of_the_loss(
+    agy: _Agy, web: _Web, sent: bool
+) -> None:
+    request = _command(3, "make test")
+    if sent:
+        agy.waiting = [request]
+        agy.ignores_answers = True
+        web.stop_when = lambda: bool(agy.took)
+    else:
+        agy.over = [request]
+        web.notice_replies = [503] * 50
+        web.stop_when = lambda: bool(web.notice_ids)
+
+    with pytest.raises(asyncio.CancelledError):
+        await web.answer(request, _ANSWERS["approve"])
+
+    [error] = web.errors
+    assert ("may not have reached" if sent else "did not reach") in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_step_agy_does_not_show_is_not_called_over(agy: _Agy, web: _Web) -> None:
+    """An answer without the step says nothing about it."""
+    await web.answer(_command(3, "make test"), _ANSWERS["approve"])
+
+    assert agy.took == []
+    [error] = web.errors
+    assert "could not check" in error["message"]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_waits_for_an_agy_that_is_briefly_silent(agy: _Agy, web: _Web) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.reads_fail_first = 5
+
+    await web.answer(request, _ANSWERS["approve"])
+
+    assert agy.took == [(3, {"permission": {"allow": True}})]
     assert web.errors == []
-    assert 10 < len(web.notice_ids) < 100
+
+
+@pytest.mark.asyncio
+async def test_after_a_lost_reply_agy_gets_time_to_act_and_no_second_answer(
+    agy: _Agy, web: _Web
+) -> None:
+    request = _command(3, "make test")
+    agy.waiting = [request]
+    agy.rpc_error = "read timed out"
+    agy.step_lag = 5
+
+    await web.answer(request, _ANSWERS["approve"])
+
+    assert len(agy.took) == 1
+    [error] = web.errors
+    assert "may not have reached" in error["message"]
+    assert "no longer waits" in error["message"]
+    assert web.asked() == [(3, "make test")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["session", "always"])
+@pytest.mark.parametrize("action", ["mcp", "read_url", "write_file", "", None])
+async def test_only_a_command_can_be_allowed_for_good(
+    agy: _Agy, web: _Web, action: str | None, name: str
+) -> None:
+    """In a rule for another action, such as ``mcp(github/*)``, a ``*`` allows more."""
+    request = _command(3, "github/delete_repo", "github/*")
+    request.spec["permission"]["resource"]["action"] = action
+    agy.waiting = [request]
+
+    await web.answer(request, _ANSWERS[name])
+
+    [(_, card)] = web.cards
+    assert card.get("always_allow_pattern") is None
+    assert agy.took == [(3, {"permission": {"allow": True}})]
+
+
+@pytest.mark.asyncio
+async def test_a_question_seen_without_its_tool_call_is_the_same_question(
+    agy: _Agy, web: _Web
+) -> None:
+    """agy may send the tool call with one read and not with another."""
+    request = _question(3, "Which colours?")
+    question = request.spec["askQuestion"]["questions"][0]
+    question["isMultiSelect"] = True
+    arguments = json.dumps({"questions": [{**question, "is_multi_select": True}]})
+    agy.waiting = [request]
+    read = agy.steps
+
+    def _with_tool_call(port: int, cascade_id: str) -> list[dict[str, Any]]:
+        steps = read(port, cascade_id)
+        for step in steps:
+            step["metadata"]["toolCall"] = {"argumentsJson": arguments}
+        return steps
+
+    agy.steps = _with_tool_call  # type: ignore[method-assign]
+
+    await web.answer(request, {**_ACCEPT, "content": {"0": ["Red", "Green"]}})
+
+    [(_, card)] = web.cards
+    assert card["ask_user_question"]["questions"][0]["multiSelect"] is True
+    [(_, payload)] = agy.took
+    assert payload["askQuestion"]["responses"][0]["selectedOptionIds"] == ["1", "2"]
+    assert web.errors == []
 
 
 @pytest.mark.asyncio

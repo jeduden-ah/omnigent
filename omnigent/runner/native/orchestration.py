@@ -7893,8 +7893,8 @@ async def _auto_create_antigravity_terminal(
         AntigravityNativeBridgeState,
         agy_gemini_dir,
         agy_home_dir,
-        announce_agy_terminal,
         clear_bridge_state,
+        count_resizes_from_launch,
         ensure_agy_feedback_survey_disabled,
         mint_agy_launch_id,
         prepare_bridge_dir,
@@ -7902,6 +7902,7 @@ async def _auto_create_antigravity_terminal(
         write_agent_instructions,
         write_bridge_state,
         write_mcp_config,
+        write_tmux_target,
     )
     from omnigent.harnesses.antigravity_native.launch import (
         build_agy_launch,
@@ -8171,6 +8172,7 @@ async def _auto_create_antigravity_terminal(
     tmux_socket, tmux_target = _terminal_tmux_pane(
         resource_registry, session_id, "antigravity", "main"
     )
+    await asyncio.to_thread(count_resizes_from_launch, tmux_socket, tmux_target)
     # Claim the pane for the auto-mode check BEFORE advertising it below. A user's
     # permission-mode control finds a pane through the advertised target. A fresh
     # terminal instance gets a fresh private tmux socket, so on a re-create the
@@ -8246,7 +8248,7 @@ async def _auto_create_antigravity_terminal(
     if tmux_socket is not None and tmux_target is not None:
         try:
             await asyncio.to_thread(
-                announce_agy_terminal,
+                write_tmux_target,
                 bridge_dir,
                 socket_path=tmux_socket,
                 tmux_target=tmux_target,

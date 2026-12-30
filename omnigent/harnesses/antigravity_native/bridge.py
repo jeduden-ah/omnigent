@@ -2258,17 +2258,6 @@ def write_tmux_target(
             os.unlink(tmp_name)
 
 
-def announce_agy_terminal(bridge_dir: Path, *, socket_path: Path, tmux_target: str) -> None:
-    """
-    Advertise a terminal just launched, see :func:`write_tmux_target`, and count its resizes.
-
-    :func:`_capture_pane` starts that count otherwise, and then the first message waits for it.
-    """
-    write_tmux_target(bridge_dir, socket_path=socket_path, tmux_target=tmux_target)
-    with contextlib.suppress(RuntimeError):
-        _start_counting_resizes(str(socket_path), tmux_target)
-
-
 def read_tmux_info(bridge_dir: Path) -> dict[str, str] | None:
     """
     Return the advertised ``{socket_path, tmux_target}`` for the agy terminal.
@@ -2408,6 +2397,17 @@ def _start_counting_resizes(socket_path: str, tmux_target: str) -> None:
         # Global, since a window's own hook would switch off the user's global one.
         *("set-hook", "-g", "window-resized[90]", _COUNT_RESIZES),
     )
+
+
+def count_resizes_from_launch(socket_path: Path | None, tmux_target: str | None) -> None:
+    """
+    Start the count for a terminal just launched. Never raises: it only saves time.
+
+    :func:`_capture_pane` starts it otherwise, and then the first message waits for it.
+    """
+    if socket_path is not None and tmux_target is not None:
+        with contextlib.suppress(RuntimeError):
+            _start_counting_resizes(str(socket_path), tmux_target)
 
 
 def _capture_pane(

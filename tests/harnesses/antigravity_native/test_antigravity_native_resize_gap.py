@@ -514,10 +514,10 @@ def test_without_a_recent_resize_nothing_gets_slower(
 
 
 def test_the_first_message_does_not_wait_for_a_terminal_that_started_a_while_ago(
-    agy: _ResizedAgy, tmp_path: Path
+    agy: _ResizedAgy,
 ) -> None:
     """The resizes are counted from the start of the terminal, while agy itself starts."""
-    bridge.announce_agy_terminal(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+    bridge.count_resizes_from_launch(Path("/tmp/tmux.sock"), "main")
     agy.clock.sleep(2.5)
     began = agy.clock.now
 
@@ -527,19 +527,16 @@ def test_the_first_message_does_not_wait_for_a_terminal_that_started_a_while_ago
     assert agy.clock.now - began < 0.1
 
 
-def test_a_terminal_without_tmux_is_still_announced(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("target", ["main", None])
+def test_a_count_that_cannot_start_does_not_disturb_the_launch(
+    monkeypatch: pytest.MonkeyPatch, target: str | None
 ) -> None:
-    """The first read starts the count then, as for a terminal of an older Omnigent."""
-
     def _fail(argv: list[str], **_kwargs: object) -> SimpleNamespace:
         raise subprocess.TimeoutExpired(argv, 1)
 
     monkeypatch.setattr("subprocess.run", _fail)
 
-    bridge.announce_agy_terminal(tmp_path, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
-
-    assert bridge.read_tmux_info(tmp_path) is not None
+    bridge.count_resizes_from_launch(Path("/tmp/tmux.sock"), target)
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")

@@ -28,6 +28,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 )
 from omnigent.harnesses.antigravity_native.reader import (
     _cascade_is_idle,
+    _is_root_cascade,
     _is_user_turn_step,
     _parse_activity_timestamp,
     _running_root_cascade_id,
@@ -123,6 +124,36 @@ class AgyStop:
     exited: bool = False
 
 
+@dataclass(frozen=True)
+class SubmittedMessage:
+    """
+    A message typed into agy.
+
+    :param submitted_at: Just before its submit key; agy records it no earlier.
+    :param conversation_id: The conversation it was typed into, or a placeholder.
+    """
+
+    submitted_at: datetime
+    conversation_id: str
+
+    def cascade_id(self, summaries: dict[str, object]) -> str | None:
+        """
+        Return the cascade that runs the message, or ``None`` when that is not certain.
+
+        A first message starts agy's conversation, so then agy has exactly one with input.
+        """
+        if not is_placeholder_conversation_id(self.conversation_id):
+            return self.conversation_id
+        typed = [
+            cascade_id
+            for cascade_id, summary in summaries.items()
+            if isinstance(summary, dict)
+            and _is_root_cascade(cascade_id, summary)
+            and summary.get("lastUserInputTime")
+        ]
+        return typed[0] if len(typed) == 1 else None
+
+
 class SubAgentStops:
     """
     The notes on the sub-agents that one Stop cancels, settled once with its outcome.
@@ -170,7 +201,7 @@ def stop_running_agy_turn(
     interrupted_at: str | None = None,
     should_cancel: Callable[[], bool] | None = None,
     idle_stop_confirmed: bool = False,
-    message_typed_at: datetime | None = None,
+    message: SubmittedMessage | None = None,
     sub_agent_stops: SubAgentStops | None = None,
 ) -> AgyStop | None:
     """Return what was stopped, or None on failure.
@@ -188,9 +219,9 @@ def stop_running_agy_turn(
         successful read showing no RUNNING root cascade, and this session's own
         cascade explicitly IDLE, then confirms the stop without a cancel. A read
         missing that IDLE entry is retried until the deadline.
-    :param message_typed_at: When the submitted message that this stop is for was typed. agy
-        records a message only once it runs it, so an idle agy that recorded it is done with
-        it. It may also be recorded only after the stop, as the one input since then.
+    :param message: The latest submitted message that this stop is for. agy records a
+        message only once it runs it, so an idle agy that recorded it is done with it. It may
+        also be recorded only after the stop, as the one input since then.
     :param sub_agent_stops: Notes of a Stop that makes several calls and settles them
         itself. By default this call is the whole Stop.
     """
@@ -210,7 +241,7 @@ def stop_running_agy_turn(
                 interrupted_at=interrupted_at,
                 should_cancel=should_cancel,
                 idle_stop_confirmed=idle_stop_confirmed,
-                message_typed_at=message_typed_at,
+                message=message,
                 sub_agent_stops=sub_agent_stops,
             )
         finally:
@@ -249,7 +280,7 @@ def stop_running_agy_turn(
                 interrupted_at=interrupted_at,
                 should_cancel=should_cancel,
                 idle_stop_confirmed=idle_stop_confirmed,
-                message_typed_at=message_typed_at,
+                message=message,
             )
     except (OSError, Timeout):
         return None
@@ -321,26 +352,30 @@ def _is_newer_input(summary: object, input_time: str | None) -> bool:
     return latest_at is not None and cancelled_at is not None and latest_at > cancelled_at
 
 
-def _ran_the_message(summaries: dict[str, object], typed_at: datetime) -> bool:
-    """Whether agy is idle and has recorded, and so has run, a message typed at *typed_at*."""
-    cascade_id = _typed_root_cascade(summaries)
+def _input_of_finished_message(
+    summaries: dict[str, object], message: SubmittedMessage
+) -> tuple[str, str] | None:
+    """Return the cascade and recorded input of *message* once agy is idle after running it."""
+    cascade_id = message.cascade_id(summaries)
     if cascade_id is None or _running_root_cascade_id(summaries) is not None:
-        return False
-    summary = summaries[cascade_id]
-    recorded_at = (
-        _parse_activity_timestamp(summary.get("lastUserInputTime"))
-        if isinstance(summary, dict)
-        else None
-    )
-    return (
-        recorded_at is not None
-        and recorded_at >= typed_at
-        and _cascade_is_idle(summaries, cascade_id)
-    )
+        return None
+    summary = summaries.get(cascade_id)
+    recorded = summary.get("lastUserInputTime") if isinstance(summary, dict) else None
+    recorded_at = _parse_activity_timestamp(recorded)
+    if (
+        not isinstance(recorded, str)
+        or recorded_at is None
+        or recorded_at < message.submitted_at
+        or not _cascade_is_idle(summaries, cascade_id)
+    ):
+        return None
+    return cascade_id, recorded
 
 
-def _is_the_message(port: int, cascade_id: str, typed_at: datetime, *, deadline: float) -> bool:
-    """Whether agy's latest input is the message typed at *typed_at*, and none typed later."""
+def _is_the_message(
+    port: int, cascade_id: str, submitted_at: datetime, *, deadline: float
+) -> bool:
+    """Whether agy's latest input is the message submitted then, and none typed later."""
     try:
         steps = get_trajectory_steps(
             port, cascade_id, timeout_s=max(0.01, deadline - time.monotonic())
@@ -353,7 +388,7 @@ def _is_the_message(port: int, cascade_id: str, typed_at: datetime, *, deadline:
         for metadata in inputs
         if isinstance(metadata, dict)
     ]
-    return sum(at is None or at >= typed_at for at in recorded) == 1
+    return sum(at is None or at >= submitted_at for at in recorded) == 1
 
 
 def _stop_with_lock(
@@ -371,7 +406,7 @@ def _stop_with_lock(
     interrupted_at: str,
     should_cancel: Callable[[], bool] | None,
     idle_stop_confirmed: bool,
-    message_typed_at: datetime | None,
+    message: SubmittedMessage | None,
 ) -> AgyStop | None:
     if port is None:
         port = _pane_agy_rpc_port(bridge_dir, deadline=deadline)
@@ -391,6 +426,8 @@ def _stop_with_lock(
     cancel_sent = False
     stop = AgyStop()
     marker_written = False
+    # agy may have recorded the message, and finished it, only after the stop began.
+    finished_input: str | None = None
     stop_time = _parse_activity_timestamp(interrupted_at)
     if stop_time is None:
         return None
@@ -448,9 +485,10 @@ def _stop_with_lock(
             if (
                 wait_for_running
                 and not cancel_sent
-                and message_typed_at is not None
-                and _ran_the_message(summaries, message_typed_at)
+                and message is not None
+                and (finished := _input_of_finished_message(summaries, message)) is not None
             ):
+                target_cascade_id, finished_input = finished
                 if not still_owned():
                     return None
                 root_over = True
@@ -520,7 +558,7 @@ def _stop_with_lock(
                     isinstance(root, dict) and root.get("status") == _CASCADE_RUN_STATUS_RUNNING
                 )
                 if root_runs and not _is_newer_input(
-                    root, stop.root[1] if stop.root else interrupted_at
+                    root, stop.root[1] if stop.root else finished_input or interrupted_at
                 ):
                     # agy resumed the root, as it does for a sub-agent that completed.
                     cancel_sent = False
@@ -541,10 +579,11 @@ def _stop_with_lock(
                 if (
                     parsed_input is not None
                     and parsed_input >= stop_time
-                    and message_typed_at is not None
+                    and message is not None
                     and target_cascade_id is not None
+                    and target_cascade_id == message.cascade_id(summaries)
                     and _is_the_message(
-                        port, target_cascade_id, message_typed_at, deadline=deadline
+                        port, target_cascade_id, message.submitted_at, deadline=deadline
                     )
                 ):
                     stop_time = datetime.now(UTC)

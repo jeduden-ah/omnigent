@@ -3603,7 +3603,10 @@ def test_only_an_idle_agy_of_this_session_is_done_with_the_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str | None
 ) -> None:
     """The message was recorded, but its turn may be in the other conversation."""
-    from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
+    from omnigent.harnesses.antigravity_native.interrupt import (
+        SubmittedMessage,
+        stop_running_agy_turn,
+    )
 
     _seed_state(tmp_path)
     agy = _BusyAgy(monkeypatch)
@@ -3616,7 +3619,7 @@ def test_only_an_idle_agy_of_this_session_is_done_with_the_message(
         tmp_path,
         deadline=time.monotonic() + 0.5,
         wait_for_running=True,
-        message_typed_at=typed_at,
+        message=SubmittedMessage(typed_at, _CONVERSATION_ID),
         should_cancel=lambda: why != "not-ours",
     )
 

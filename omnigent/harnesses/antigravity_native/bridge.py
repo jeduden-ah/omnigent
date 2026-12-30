@@ -21,6 +21,7 @@ import time
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -2742,9 +2743,15 @@ def _type_into_agy(bridge_dir: Path, socket_path: str, *args: str) -> None:
 
 @dataclass
 class AgyFenceWaitBudget:
-    """Share a bound across lock waits without charging readiness or typing."""
+    """
+    Share a bound across lock waits without charging readiness or typing.
+
+    :param submitted_at: Set just before the delivery's first submit key. agy records the
+        message no earlier. A later key only repeats one that agy may already have taken.
+    """
 
     remaining_s: float
+    submitted_at: datetime | None = None
 
     def start_wait(self) -> float:
         return time.monotonic()
@@ -2770,6 +2777,7 @@ def _fenced_type_into_agy(
     """
     Recheck Stop and send one key without a concurrent cancellation RPC.
 
+    :param draft: Whether the key is the first that submits a draft.
     :returns: ``False`` when another holder had the lock: it was waited for, but nothing was
         typed, since the screen the key was meant for is old. Judge the screen again, then retry.
     """
@@ -2802,6 +2810,8 @@ def _fenced_type_into_agy(
             raise failure()
         _raise_if_stopped(stop, submitted=submitted)
         if not waited:
+            if draft and budget.submitted_at is None:
+                budget.submitted_at = datetime.now(UTC)
             _type_into_agy(bridge_dir, socket_path, *args)
         return not waited
     finally:

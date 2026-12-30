@@ -3898,6 +3898,36 @@ def test_only_newer_work_in_another_conversation_holds_a_stopped_turn_open(
     assert agy.cancels == []
 
 
+@pytest.mark.parametrize("person_typed_elsewhere", [False, True])
+def test_stop_ends_a_late_first_message_only_when_it_is_the_only_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, person_typed_elsewhere: bool
+) -> None:
+    """agy had no conversation yet, so only then is it certain whose input that is."""
+    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
+    agy = _BusyAgy(monkeypatch)
+    agy.summary = _summary("IDLE", "")
+    monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _dir: True)
+
+    def _starts() -> None:
+        agy.summary = _summary("RUNNING", _now())
+        if person_typed_elsewhere:
+            agy.other_root = _summary("IDLE", _STALE_INPUT_AT)
+        _seed_state(tmp_path)
+
+    _Pressed(monkeypatch, lambda: threading.Timer(0.8, _starts).start())
+
+    outcome, _ = asyncio.run(
+        _deliver_and_stop(
+            _executor(tmp_path), monkeypatch, [("quick question", _nothing, _nothing)]
+        )
+    )
+
+    assert agy.cancels == ([] if person_typed_elsewhere else [_CONVERSATION_ID])
+    assert outcome is (
+        InterruptOutcome.FAILED if person_typed_elsewhere else InterruptOutcome.INTERRUPTED
+    )
+
+
 def test_stop_waits_for_the_conversation_of_the_first_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

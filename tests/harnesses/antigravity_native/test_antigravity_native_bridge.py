@@ -5735,13 +5735,14 @@ def _agy_box_pane(rows: list[str], width: int, *, framed: bool = True) -> str:
 _AUTO_HINT_ROW = f"> {_AGY_MODE_PLACEHOLDER_ROWS[2]}"
 _CUT_AUTO_HINT_ROW = "> Auto mode: edits & safe commands auto-approved (shift+tab t..."
 _FRAMED = pytest.mark.parametrize("framed", [True, False], ids=["framed", "unframed"])
-# The widest pane that cuts the hint, and two much narrower ones.
+# The widest pane that cuts the hint, and narrower ones that still show its ``mode:``.
 _CUT_HINTS = pytest.mark.parametrize(
     ("hint_row", "width"),
     [
         pytest.param(f"> {hint}", width, id=f"{hint.split(' ')[0]}-{width}")
         for hint in _AGY_MODE_PLACEHOLDER_ROWS
-        for width in (len(f"> {hint}"), 40, 24)
+        for width in (len(f"> {hint}"), 65, 50, 40, 24)
+        if width <= len(f"> {hint}")
     ],
 )
 
@@ -5860,6 +5861,37 @@ def test_a_cut_mode_hint_needs_rules_one_column_wider(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, pane: str
 ) -> None:
     """Only the box's rules show the pane's width; without them a cut hint may be a draft."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = pane
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        # In a very narrow pane a short draft is as wide as a cut hint would be.
+        pytest.param(_agy_box_pane(["> Plan..."], 10), id="one-word-in-10-columns"),
+        # agy itself cuts its hint like this, but so little of it could be a draft.
+        pytest.param(_agy_box_pane(["> Plan mode..."], 15), id="cut-before-the-colon"),
+        # agy draws no idle footer while its box holds a draft.
+        pytest.param(
+            _agy_box_pane([_CUT_AUTO_HINT_ROW], 65).replace("? for shortcuts", " " * 15),
+            id="typed-like-the-cut-hint",
+        ),
+        pytest.param(
+            _agy_box_pane([_CUT_AUTO_HINT_ROW], 65).replace("? for shortcuts", "esc to cancel  "),
+            id="turn-running",
+        ),
+    ],
+)
+def test_a_cut_mode_hint_needs_its_mode_name_and_the_idle_footer(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, pane: str
+) -> None:
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = pane

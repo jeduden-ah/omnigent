@@ -82,6 +82,8 @@ class _Agy(resize._ResizedAgy):
         self.digit_answers = True  # agy 1.6; an older one also needs Enter
         self.rpc_answers = False  # agy 1.6 closes the menu; an older one leaves it open
         self.step_reads_left = 1000
+        self.after_step_read: tuple[int, Callable[[], object]] | None = None
+        self.step_reads = 0
         self.pressed: list[tuple[int, str]] = []
 
     def shown(self) -> list[_Request]:
@@ -102,7 +104,11 @@ class _Agy(resize._ResizedAgy):
         self.step_reads_left -= 1
         if self.step_reads_left < 0:
             raise httpx.ConnectError("agy does not answer")
-        return [request.step() for request in self.waiting]
+        steps = [request.step() for request in self.waiting]
+        self.step_reads += 1
+        if self.after_step_read is not None and self.step_reads == self.after_step_read[0]:
+            self.after_step_read[1]()
+        return steps
 
 
 class _Web:
@@ -203,6 +209,57 @@ async def test_no_key_reaches_a_request_that_opens_during_the_wait(
 
     assert agy.pressed == []
     assert agy.waiting == [second]
+    # What RPC delivered has arrived, though its menu was gone before it could be closed.
+    assert len(web.errors) == (0 if web.delivered else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", range(1, 6))
+@pytest.mark.parametrize(("first", "second", "result"), _CASES)
+async def test_no_key_reaches_a_request_that_opens_while_agys_steps_are_read(
+    agy: _Agy,
+    web: _Web,
+    first: _Request,
+    second: _Request,
+    result: dict[str, Any],
+    read: int,
+) -> None:
+    """The steps still name the answered request, but it ended before they arrived."""
+    agy.waiting = [first, second]
+    agy.digit_answers = False
+    agy.after_step_read = (read, lambda: agy.waiting.remove(first) if first in agy.waiting else 0)
+
+    await web.answer(result)
+
+    assert [index for index, _key in agy.pressed if index != 3] == []
+    assert agy.waiting == [second]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "second", "result"), _CASES)
+async def test_an_enter_does_not_reach_the_next_menu_while_the_steps_lag(
+    agy: _Agy, web: _Web, first: _Request, second: _Request, result: dict[str, Any]
+) -> None:
+    """The digit closed the menu and another opened, but the old step still waits."""
+    agy.waiting = [first]
+    agy.on_screen = [first, second]
+
+    await web.answer(result)
+
+    assert [index for index, _key in agy.pressed] == [3]
+
+
+@pytest.mark.asyncio
+async def test_a_reject_without_a_menu_is_reported_while_the_request_waits(
+    agy: _Agy, web: _Web
+) -> None:
+    """The input box alone does not show that nothing is left to reject."""
+    agy.waiting = [_command(3, "make test")]
+    agy.on_screen = []
+
+    await web.answer(_ANSWERS["reject"])
+
+    assert len(web.errors) == 1
 
 
 @pytest.mark.asyncio
@@ -337,8 +394,17 @@ async def test_no_key_is_sent_while_agys_steps_cannot_be_read(
             "approval_long_script_1.6.5_120x50",
             "\n".join(f"echo row {i} of a script" for i in range(80)),
         ),
+        ("approval_short_scrolled_1.6.5_90x10", "touch x"),
+        (
+            "approval_wrap_scrolled_1.6.5_90x10",
+            "echo " + " ".join(f"word{i}" for i in range(40)),
+        ),
+        (
+            "approval_huge_scrolled_1.6.5_90x10",
+            "\n".join(f"echo row {i} of a script" for i in range(80)),
+        ),
     ],
-    ids=["wrapped", "hidden-lines", "long-script"],
+    ids=["wrapped", "hidden-lines", "long-script", "top-off", "wrapped-top-off", "long-top-off"],
 )
 @pytest.mark.parametrize("changed", [False, True], ids=["same", "other-command"])
 async def test_the_command_is_recognised_as_agy_draws_it(
@@ -346,7 +412,10 @@ async def test_the_command_is_recognised_as_agy_draws_it(
 ) -> None:
     """agy wraps a long command, or shows its first rows and how many it hides."""
     pane = (_FIXTURES / f"{fixture}.txt").read_text(encoding="utf-8")
-    asked = f"sudo {command}" if changed else command
+    # A pane whose top scrolled off cannot show a different start, but a different end.
+    asked = f"sudo {command[:-1]}z" if changed else command
+    if changed and "huge_scrolled" in fixture:
+        asked = "rm -rf build"
     agy.waiting = [_command(3, asked, pane)]
 
     await web.answer(_ANSWERS["always"])
@@ -406,3 +475,20 @@ async def test_an_answer_that_comes_after_its_request_ended_is_reported(
 
     assert web.delivered == []
     assert len(web.errors) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shown", ["https://example.com/a", "https://example.com/other"])
+async def test_a_menu_with_another_question_must_name_what_was_asked(
+    agy: _Agy, web: _Web, shown: str
+) -> None:
+    """agy may word a request that is no command differently (assumed; none was captured)."""
+    drawn = _command(3, "x").pane.replace("Run this command?", f"Allow reading {shown}?")
+    request = _command(3, "https://example.com/a", drawn.replace("   x\n", ""))
+    agy.waiting = [request]
+
+    await web.answer(_ANSWERS["always"])
+
+    same = shown.endswith("/a")
+    assert agy.pressed == ([(3, "3")] if same else [])
+    assert len(web.errors) == (0 if same else 1)

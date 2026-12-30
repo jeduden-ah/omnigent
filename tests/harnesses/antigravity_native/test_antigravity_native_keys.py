@@ -421,7 +421,9 @@ def test_a_typed_command_is_sent_after_one_bad_look_at_the_screen(
     capture = bridge._capture_pane
     bad = [seen]
     monkeypatch.setattr(
-        bridge, "_capture_pane", lambda *a: bad.pop() if agy.draft and bad else capture(*a)
+        bridge,
+        "_capture_pane",
+        lambda *a, **k: bad.pop() if agy.draft and bad else capture(*a, **k),
     )
     call(bridge_dir)
     assert agy.keys == ["Enter"]
@@ -432,7 +434,9 @@ def test_a_command_is_not_sent_when_the_screen_stays_unreadable(
     agy: _FakeAgy, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     capture = bridge._capture_pane
-    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: None if agy.draft else capture(*a))
+    monkeypatch.setattr(
+        bridge, "_capture_pane", lambda *a, **k: None if agy.draft else capture(*a, **k)
+    )
     with pytest.raises(RuntimeError, match="could not be read"):
         _model(bridge_dir)
     assert agy.keys == []

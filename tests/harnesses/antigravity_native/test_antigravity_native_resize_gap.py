@@ -120,9 +120,9 @@ class _ResizedAgy(keys._FakeAgy):
             return super().run(argv, **kwargs)
         self.reads += 1
         assert self.reads < 5000, "the bridge reads agy's screen without end"
-        if self.reads in self.stalled_reads:
-            timeout = kwargs["timeout"]
-            assert isinstance(timeout, float)
+        timeout = kwargs["timeout"]
+        assert isinstance(timeout, float)
+        if self.reads in self.stalled_reads or self.read_s > timeout:
             self.clock.now += timeout
             raise subprocess.TimeoutExpired(argv, timeout)
         into = self._into_gap()
@@ -191,6 +191,7 @@ def _start(monkeypatch: pytest.MonkeyPatch) -> _ResizedAgy:
     fake.clock = _Clock()
     monkeypatch.setattr("subprocess.run", fake.run)
     monkeypatch.setattr(bridge, "time", fake.clock)
+    monkeypatch.setattr(bridge, "_REDRAWN_AFTER", {})
     return fake
 
 
@@ -298,7 +299,7 @@ def test_a_menu_still_being_drawn_gets_no_key_from_a_message(
 ) -> None:
     """After a hidden frame the old box shows for 0.15 s more, but a menu takes the keys."""
     answered = []
-    for read in range(1, 12):
+    for read in range(1, 40):
         agy = _start(monkeypatch)
         keys._set(agy, running=running, gap_from_read=read, gap_is_a_resize=gap_is_a_resize)
         old = agy.screen
@@ -321,7 +322,7 @@ def test_a_menu_that_opens_during_a_drag_gets_no_key_from_a_message(
     monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, running: bool
 ) -> None:
     answered = []
-    for read in range(1, 10):
+    for read in range(1, 40, 3):
         for tenths in range(0, 28, 2):
             agy = _start(monkeypatch)
             keys._set(agy, running=running, gap_from_read=read, gaps=8)
@@ -374,7 +375,7 @@ def test_a_refused_switch_names_no_mode_it_could_not_read(
     """The server stores that mode, and the last press may have changed it."""
     wrong = {}
     pressed = 0
-    for read in range(1, 12):
+    for read in range(1, 40):
         agy = _start(monkeypatch)
         keys._set(agy, mode=1, stalled_reads=range(read, 5000))
         try:
@@ -400,7 +401,7 @@ def test_a_switch_is_not_applied_after_the_server_gave_up(
 ) -> None:
     """The server waits 20 s; a tmux that stalls uses up 10 s with a single read."""
     late = {}
-    for read in range(1, 10):
+    for read in range(1, 40):
         agy = _start(monkeypatch)
         agy.stalled_reads = range(read, read + stalled)
         started = agy.clock.now
@@ -414,6 +415,76 @@ def test_a_switch_is_not_applied_after_the_server_gave_up(
         if agy.pressed_at and agy.pressed_at[-1] - started >= 20.0:
             late[read] = agy.pressed_at[-1] - started
     assert late == {}
+
+
+@pytest.mark.parametrize("tenths", range(8))
+def test_a_resize_at_the_deadline_does_not_hide_a_switch_that_worked(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, tenths: int
+) -> None:
+    """The last screen may be read a moment after the time is up."""
+    agy = _start(monkeypatch)
+    agy.mode = 1
+    agy.hooked, agy.options["@omnigent_resized"] = True, "7 900"
+    press = agy.press
+
+    def _press(key: str) -> None:
+        press(key)
+        if agy.mode == 0:
+            agy.gap_from_read = agy.reads + 1
+
+    monkeypatch.setattr(agy, "press", _press)
+    deadline = agy.clock.now + 0.8 + tenths / 10
+
+    assert (
+        bridge.inject_permission_mode(bridge_dir, mode="default", timeout_s=5.0, deadline=deadline)
+        == "default"
+    )
+
+
+@_EVERY_SEND
+def test_a_drag_that_never_ends_is_refused_in_time(
+    agy: _ResizedAgy, bridge_dir: Path, send: Callable[[Path], None], state: dict[str, object]
+) -> None:
+    keys._set(agy, gap_from_read=1, gaps=10**6, **state)
+    started = agy.clock.now
+
+    with pytest.raises(RuntimeError):
+        send(bridge_dir)
+
+    assert agy.sent() == ([], [], "", state.get("mode", 0))
+    # The server waits 20 s for a switch; a message has no such limit.
+    assert agy.clock.now - started < (25.0 if send is keys._message else 20.0)
+
+
+def test_a_stop_ends_the_wait_for_a_dragged_panel(agy: _ResizedAgy, bridge_dir: Path) -> None:
+    keys._set(agy, gap_from_read=1, gaps=10**6)
+    started = agy.clock.now
+
+    with pytest.raises(bridge.AgyDeliveryStoppedError):
+        bridge.inject_user_message_via_tui(
+            bridge_dir, content="hi", timeout_s=5.0, stop=agy.clock.stop_event(started + 0.5)
+        )
+
+    assert agy.sent() == ([], [], "", 0)
+    assert agy.clock.now - started < 0.5 + 0.3
+
+
+@pytest.mark.parametrize("send", [keys._model, keys._effort], ids=keys._name)
+def test_a_command_is_not_left_in_the_box_by_a_slow_tmux(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, send: Callable[[Path], None]
+) -> None:
+    """It is typed only while there is time left to check it and press Enter."""
+    left = []
+    for tenths in range(1, 80):
+        agy = _start(monkeypatch)
+        agy.hooked, agy.options["@omnigent_resized"] = True, "7 900"
+        agy.read_s = tenths / 10
+        started = agy.clock.now
+        with contextlib.suppress(RuntimeError):
+            send(bridge_dir)
+        if agy.draft or agy.clock.now - started >= 20.0:
+            left.append((agy.read_s, agy.draft, agy.clock.now - started))
+    assert left == []
 
 
 # What each took before resizes were waited out, and a little more. An answer may also wait
@@ -570,10 +641,13 @@ def test_an_answer_whose_menu_never_comes_back_is_refused(
 
 
 @pytest.mark.parametrize(
-    "asks", [keys._MENU, _QUESTION, _TRUST], ids=["menu", "question", "trust"]
+    ("asks", "within_s"),
+    # The wait for a ready box, 5 s here, does not know a question.
+    [(keys._MENU, 1.4), (_QUESTION, 6.4), (_TRUST, 1.4)],
+    ids=["menu", "question", "trust"],
 )
 def test_a_menu_that_opens_while_the_box_is_hidden_is_refused_at_once(
-    agy: _ResizedAgy, bridge_dir: Path, asks: str
+    agy: _ResizedAgy, bridge_dir: Path, asks: str, within_s: float
 ) -> None:
     keys._set(agy, gap_from_read=1, gap_s=0.4)
     agy.after_gap = lambda: setattr(agy, "asks", asks)
@@ -584,7 +658,7 @@ def test_a_menu_that_opens_while_the_box_is_hidden_is_refused_at_once(
 
     assert agy.sent() == ([], [], "", 0)
     assert agy.asks == asks, "the refusal came before the menu opened, or a key answered it"
-    assert agy.clock.now - started < 0.4 + 1.0
+    assert agy.clock.now - started < within_s
 
 
 def test_a_stop_ends_the_wait_for_the_box(agy: _ResizedAgy, bridge_dir: Path) -> None:

@@ -168,6 +168,7 @@ def agy(monkeypatch: pytest.MonkeyPatch) -> _Agy:
     fake.clock = resize._Clock()
     monkeypatch.setattr("subprocess.run", fake.run)
     monkeypatch.setattr(bridge, "time", fake.clock)
+    monkeypatch.setattr(bridge, "_REDRAWN_AFTER", {})
     return fake
 
 

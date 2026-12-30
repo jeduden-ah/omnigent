@@ -189,7 +189,7 @@ async def test_a_draft_in_agys_box_refuses_the_switch_until_the_person_clears_it
     monkeypatch.setattr(agy_bridge, "_run_tmux", lambda _socket, *args: typed.append(args))
     rule = "─" * 40
     pane = f"{rule}\n> half a thought\n{rule}\nGemini 3.1 Pro · low"
-    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda *_args: pane)
+    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda *_args, **_kwargs: pane)
     monkeypatch.setattr(native_controls, "_AGY_CONTROL_READY_TIMEOUT_S", 0.1)
 
     body = json.loads((await getattr(_controls(), handler)("sess-1", value)).body)
@@ -224,7 +224,7 @@ async def test_a_mode_switch_sends_no_key_once_its_time_is_up(
     monkeypatch.setattr(agy_bridge, "_run_tmux", press)
     rule = "─" * 40
     pane = f"{rule}\n>\n{rule}\n? for shortcuts    accept-edits · Gemini 3.1 Pro · low"
-    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda *_args: pane)
+    monkeypatch.setattr(agy_bridge, "_capture_pane", lambda *_args, **_kwargs: pane)
     monkeypatch.setattr(native_controls, "_AGY_MODE_SWITCH_BUDGET_S", budget, raising=False)
 
     started = time.monotonic()

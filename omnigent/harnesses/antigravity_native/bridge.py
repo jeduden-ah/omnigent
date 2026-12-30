@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import itertools
 import json
 import logging
 import os
@@ -1996,16 +1995,23 @@ _SUBMIT_VERIFY_TIMEOUT_S = 5.0
 _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
-# How long a draft in agy's input box is re-read while agy may still be clearing it.
+# How long agy's input box is re-read while agy may still be redrawing it: a draft it is
+# clearing before a paste, or a box a redraw hid after one.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
-# How long a box or menu that is off screen is waited for. After each terminal resize agy
-# 1.6.1 and 1.6.5 show neither for up to 0.19 s, about every 0.25 s while a panel is dragged.
-_AGY_REDRAW_TIMEOUT_S = 3.0
-# Much shorter than that cycle, or the reads keep step with it and find every gap.
-_AGY_REDRAW_POLL_S = 0.05
+# agy 1.6.1 and 1.6.5 can show a cut, blank or torn screen until 0.41 s after the last resize.
+_AGY_RESIZE_QUIET_S = 0.6
+# How long a terminal that keeps being resized is waited for.
+_AGY_RESIZE_WAIT_S = 10.0
+_AGY_RESIZE_POLL_S = 0.05
+# How long a waiting answer's menu is looked for.
+_AGY_ANSWER_WAIT_S = 3.0
+# How long a user's /model or /effort may take, of the 20 s the server waits for it, and how
+# much of that must be left to check what was typed: unsent, it would stay in agy's box.
+_AGY_COMMAND_BUDGET_S = 15.0
+_AGY_COMMAND_CHECK_S = 5.0
 # How long agy gets to act on one key of an answer; 1.6.1 and 1.6.5 took under 0.1 s.
 _AGY_ANSWER_SETTLE_S = 0.5
-# Fewest re-reads of a hidden box, so a stalled capture cannot use up the wait.
+# Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
 _DRAFT_QUOTE_CHARS = 40
@@ -2374,26 +2380,97 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
-def _capture_pane(socket_path: str, tmux_target: str) -> str | None:
+# tmux keeps "<resizes so far> <second of the last>" for agy's window in this option, through a
+# hook at an index of its own, so that a hook of the user's stays.
+_RESIZED = "@omnigent_resized"
+_COUNT_RESIZES = (
+    f'set-option -wF {_RESIZED} "#{{e|+|:#{{s/ .*//:{_RESIZED}}},1}} #{{T:@omnigent_second}}"'
+)
+_RESIZED_MARK = "omnigent-resized:"
+# Per terminal, the last resize whose redraw was waited out.
+_REDRAWN_AFTER: dict[tuple[str, str], str] = {}
+
+
+def _start_counting_resizes(socket_path: str, tmux_target: str) -> None:
+    """Have tmux count the resizes of agy's window from now on."""
+    _run_tmux(
+        socket_path,
+        *("set-option", "-g", "@omnigent_second", "%s", ";"),
+        *("set-option", "-wF", "-t", tmux_target, _RESIZED, "0 #{T:@omnigent_second}", ";"),
+        # Global, since a window's own hook would switch off the user's global one.
+        *("set-hook", "-g", "window-resized[90]", _COUNT_RESIZES),
+    )
+
+
+def _capture_pane(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    deadline: float | None = None,
+    stop: threading.Event | None = None,
+) -> str | None:
     """
-    Capture the visible pane contents.
+    Capture the visible pane contents, once agy had time to redraw after a resize.
+
+    tmux tells the last resize together with the screen, so a terminal that was not resized
+    lately is read once. The first read of a terminal starts that count and waits once.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :returns: The pane text, or ``None`` when the capture fails or times out; the
-        screen is then unknown and could be agy's trust menu.
+    :param deadline: :func:`time.monotonic` time to end the wait at, or ``None``. A read may
+        go on for two quiet periods after it, so the outcome of a last key can be seen.
+    :param stop: Ends the wait when set.
+    :returns: The pane text, or ``None`` when the capture fails or times out, or the terminal
+        keeps being resized; the screen is then unknown and could be agy's trust menu.
     """
-    try:
-        proc = subprocess.run(
-            ["tmux", "-S", socket_path, "capture-pane", "-p", "-t", tmux_target],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=_TMUX_SEND_TIMEOUT_S,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
+    began = time.monotonic()
+    give_up = began + _AGY_RESIZE_WAIT_S
+    if deadline is not None:
+        give_up = min(give_up, max(deadline, began + 2 * _AGY_RESIZE_QUIET_S))
+    seen: str | None = None
+    seen_at = began
+    while True:
+        timeout = _TMUX_SEND_TIMEOUT_S
+        if deadline is not None:
+            timeout = min(timeout, max(give_up - time.monotonic(), _AGY_RESIZE_QUIET_S))
+        try:
+            proc = subprocess.run(
+                [
+                    *("tmux", "-S", socket_path, "capture-pane", "-p", "-t", tmux_target, ";"),
+                    *("display-message", "-p", "-t", tmux_target),
+                    f"{_RESIZED_MARK}%s #{{{_RESIZED}}}",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if proc.returncode != 0:
+            return None
+        pane, mark, times = proc.stdout.rpartition(_RESIZED_MARK)
+        if not mark:
+            return proc.stdout
+        second, _, resized = times.strip().partition(" ")
+        now = time.monotonic()
+        if resized != seen:
+            seen, seen_at = resized, now
+        if (
+            now - seen_at >= _AGY_RESIZE_QUIET_S
+            or resized == _REDRAWN_AFTER.get((socket_path, tmux_target))
+            # Whole seconds: two apart is more than one.
+            or (resized and int(second) - int(resized.split()[1]) >= 2)
+        ):
+            if resized:
+                _REDRAWN_AFTER[socket_path, tmux_target] = resized
+            return pane
+        if now >= give_up or (stop is not None and stop.is_set()):
+            return None
+        if not resized:
+            with contextlib.suppress(RuntimeError):
+                _start_counting_resizes(socket_path, tmux_target)
+        time.sleep(_AGY_RESIZE_POLL_S)
 
 
 class AgyMessageNotSentError(RuntimeError):
@@ -2484,100 +2561,7 @@ _NO_INPUT_BOX_AFTER_SUBMIT = (
 
 
 class _AgyInputBoxHiddenError(RuntimeError):
-    """agy's pane was read, but showed a menu or another screen instead of its input box.
-
-    :ivar redrawing: Whether that screen showed nothing in the box's place, as in a redraw.
-    """
-
-    def __init__(self, message: str, *, redrawing: bool) -> None:
-        super().__init__(message)
-        self.redrawing = redrawing
-
-
-def _agy_redrawing(pane: str) -> bool:
-    """
-    Whether agy may be in the middle of a redraw: no input box, no menu, no rule of either.
-
-    After a resize agy shows only its footer, a part of it or nothing. A menu and a
-    sub-agent's view keep rows that say so, and stay until someone answers them.
-    """
-    lines = pane.splitlines()
-    return not (
-        any(_agy_separator_line(line) for line in lines)
-        or _agy_menu_footer_index(lines) is not None
-        or _agy_menu_on_screen(lines, None)
-        or _agy_trust_prompt_shown(pane)
-        or _agy_input_box_showing(pane)
-    )
-
-
-def _agy_rules_wrapped(pane: str) -> bool:
-    """
-    Whether a narrower pane wrapped agy's rules, so what is between them is not reliable.
-
-    agy never draws two rules in a row; its box always has a prompt row between them.
-    """
-    rules = [_agy_separator_line(line) for line in pane.splitlines()]
-    return any(rule and below for rule, below in itertools.pairwise(rules))
-
-
-class _RedrawWait:
-    """The bounded wait for agy to finish a redraw; it starts when created."""
-
-    def __init__(self, *, deadline: float | None = None) -> None:
-        self._deadline = time.monotonic() + _AGY_REDRAW_TIMEOUT_S
-        self._limit = deadline
-        self._rereads = 0
-
-    def expired(self) -> bool:
-        """Whether agy had its time and at least :data:`_MIN_HIDDEN_BOX_REREADS` re-reads."""
-        now = time.monotonic()
-        if self._limit is not None and now >= self._limit:
-            return True
-        return self._rereads >= _MIN_HIDDEN_BOX_REREADS and now >= self._deadline
-
-    def sleep(self) -> None:
-        """Wait for the next read."""
-        time.sleep(_AGY_REDRAW_POLL_S)
-        self._rereads += 1
-
-
-def _pane_once_redrawn(
-    bridge_dir: Path,
-    socket_path: str,
-    tmux_target: str,
-    *,
-    unreadable: str = _UNREADABLE_BEFORE_TYPING,
-    no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
-    pasted: str = "",
-    stop: threading.Event | None = None,
-    submitted: bool = False,
-) -> str:
-    """
-    :func:`_pane_before_typing`, read again while agy redraws a screen without its box.
-
-    A menu, or a box that does not come back in :data:`_AGY_REDRAW_TIMEOUT_S`, is refused.
-
-    :param stop: Set when the turn is interrupted, which ends the wait.
-    :param submitted: Whether a submit key already reached agy for this message.
-    """
-    wait = _RedrawWait()
-    while True:
-        try:
-            return _pane_before_typing(
-                bridge_dir,
-                socket_path,
-                tmux_target,
-                unreadable=unreadable,
-                no_input_box=no_input_box,
-                pasted=pasted,
-            )
-        except _AgyInputBoxHiddenError as exc:
-            if not exc.redrawing or wait.expired():
-                raise
-        _raise_if_stopped(stop, submitted=submitted)
-        wait.sleep()
-        _raise_if_stopped(stop, submitted=submitted)
+    """agy's pane was read, but showed a menu or another screen instead of its input box."""
 
 
 def _pane_before_typing(
@@ -2589,6 +2573,8 @@ def _pane_before_typing(
     no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
     interaction: bool = False,
     pasted: str = "",
+    stop: threading.Event | None = None,
+    submitted: bool = False,
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
@@ -2605,14 +2591,17 @@ def _pane_before_typing(
         e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
     :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    :param stop: Set when the turn is interrupted, which ends the wait for a resized terminal.
+    :param submitted: Whether a submit key already reached agy for this message.
     :returns: The pane text, which does not show agy's trust menu.
     :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
         screen or a menu is drawn in or under it.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
         trust menu, or when the menu is up.
     """
-    pane = _capture_pane(socket_path, tmux_target)
+    pane = _capture_pane(socket_path, tmux_target, stop=stop)
     if pane is None:
+        _raise_if_stopped(stop, submitted=submitted)
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
@@ -2621,8 +2610,7 @@ def _pane_before_typing(
         ):
             no_input_box = _NO_INPUT_BOX_STALE_SCREEN
         raise _AgyInputBoxHiddenError(
-            f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}",
-            redrawing=_agy_redrawing(pane),
+            f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
         )
     return pane
 
@@ -2651,11 +2639,10 @@ def _pane_after_paste(
     Read agy's pane before the first submit key, re-reading a screen without its input box.
 
     agy can draw a blank frame while redrawing a draft it already showed. From the first
-    such frame, a seen draft gets :data:`_AGY_REDRAW_TIMEOUT_S`, and at least
+    such frame, a seen draft gets :data:`_DRAFT_RECHECK_TIMEOUT_S`, and at least
     :data:`_MIN_HIDDEN_BOX_REREADS` re-reads, for the box to come back. A box that comes
     back must show the draft on two reads in a row, since a menu can still be drawing in
-    the first. A screen with wrapped rules that does not show a seen draft counts as hidden.
-    With no hidden frame, the first read is returned as is. Every read keeps
+    the first. With no hidden frame, the first read is returned as is. Every read keeps
     :func:`_pane_before_typing`'s trust-menu, menu and unreadable-pane checks.
 
     :param bridge_dir: Native Antigravity bridge directory.
@@ -2673,7 +2660,8 @@ def _pane_after_paste(
     :raises _AgyInputBoxHiddenError: When agy's input box is still not showing at the deadline.
     :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
     """
-    wait: _RedrawWait | None = None  # started by the first hidden frame
+    deadline: float | None = None  # set at the first hidden frame
+    rereads = 0
     confirming = False  # the last read, after a hidden frame, showed the box with the draft
     while True:
         try:
@@ -2684,34 +2672,31 @@ def _pane_after_paste(
                 unreadable=_UNREADABLE_AFTER_PASTE,
                 no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
                 pasted=pasted,
+                stop=stop,
             )
             _raise_if_stopped(stop)
         except _AgyInputBoxHiddenError:
             if not draft_seen:
                 raise
-            if wait is None:
-                wait = _RedrawWait()
-            elif wait.expired():
+            if deadline is None:
+                deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+            elif rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
                 raise
             confirming = False
         else:
-            shown = _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
-            )
-            if wait is None:
-                if shown or not draft_seen or not _agy_rules_wrapped(pane):
-                    return pane
-                wait = _RedrawWait()
-            if shown:
+            if deadline is None:
+                return pane
+            if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
                 if confirming:
                     return pane
                 confirming = True
-            elif wait.expired():
+            elif rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
                 return pane  # the draft is gone; the caller reports it as maybe sent
             else:
                 confirming = False
         _raise_if_stopped(stop)
-        wait.sleep()
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        rereads += 1
 
 
 def _drop_agy_trust_note(bridge_dir: Path) -> None:
@@ -3431,7 +3416,7 @@ def _wait_for_agy_prompt_ready(
     """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline and not (stop is not None and stop.is_set()):
-        pane = _capture_pane(socket_path, tmux_target)
+        pane = _capture_pane(socket_path, tmux_target, stop=stop)
         _raise_if_stopped(stop)
         if pane is None:
             time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -3459,7 +3444,7 @@ def _draft_left_composer(
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         _raise_if_stopped(stop, submitted=True)
-        pane = _capture_pane(socket_path, tmux_target)
+        pane = _capture_pane(socket_path, tmux_target, stop=stop)
         _raise_if_stopped(stop, submitted=True)
         if pane and not _draft_in_input_region(
             pane, needle, baseline_region, extra_needles=extra_needles
@@ -3616,7 +3601,7 @@ def _submit_and_verify(
             return
         # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
         _raise_if_stopped(stop, submitted=True)
-        pane = _pane_once_redrawn(
+        pane = _pane_before_typing(
             bridge_dir,
             socket_path,
             tmux_target,
@@ -3659,7 +3644,7 @@ def _submit_and_verify(
             )
         if attempt:
             _raise_if_stopped(stop, submitted=True)
-            pane = _pane_once_redrawn(
+            pane = _pane_before_typing(
                 bridge_dir,
                 socket_path,
                 tmux_target,
@@ -3705,7 +3690,7 @@ def _submit_and_verify(
                     "the agy terminal exited before the message could be submitted; "
                     "restart the session"
                 )
-            pane = _capture_pane(socket_path, tmux_target)
+            pane = _capture_pane(socket_path, tmux_target, stop=stop)
             _raise_if_stopped(stop, submitted=True)
             if pane:
                 seen_after_enter = pane
@@ -4026,7 +4011,7 @@ def _pane_with_empty_input_box(
                 f"It shows: {_quote_draft_opening(draft_rows)}"
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
-        pane = _pane_once_redrawn(bridge_dir, socket_path, tmux_target, stop=stop)
+        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, stop=stop)
         _raise_if_stopped(stop)
 
 
@@ -4053,7 +4038,7 @@ def _paste_draft(
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
-    pane = _pane_once_redrawn(bridge_dir, socket_path, tmux_target, stop=stop)
+    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, stop=stop)
     _raise_if_stopped(stop)
     # No clearing keys: agy's chat view binds Ctrl+K to approving a waiting sub-agent's step.
     empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane, stop=stop)
@@ -4106,7 +4091,7 @@ def _paste_draft(
     # The render hard-fail below is for the idle/sequential case, where a paste
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
-    mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target) or "")
+    mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target, stop=stop) or "")
     if stop is not None and stop.is_set():
         raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
     draft_seen = False
@@ -4116,7 +4101,7 @@ def _paste_draft(
         if stop is not None and stop.is_set():
             # The paste was typed, so the message may sit in agy's box even if not yet shown.
             raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
-        commit_pane = _capture_pane(socket_path, tmux_target)
+        commit_pane = _capture_pane(socket_path, tmux_target, stop=stop)
         if stop is not None and stop.is_set():
             raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         last_commit_pane = commit_pane or last_commit_pane
@@ -4285,8 +4270,7 @@ def send_interaction_keys_via_tui(
 
     Refuses while agy's workspace-trust menu is up, or when the pane cannot be read
     to rule it out: ``("1", "Enter")`` would answer it "Yes, I trust this folder" on
-    the user's behalf. A screen that shows neither a menu nor agy's input box is read again
-    for up to :data:`_AGY_REDRAW_TIMEOUT_S`, since agy may be redrawing it after a resize.
+    the user's behalf.
 
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
     :param keys: The prompt's name and its keys, e.g. ``("agy-permission:approve",)``
@@ -4297,9 +4281,8 @@ def send_interaction_keys_via_tui(
         cannot be read, which sends no key. Omitted, only the screen is checked.
     :returns: None.
     :raises RuntimeError: When the named prompt is not on screen or its step no longer
-        waits, the tmux target is
-        not advertised, the agy TUI has exited, the pane cannot be read, agy is waiting on
-        its workspace-trust menu, or the ``send-keys`` invocation fails.
+        waits, the tmux target is not advertised, the agy TUI has exited, the pane cannot be
+        read, agy is waiting on its workspace-trust menu, or ``send-keys`` fails.
     """
     if not keys:
         raise RuntimeError("antigravity-native TUI selection requires at least one key")
@@ -4340,85 +4323,57 @@ def send_interaction_keys_via_tui(
             raise RuntimeError("agy's steps could not be read, so no further key was sent")
         return waits
 
-    def _answer_keys(pane: str, settled: bool) -> tuple[str, ...]:
+    def _answer_keys(pane: str) -> tuple[str, ...]:
         """The keys for the menu on *pane*, none when nothing is left to reject."""
-        if is_question:
-            if not _shown(pane):
-                raise RuntimeError("agy does not show the answered question, so no keys were sent")
-            return keys[1:]
         if permission_choice is None:
+            if is_question and _shown(pane):
+                return keys[1:]
             raise RuntimeError("agy does not show the answered question, so no keys were sent")
-        if not settled and permission_choice == "reject":
-            # Only the input box in the menu's place shows that nothing waits.
-            raise RuntimeError(
-                "agy shows no approval menu and no input box, so the reject was not sent; "
-                "answer it in the agy terminal"
-            )
         answer = tuple(_agy_permission_menu_keys(pane, permission_choice))
         if answer and not _shown(pane):
             raise RuntimeError("agy's menu asks for something else, so no keys were sent")
-        if not answer and still_waiting is not None and _waits():
-            raise RuntimeError("agy shows no approval menu, so the reject was not sent")
+        # Only the input box or a picker in the menu's place shows that nothing waits.
+        known = _agy_input_box_showing(pane) or _agy_menu_footer_index(pane.splitlines())
+        if not answer and (not known or (still_waiting is not None and _waits())):
+            raise RuntimeError(
+                "agy shows no approval menu, so the reject was not sent; "
+                "answer it in the agy terminal"
+            )
         return answer
 
-    wait = _RedrawWait()
+    def _pane() -> str:
+        return _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
+
+    give_up = time.monotonic() + _AGY_ANSWER_WAIT_S
     while True:
-        pane, settled = _pane_for_answer(bridge_dir, socket_path, tmux_target, wait)
         try:
-            answer = _answer_keys(pane, settled)
+            answer = _answer_keys(_pane())
             if not answer:
                 return
         except RuntimeError:
-            # A narrower pane cuts the menu's text for a moment, so while agy waits for
-            # this very answer, its menu may only have to be read again.
-            if still_waiting is None or wait.expired() or not _waits():
+            # While agy waits for this very answer, its menu may still be on its way.
+            if still_waiting is None or time.monotonic() >= give_up or not _waits():
                 raise
         else:
             if not _waits():
                 raise RuntimeError("agy no longer waits for this answer, so no keys were sent")
             # Reading the steps took time, and the menu may have changed meanwhile.
-            pane, _ = _pane_for_answer(bridge_dir, socket_path, tmux_target, None)
-            if _shown(pane) and answer == _answer_keys(pane, True):
+            pane = _pane()
+            if _shown(pane) and answer == _answer_keys(pane):
                 break
-            if wait.expired():
-                raise RuntimeError("agy's screen did not hold still, so no keys were sent")
-        wait.sleep()
+            if time.monotonic() >= give_up:
+                raise RuntimeError("agy's menu did not hold still, so no keys were sent")
+        time.sleep(_AGY_RESIZE_POLL_S)
     for index, key in enumerate(answer):
         if index and not _answer_needs_another_key(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            shown=_shown,
-            waits=None if still_waiting is None else _waits,
+            _pane, shown=_shown, waits=None if still_waiting is None else _waits
         ):
             return
         _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
 
 
-def _pane_for_answer(
-    bridge_dir: Path, socket_path: str, tmux_target: str, wait: _RedrawWait | None
-) -> tuple[str, bool]:
-    """
-    Read the pane an answer's key would go to, waiting out a redraw.
-
-    :param wait: The answer's wait, or ``None`` to read once.
-    :returns: The pane, and whether it shows a menu or agy's input box. Any other screen
-        may be a redraw hiding the menu, or its status row wrapped by a narrower pane,
-        which keeps the menu from being recognised.
-    """
-    while True:
-        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
-        menu = _agy_menu_footer_index(pane.splitlines()) is not None
-        settled = menu or _agy_input_box_showing(pane)
-        if settled or wait is None or wait.expired():
-            return pane, settled
-        wait.sleep()
-
-
 def _answer_needs_another_key(
-    bridge_dir: Path,
-    socket_path: str,
-    tmux_target: str,
+    read_pane: Callable[[], str],
     *,
     shown: Callable[[str], bool],
     waits: Callable[[], bool] | None,
@@ -4431,28 +4386,22 @@ def _answer_needs_another_key(
         ``None`` leaves it to the screen.
     :raises RuntimeError: When neither can be told, with the answer possibly incomplete.
     """
-    wait = _RedrawWait()
-    settle_until = time.monotonic() + _AGY_ANSWER_SETTLE_S
+    began = time.monotonic()
     while True:
-        wait.sleep()
-        pane, settled = _pane_for_answer(bridge_dir, socket_path, tmux_target, wait)
-        if settled and shown(pane):
-            if time.monotonic() < settle_until:
+        time.sleep(_AGY_RESIZE_POLL_S)
+        if shown(read_pane()):
+            if time.monotonic() - began < _AGY_ANSWER_SETTLE_S:
                 continue
             if waits is None:
                 return True
+            # Read the screen again last: the steps took time to read.
             if not waits():
                 return False
-            # Read again last: the steps took time to read.
-            pane, _ = _pane_for_answer(bridge_dir, socket_path, tmux_target, None)
-            if shown(pane):
+            if shown(read_pane()):
                 return True
-        elif waits is None:
-            if settled:
-                return False
-        elif not waits():
+        elif waits is None or not waits():
             return False
-        if wait.expired():
+        if time.monotonic() - began >= _AGY_ANSWER_WAIT_S:
             raise RuntimeError("agy still waits, but its menu is off screen; it got one key only")
 
 
@@ -4927,7 +4876,7 @@ def _require_agy_prompt_for_keys(socket_path: str, tmux_target: str, *, timeout_
     running = False
     while True:
         # A failed capture shows nothing, so it reads as "not ready".
-        pane = _capture_pane(socket_path, tmux_target) or ""
+        pane = _capture_pane(socket_path, tmux_target, deadline=deadline) or ""
         if _agy_menu_open(pane) or _agy_trust_prompt_shown(pane):
             raise RuntimeError(
                 f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
@@ -4963,19 +4912,17 @@ def _require_empty_agy_box(
     Refuse a user's switch while agy's input box holds a draft; type nothing.
 
     Runs after :func:`_require_agy_prompt_for_keys`. As in delivery, the box is read
-    again for up to :data:`_DRAFT_RECHECK_TIMEOUT_S`, since agy may still be redrawing it,
-    and a box that is off screen is waited for as in :func:`_pane_once_redrawn`.
+    again for up to :data:`_DRAFT_RECHECK_TIMEOUT_S`, since agy may still be redrawing it.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :param deadline: :func:`time.monotonic` time that also ends the wait, or ``None``.
+    :param deadline: See :func:`_capture_pane`.
     :raises RuntimeError: When a draft stays in the box, a menu opened, a turn started,
         or the box is not on screen.
     """
-    draft_deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
-    wait = _RedrawWait(deadline=deadline)
+    recheck_until = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
-        pane = _capture_pane(socket_path, tmux_target) or ""
+        pane = _capture_pane(socket_path, tmux_target, deadline=deadline) or ""
         if _agy_menu_open(pane) or _agy_trust_prompt_shown(pane):
             raise RuntimeError(
                 f"{AGY_APPROVAL_PENDING}: a menu is open in its terminal; answer it, then retry"
@@ -4985,13 +4932,13 @@ def _require_empty_agy_box(
         drafted = _agy_box_holds_draft(pane)
         if not drafted and _agy_input_box_showing(pane):
             return
-        if wait.expired() if _agy_redrawing(pane) else time.monotonic() >= draft_deadline:
+        if time.monotonic() >= recheck_until:
             raise RuntimeError(
                 _AGY_SWITCH_REFUSED_FOR_DRAFT
                 if drafted
                 else f"{AGY_INPUT_NOT_READY}: it is not on screen, so no keys were sent"
             )
-        wait.sleep()
+        time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
 #: Session notice when agy refuses ``--mode auto`` (unavailable on some accounts,
@@ -5298,25 +5245,26 @@ def _agy_shown_launch_mode(pane: str) -> str | None:
     return None
 
 
-def _require_typed_command(socket_path: str, tmux_target: str, command: str) -> None:
+def _require_typed_command(
+    socket_path: str, tmux_target: str, command: str, *, deadline: float
+) -> None:
     """
     Refuse Enter unless agy's input box holds exactly the typed *command*.
 
     Any other screen, such as a tool approval or a sub-agent's view, may take Enter as an
     answer. The command then stays in the box, where only the terminal user may clear it,
     and it blocks every later message. So a failed or half-drawn look is repeated for up to
-    :data:`_DRAFT_RECHECK_TIMEOUT_S`, or as in :func:`_pane_once_redrawn` while the box is
-    off screen; an open menu refuses at once.
+    :data:`_DRAFT_RECHECK_TIMEOUT_S`; an open menu refuses at once.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param command: The typed command, e.g. ``"/effort high"``.
+    :param deadline: See :func:`_capture_pane`.
     :raises RuntimeError: When Enter must not be sent.
     """
-    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
-    wait = _RedrawWait()
+    recheck_until = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
     while True:
-        pane = _capture_pane(socket_path, tmux_target)
+        pane = _capture_pane(socket_path, tmux_target, deadline=deadline)
         if pane is not None and (_agy_menu_open(pane) or _agy_trust_prompt_shown(pane)):
             raise RuntimeError(
                 f"{AGY_APPROVAL_PENDING}: a menu opened in its terminal while {command!r} was "
@@ -5325,14 +5273,13 @@ def _require_typed_command(socket_path: str, tmux_target: str, command: str) -> 
             )
         if pane is not None and _agy_box_holds_command(pane, command):
             return
-        redrawing = pane is not None and _agy_redrawing(pane)
-        if wait.expired() if redrawing else time.monotonic() >= deadline:
+        if time.monotonic() >= recheck_until:
             seen = "could not be read" if pane is None else "does not show just that command"
             raise RuntimeError(
                 f"{AGY_INPUT_NOT_READY}: its terminal {seen} after {command!r} was typed, so "
                 "Enter was not sent. Clear it in the Terminal, then retry"
             )
-        wait.sleep()
+        time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
 def inject_slash_command(
@@ -5348,6 +5295,7 @@ def inject_slash_command(
         raise RuntimeError(
             f"antigravity-native slash command must not carry control bytes: {command!r}"
         )
+    deadline = time.monotonic() + _AGY_COMMAND_BUDGET_S
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
@@ -5356,10 +5304,14 @@ def inject_slash_command(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
     _require_agy_prompt_for_keys(socket_path, tmux_target, timeout_s=timeout_s)
-    _require_empty_agy_box(socket_path, tmux_target)
+    _require_empty_agy_box(socket_path, tmux_target, deadline=deadline)
+    if deadline - time.monotonic() <= _AGY_COMMAND_CHECK_S:
+        raise RuntimeError(
+            f"{AGY_INPUT_NOT_READY}: its terminal answered too slowly, so no keys were sent. Retry"
+        )
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-l", "-t", tmux_target, command)
     time.sleep(_TMUX_TYPE_SETTLE_S)
-    _require_typed_command(socket_path, tmux_target, command)
+    _require_typed_command(socket_path, tmux_target, command, deadline=deadline)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
 
 
@@ -5471,33 +5423,6 @@ def _stamp_user_switch(pane_keys: _AgyPaneKeys, target: str, *, reached: bool) -
     pane_keys.user_switched_at = max(pane_keys.user_switched_at, time.monotonic())
 
 
-def _agy_mode_pane(socket_path: str, tmux_target: str, *, deadline: float | None) -> str:
-    """
-    Read a pane whose footer tells agy's mode, waiting out a redraw.
-
-    agy names every mode but its default. Just after a resize tmux shows the old screen cut
-    at the new edge, which drops the name, so an idle footer without one counts only when
-    the next read shows the same rows. Menus and running turns are returned at once.
-
-    :param deadline: :func:`time.monotonic` time that also ends the wait, or ``None``.
-    :returns: The pane, or ``""`` when an idle footer never held still.
-    """
-    wait = _RedrawWait(deadline=deadline)
-    bare: str | None = None  # the last read's rows, when they named no mode
-    while True:
-        pane = _capture_pane(socket_path, tmux_target) or ""
-        redrawing = _agy_redrawing(pane)
-        if not redrawing and not _agy_shows_default_mode(pane):
-            return pane
-        rows = None if redrawing else _agy_bottom_rows(pane)
-        if rows is not None and rows == bare:
-            return pane
-        if wait.expired():
-            return pane if redrawing else ""
-        bare = rows
-        wait.sleep()
-
-
 def _cycle_agy_permission_mode(
     socket_path: str, tmux_target: str, target: str, *, deadline: float | None = None
 ) -> str:
@@ -5508,12 +5433,14 @@ def _cycle_agy_permission_mode(
     """
     # The mode the footer last POSITIVELY showed during this cycle. A refusal
     # reports it (the server pins it), so a menu hiding the footer, or a bare row
-    # (agy draws nothing for default), never turns into a guess; None if none read.
+    # (agy draws nothing for default), never turns into a guess; None if none read, or if
+    # the screen could not be read after the last press.
     last_read: str | None = None
     for _press in range(_AGY_PERMISSION_CYCLE_MAX_PRESSES):
-        pane = _agy_mode_pane(socket_path, tmux_target, deadline=deadline)
+        read = _capture_pane(socket_path, tmux_target, deadline=deadline)
+        pane = read or ""
         shown = _agy_footer_mode(pane)
-        if shown is not None:
+        if shown is not None or read is None:
             last_read = shown
         if shown == target or (
             target == AGY_DEFAULT_PERMISSION_MODE and _agy_shows_default_mode(pane)
@@ -5549,9 +5476,10 @@ def _cycle_agy_permission_mode(
             )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         time.sleep(_AGY_PERMISSION_SETTLE_S)
-    pane = _agy_mode_pane(socket_path, tmux_target, deadline=deadline)
+    read = _capture_pane(socket_path, tmux_target, deadline=deadline)
+    pane = read or ""
     shown = _agy_footer_mode(pane)
-    if shown is not None:
+    if shown is not None or read is None:
         last_read = shown
     if shown == target or (
         target == AGY_DEFAULT_PERMISSION_MODE and _agy_shows_default_mode(pane)

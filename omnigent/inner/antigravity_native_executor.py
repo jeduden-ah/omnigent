@@ -1044,7 +1044,7 @@ class AntigravityNativeExecutor(Executor):
                             steps is not None
                             and interrupt.requested.is_set()
                             and not agy_command
-                            and self._only_others_typed(steps, typed_at)
+                            and self._only_others_typed(steps, interrupt)
                         ):
                             # The message may still start.
                             idle_reads = 0
@@ -1275,11 +1275,21 @@ class AntigravityNativeExecutor(Executor):
             submitted_at, self._last_delivery_conversation_id, self._last_delivery_text
         )
 
-    def _only_others_typed(self, steps: list[dict[str, object]], typed_at: datetime) -> bool:
-        """Whether agy recorded input since the latest message, but not that message."""
-        message = self._last_message(self._last_delivery_typed_at or typed_at)
-        inputs = inputs_since(steps, message.submitted_at)
-        return any(inputs) and not message.among(inputs)
+    def _only_others_typed(self, steps: list[dict[str, object]], turn: _TurnInterrupt) -> bool:
+        """
+        Whether agy recorded input since the Stop of *turn*, but never the latest message.
+
+        Input from before the Stop holds nothing up: the message may be there under a text
+        that a person changed, or in another conversation.
+        """
+        submitted_at = self._last_delivery_typed_at or turn.typed_at
+        stopped_at = _parse_activity_timestamp(turn.interrupted_at)
+        if submitted_at is None or stopped_at is None:
+            return False
+        message = self._last_message(submitted_at)
+        return any(inputs_since(steps, stopped_at)) and not message.among(
+            inputs_since(steps, submitted_at)
+        )
 
     def _last_delivery(self) -> tuple[int, datetime | None, float, str]:
         return (

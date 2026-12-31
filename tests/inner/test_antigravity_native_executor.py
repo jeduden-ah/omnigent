@@ -2139,8 +2139,8 @@ def test_interrupt_between_idle_reads_after_natural_completion(
 
 
 @pytest.mark.parametrize("pressed_after_s", [0.0, 0.7])
-@pytest.mark.parametrize("where", ["edited-draft", "after-clear"])
-def test_stop_between_idle_reads_closes_a_turn_whose_text_agy_does_not_show(
+@pytest.mark.parametrize("where", ["edited-draft", "after-clear", "prompt-after-stop"])
+def test_stop_between_idle_reads_closes_a_turn_that_is_over(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
@@ -2148,25 +2148,31 @@ def test_stop_between_idle_reads_closes_a_turn_whose_text_agy_does_not_show(
     where: str,
     pressed_after_s: float,
 ) -> None:
-    """A person changed the draft, or typed /clear and a prompt: nothing is left to start."""
+    """A person changed the draft, or typed another prompt: no message is left to start."""
     from omnigent.harnesses.antigravity_native import interrupt
 
     _seed_state(tmp_path)
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
 
+    def _user_input(text: str) -> dict[str, object]:
+        return _turn_step(
+            "USER_INPUT", metadata={"createdAt": _now()}, userInput={"userResponse": text}
+        )
+
     def _record(read: int) -> None:
         if read == 0:
             at = _now()
-            text = "fix the testsx" if where == "edited-draft" else "typed in the terminal"
+            texts = {"edited-draft": "fix the testsx", "prompt-after-stop": "fix the tests"}
             agy_status.entries = [_summary("RUNNING", at), _summary("IDLE", at)]
             agy_status.steps = [
-                _turn_step(
-                    "USER_INPUT", metadata={"createdAt": at}, userInput={"userResponse": text}
-                ),
+                _user_input(texts.get(where, "typed in the terminal")),
                 _turn_step("PLANNER_RESPONSE"),
             ]
         elif read == 1 and where == "after-clear":
             agy_status.other_summaries = {_OTHER_ROOT_ID: _summary("IDLE", _now())}
+        elif read == 2 and where == "prompt-after-stop":
+            agy_status.steps.append(_user_input("typed in the terminal"))
+            agy_status.steps.append(_turn_step("PLANNER_RESPONSE"))
 
     agy_status.before_read = _record
 

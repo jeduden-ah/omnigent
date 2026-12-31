@@ -2138,6 +2138,62 @@ def test_interrupt_between_idle_reads_after_natural_completion(
     assert read_confirmed_agy_interrupt(tmp_path) is None
 
 
+@pytest.mark.parametrize("pressed_after_s", [0.0, 0.7])
+@pytest.mark.parametrize("where", ["edited-draft", "after-clear"])
+def test_stop_between_idle_reads_closes_a_turn_whose_text_agy_does_not_show(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    pressed_after_s: float,
+) -> None:
+    """A person changed the draft, or typed /clear and a prompt: nothing is left to start."""
+    from omnigent.harnesses.antigravity_native import interrupt
+
+    _seed_state(tmp_path)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
+
+    def _record(read: int) -> None:
+        if read == 0:
+            at = _now()
+            text = "fix the testsx" if where == "edited-draft" else "typed in the terminal"
+            agy_status.entries = [_summary("RUNNING", at), _summary("IDLE", at)]
+            agy_status.steps = [
+                _turn_step(
+                    "USER_INPUT", metadata={"createdAt": at}, userInput={"userResponse": text}
+                ),
+                _turn_step("PLANNER_RESPONSE"),
+            ]
+        elif read == 1 and where == "after-clear":
+            agy_status.other_summaries = {_OTHER_ROOT_ID: _summary("IDLE", _now())}
+
+    agy_status.before_read = _record
+
+    def _summaries(_port: int, **_kwargs: object) -> dict[str, object]:
+        root = {_CONVERSATION_ID: agy_status.entries[-1]}
+        return {"trajectorySummaries": root | agy_status.other_summaries}
+
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+    monkeypatch.setattr(interrupt, "get_all_cascade_trajectories", _summaries)
+    monkeypatch.setattr(
+        interrupt, "get_trajectory_steps", lambda *_a, **_k: agy_status.steps, raising=False
+    )
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], InterruptOutcome]:
+        turn = asyncio.create_task(_run(executor, "fix the tests"))
+        await poll_until_async(lambda: agy_status.reads >= 2 or turn.done(), timeout_s=5)
+        assert agy_status.reads == 2 and not turn.done()
+        await asyncio.sleep(pressed_after_s)
+        outcome = await executor.interrupt_session_outcome("main")
+        return await asyncio.wait_for(turn, 5), outcome
+
+    (event,), outcome = asyncio.run(_drive())
+    assert isinstance(event, TurnComplete), event
+    assert outcome is InterruptOutcome.ALREADY_FINISHED
+
+
 @pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
 def test_interrupt_after_turn_registration_cleared_checks_rpc(
     tmp_path: Path,
